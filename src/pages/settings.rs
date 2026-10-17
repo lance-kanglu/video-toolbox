@@ -25,7 +25,8 @@ impl AppView {
                     .h_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.settings_scroll)
-                    .px(px(20.))
+                    .pl(px(20.))
+                    .pr(px(16.))
                     .py(px(16.))
                     .child(self.tools_section()),
             )
@@ -40,7 +41,7 @@ impl AppView {
             palette.muted_bg
         };
         v_flex()
-            .w(px(200.))
+            .w(px(208.))
             .h_full()
             .flex_shrink_0()
             .bg(background)
