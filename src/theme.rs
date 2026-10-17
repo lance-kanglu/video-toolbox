@@ -53,7 +53,9 @@ pub struct Palette {
     pub muted: Hsla,
     /// 弱底色 (顶栏之外的浅色分区、拖放区)。
     pub muted_bg: Hsla,
-    /// 中性强调前景色：导航当前项这类不该跟随系统主题色的地方用它。
+    /// 导航项的强调底色：选中与悬停都铺它。
+    pub accent: Hsla,
+    /// 与 accent 搭配的强调前景色：导航选中项与悬停态都用它。
     pub accent_foreground: Hsla,
     pub radius: Pixels,
 }
@@ -67,6 +69,7 @@ impl Palette {
             text: theme.foreground,
             muted: theme.muted_foreground,
             muted_bg: theme.muted,
+            accent: theme.accent,
             accent_foreground: theme.accent_foreground,
             radius: theme.radius,
         }

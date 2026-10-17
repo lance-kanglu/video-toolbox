@@ -1,29 +1,40 @@
 //! 设置界面：左侧导航 + 右侧主体。
 //!
 //! 导航条目的标题与主体标题同一套文案：外部工具、Whisper 参数、AI 模型、下载。
-//! 四节按顺序排在同一条滚动列里，后续再新增分类时只要往两边各加一条。
+//! 四节都是滚动容器的直接子元素，点导航项就按子元素下标滚到对应一节。
 
 use crate::app::{AppView, ToolField, field_input};
-use crate::config::{WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
+use crate::config::{
+    WHISPER_DEVICE_KEY, WHISPER_DEVICES, WHISPER_LANGUAGE_KEY, WHISPER_LANGUAGES,
+    WHISPER_MODEL_KEY, WHISPER_MODELS,
+};
 use crate::pages::{section_desc, section_title};
 use crate::theme::Palette;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Size, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::GradientSelect;
+use gpui_kit_skeuomorph::gradient_select;
 
 /// 深色导航底色：比内容区的 #262626 再暗一档，与 demo 的侧栏一致。
 const NAV_BG_DARK: u32 = 0x232323;
+/// 导航栏宽度；算三等分的下拉菜单宽度时要用。
+const NAV_WIDTH: f32 = 208.;
 /// 相邻两节之间的留白。
 const SECTION_GAP: f32 = 24.;
+
 const SECTIONS: [&str; 4] = ["外部工具", "Whisper 参数", "AI 模型", "下载"];
 
 impl AppView {
-    pub(crate) fn settings_page(&self, _window: &Window, _cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // 三个下拉菜单三等分一行：内容区减去导航与左右留白，再扣掉两道 12px 间隙。
+        let content_width = window.viewport_size().width - px(NAV_WIDTH) - px(20.) - px(16.);
+        let select_width = ((content_width - px(24.)) / 3.).max(px(120.));
+
         h_flex()
             .size_full()
-            .child(self.settings_nav())
+            .child(self.settings_nav(cx))
             .child(
-                div()
+                v_flex()
                     .id("settings-body")
                     .flex_1()
                     .min_w(px(0.))
@@ -33,28 +44,36 @@ impl AppView {
                     .pl(px(20.))
                     .pr(px(16.))
                     .py(px(16.))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(SECTION_GAP))
-                            .child(self.tools_section())
-                            .child(self.whisper_section())
-                            .child(self.ai_section())
-                            .child(self.download_section()),
-                    ),
+                    .gap(px(SECTION_GAP))
+                    // 每节都是滚动容器的直接子元素：scroll_to_top_of_item 才能按下标定位。
+                    .child(self.tools_section())
+                    .child(self.whisper_section(select_width, cx))
+                    .child(self.ai_section())
+                    .child(self.download_section()),
             )
             .into_any_element()
     }
 
-    fn settings_nav(&self) -> AnyElement {
+    fn settings_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let background: Hsla = if self.mode.is_dark() {
             rgb(NAV_BG_DARK).into()
         } else {
             palette.muted_bg
         };
+        let mut entries = Vec::new();
+        for (index, title) in SECTIONS.into_iter().enumerate() {
+            entries.push(nav_entry(
+                index,
+                title,
+                palette,
+                index == self.settings_section,
+                cx,
+            ));
+        }
+
         v_flex()
-            .w(px(208.))
+            .w(px(NAV_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(background)
@@ -76,7 +95,7 @@ impl AppView {
                     .px(px(8.))
                     .pb(px(10.))
                     .gap(px(2.))
-                    .children(SECTIONS.into_iter().map(|title| nav_entry(title, palette))),
+                    .children(entries),
             )
             .into_any_element()
     }
@@ -97,8 +116,30 @@ impl AppView {
             .into_any_element()
     }
 
-    fn whisper_section(&self) -> AnyElement {
+    fn whisper_section(&self, select_width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
+        let selects: [(&str, &str, &[&str], &str); 3] = [
+            ("模型", WHISPER_MODEL_KEY, &WHISPER_MODELS, "选择模型"),
+            ("语言", WHISPER_LANGUAGE_KEY, &WHISPER_LANGUAGES, "选择语言"),
+            ("设备", WHISPER_DEVICE_KEY, &WHISPER_DEVICES, "选择设备"),
+        ];
+
+        let mut row = h_flex().mt(px(12.)).gap(px(12.));
+        for (label, key, options, placeholder) in selects {
+            let control = gradient_select(
+                &self.download_buttons,
+                &self.download_selects,
+                key,
+                options,
+                placeholder,
+                select_width,
+                Size::Medium,
+                false,
+                cx,
+            );
+            row = row.child(select_field(label, palette, control));
+        }
+
         v_flex()
             .w_full()
             .gap(px(6.))
@@ -107,26 +148,7 @@ impl AppView {
                 "音频转文字由本机的 Whisper-Server 完成；首次使用某个模型时服务端会自动下载权重",
                 palette,
             ))
-            .child(
-                h_flex()
-                    .mt(px(12.))
-                    .gap(px(12.))
-                    .child(select_field(
-                        "模型",
-                        palette,
-                        self.whisper_model.clone(),
-                    ))
-                    .child(select_field(
-                        "语言",
-                        palette,
-                        self.whisper_language.clone(),
-                    ))
-                    .child(select_field(
-                        "设备",
-                        palette,
-                        self.whisper_device.clone(),
-                    )),
-            )
+            .child(row)
             .into_any_element()
     }
 
@@ -201,27 +223,38 @@ impl AppView {
             .into_any_element()
     }
 
-    // —— 下拉菜单与输入框的回写 ——
-
-    pub(crate) fn set_whisper_model(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(model) = WHISPER_MODELS.get(index).copied() else {
-            return;
-        };
-        self.set_whisper_choice(WhisperChoice::Model, model, cx);
+    /// 点导航项：记住选中项，并把右栏滚到对应一节的首部。
+    pub(crate) fn select_settings_section(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.settings_section = index;
+        self.settings_scroll.scroll_to_top_of_item(index);
+        cx.notify();
     }
 
-    pub(crate) fn set_whisper_language(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(language) = WHISPER_LANGUAGES.get(index).copied() else {
-            return;
+    /// 三个下拉菜单的变化都落在共享状态实体上，这里把它回写成配置。
+    pub(crate) fn sync_whisper_selects(&mut self, cx: &mut Context<Self>) {
+        let (model, language, device) = {
+            let state = self.download_selects.read(cx);
+            (
+                state
+                    .selected(WHISPER_MODEL_KEY)
+                    .and_then(|index| WHISPER_MODELS.get(index).copied()),
+                state
+                    .selected(WHISPER_LANGUAGE_KEY)
+                    .and_then(|index| WHISPER_LANGUAGES.get(index).copied()),
+                state
+                    .selected(WHISPER_DEVICE_KEY)
+                    .and_then(|index| WHISPER_DEVICES.get(index).copied()),
+            )
         };
-        self.set_whisper_choice(WhisperChoice::Language, language, cx);
-    }
-
-    pub(crate) fn set_whisper_device(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(device) = WHISPER_DEVICES.get(index).copied() else {
-            return;
-        };
-        self.set_whisper_choice(WhisperChoice::Device, device, cx);
+        if let Some(model) = model {
+            self.set_whisper_choice(WhisperChoice::Model, model, cx);
+        }
+        if let Some(language) = language {
+            self.set_whisper_choice(WhisperChoice::Language, language, cx);
+        }
+        if let Some(device) = device {
+            self.set_whisper_choice(WhisperChoice::Device, device, cx);
+        }
     }
 
     fn set_whisper_choice(&mut self, choice: WhisperChoice, value: &str, cx: &mut Context<Self>) {
@@ -357,23 +390,29 @@ fn input_field(
         .into_any_element()
 }
 
-fn select_field(
-    label: &'static str,
-    palette: Palette,
-    select: Entity<GradientSelect>,
-) -> AnyElement {
+fn select_field(label: &'static str, palette: Palette, control: AnyElement) -> AnyElement {
     v_flex()
         .gap(px(4.))
         .child(div().text_sm().text_color(palette.text).child(label))
-        .child(select)
+        .child(control)
         .into_any_element()
 }
 
-/// 导航当前项：参考 demo 的中性 accent 观感，只靠字重与文字色区分。
+/// 导航项：32px 高、12px 横向内边距、圆角取主题半径。
 ///
-/// 不染 primary、也不铺背景：默认主题里 accent 与导航底色同值，铺了也看不出差别。
-fn nav_entry(label: &'static str, palette: Palette) -> AnyElement {
+/// 选中铺 `accent` 底 + `accent_foreground` 文字 + MEDIUM 字重；未选中是
+/// `muted_foreground`，悬停时变成与选中一致的 accent 底与前景色。
+fn nav_entry(
+    index: usize,
+    label: &'static str,
+    palette: Palette,
+    selected: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let accent = palette.accent;
+    let accent_foreground = palette.accent_foreground;
     div()
+        .id(("settings-nav", index))
         .h(px(32.))
         .w_full()
         .flex()
@@ -381,8 +420,19 @@ fn nav_entry(label: &'static str, palette: Palette) -> AnyElement {
         .px(px(12.))
         .rounded(palette.radius)
         .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.accent_foreground)
+        .cursor_pointer()
+        .when(selected, |this| {
+            this.bg(accent)
+                .text_color(accent_foreground)
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!selected, |this| {
+            this.text_color(palette.muted)
+                .hover(move |this| this.bg(accent).text_color(accent_foreground))
+        })
         .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select_settings_section(index, cx)
+        }))
         .into_any_element()
 }

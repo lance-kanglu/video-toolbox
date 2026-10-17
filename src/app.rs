@@ -3,7 +3,7 @@
 //! 只有一根视图实体：页面都是它的渲染分支，输入框、分段控件与表格各是独立实体。
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
-use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
+use crate::config::{Config, WHISPER_DEVICE_KEY, WHISPER_LANGUAGE_KEY, WHISPER_MODEL_KEY};
 use crate::download::{self, DownloadAction, Phase};
 use crate::pages::download::DownloadsTable;
 use crate::platform::TitlebarAppearance;
@@ -18,8 +18,8 @@ use gpui_kit::component::{ActiveTheme as _, ThemeMode, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
-    DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState, GradientSelect,
-    GradientSegmented, GradientSelectState,
+    DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState, GradientSegmented,
+    GradientSelectState,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -496,6 +496,7 @@ pub(crate) struct AppView {
     // —— 下载页 ——
     pub(crate) download_url: Entity<DoubleBorderInput>,
     pub(crate) download_cookies: Entity<DoubleBorderInput>,
+    pub(crate) download_cookies_browse: Entity<GradientButton>,
     /// 下拉菜单的选中项与展开状态、按钮的按下 / 悬停状态都由样式库的共享实体持有。
     pub(crate) download_selects: Entity<GradientSelectState>,
     pub(crate) download_buttons: Entity<GradientButtonState>,
@@ -513,9 +514,6 @@ pub(crate) struct AppView {
     pub(crate) whisper_service: Arc<WhisperService>,
 
     // —— 设置页新增控件 ——
-    pub(crate) whisper_model: Entity<GradientSelect>,
-    pub(crate) whisper_language: Entity<GradientSelect>,
-    pub(crate) whisper_device: Entity<GradientSelect>,
     pub(crate) downloads_dir: Entity<DoubleBorderInput>,
     pub(crate) downloads_dir_browse: Entity<GradientButton>,
     pub(crate) ai_base_url: Entity<DoubleBorderInput>,
@@ -529,8 +527,10 @@ pub(crate) struct AppView {
     titlebar: TitlebarAppearance,
     /// 信息页整页滚动位置：最小窗口下固定内容加表格最小高度会超出可视区。
     pub(crate) info_scroll: ScrollHandle,
-    /// 设置页右栏的滚动位置：窗口最小 600 × 400 时两套工具行会超出高度。
+    /// 设置页右栏的滚动位置：窗口最小 600 × 400 时几节设置会超出高度。
     pub(crate) settings_scroll: ScrollHandle,
+    /// 设置页导航当前选中的一节，也是滚动定位的目标。
+    pub(crate) settings_section: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -644,6 +644,10 @@ impl AppView {
         let download_selects = cx.new(|_| {
             let mut state = GradientSelectState::new();
             state.set_selected(download::ACTION_KEY, DownloadAction::DEFAULT_INDEX);
+            // 设置页 Whisper 那三个下拉菜单与下载页共用同一份状态，用不同的 key 区分。
+            state.set_selected(WHISPER_MODEL_KEY, config.whisper.model_index());
+            state.set_selected(WHISPER_LANGUAGE_KEY, config.whisper.language_index());
+            state.set_selected(WHISPER_DEVICE_KEY, config.whisper.device_index());
             state
         });
         let download_buttons = cx.new(|_| GradientButtonState::new());
@@ -661,6 +665,17 @@ impl AppView {
             "可选：cookies.txt 的完整路径",
             false,
         );
+        let download_cookies_browse = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .tooltip("选择 cookies.txt 文件")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.browse_cookies(cx)).ok();
+                    })
+            })
+        };
         let download_start = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -702,42 +717,6 @@ impl AppView {
         });
 
         // —— 设置页新增控件 ——
-        let whisper_model = {
-            let weak = weak.clone();
-            let selected = config.whisper.model_index();
-            cx.new(|_| {
-                GradientSelect::new(px(180.), WHISPER_MODELS)
-                    .selected(selected)
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| this.set_whisper_model(index, cx))
-                            .ok();
-                    })
-            })
-        };
-        let whisper_language = {
-            let weak = weak.clone();
-            let selected = config.whisper.language_index();
-            cx.new(|_| {
-                GradientSelect::new(px(180.), WHISPER_LANGUAGES)
-                    .selected(selected)
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| this.set_whisper_language(index, cx))
-                            .ok();
-                    })
-            })
-        };
-        let whisper_device = {
-            let weak = weak.clone();
-            let selected = config.whisper.device_index();
-            cx.new(|_| {
-                GradientSelect::new(px(180.), WHISPER_DEVICES)
-                    .selected(selected)
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| this.set_whisper_device(index, cx))
-                            .ok();
-                    })
-            })
-        };
         let downloads_dir = text_field(
             cx,
             window,
@@ -837,6 +816,11 @@ impl AppView {
             ));
         }
 
+        // 设置页的 Whisper 下拉菜单直接写共享状态实体，变化后再回写配置。
+        subscriptions.push(cx.observe(&download_selects, |this, _, cx| {
+            this.sync_whisper_selects(cx);
+        }));
+
         // 列宽变化由表格事件回传；存进共享数组，刷新重建列定义时原样写回。
         {
             let widths = column_widths.clone();
@@ -875,6 +859,7 @@ impl AppView {
             whisper,
             download_url,
             download_cookies,
+            download_cookies_browse,
             download_selects,
             download_buttons,
             download_start,
@@ -886,9 +871,6 @@ impl AppView {
             download_detail: SharedString::default(),
             download_summary: SharedString::default(),
             whisper_service: Arc::new(WhisperService::new()),
-            whisper_model,
-            whisper_language,
-            whisper_device,
             downloads_dir,
             downloads_dir_browse,
             ai_base_url,
@@ -900,6 +882,7 @@ impl AppView {
             titlebar: TitlebarAppearance::default(),
             info_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            settings_section: 0,
             _subscriptions: subscriptions,
         }
     }

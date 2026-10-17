@@ -1,13 +1,13 @@
 //! 下载界面：链接与 cookies 输入、执行操作下拉菜单、进度条、总结预览与下载管理表格。
 //!
 //! 「执行操作」下拉菜单用样式库的自由函数版本，因为它的宽度要在渲染时按窗口宽度算，
-//! 才能与左右两个输入框三等分同一行；设置页里那几枚宽度固定的下拉菜单则用组件版本。
+//! 才能与左右两个输入框三等分同一行；设置页的 Whisper 三个下拉菜单同理。
 
 use crate::app::{AppView, field_input, field_text};
 use crate::download::{self, DownloadAction, DownloadRecord, JobOutcome, JobRequest, JobState, Phase};
 use crate::pages::{section_desc, section_title};
 use crate::theme::Palette;
-use gpui_kit::base::text::TextView;
+use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Size;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
@@ -20,8 +20,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 总结预览与下载管理表格的固定高度：两处都不随窗口长高，整页可以上下滚。
-const SUMMARY_HEIGHT: f32 = 200.;
+/// 总结预览的最小高度：与内容为空时的高度一致，内容变多就跟着长高。
+const SUMMARY_MIN_HEIGHT: f32 = 200.;
+/// 下载管理表格的固定高度。
 const TABLE_HEIGHT: f32 = 240.;
 
 /// 下载管理表格的委托：行数据在这里，右键菜单把动作送回外壳。
@@ -262,7 +263,18 @@ impl AppView {
                             .child(labeled_column(
                                 "cookies.txt 路径",
                                 palette,
-                                self.download_cookies.clone().into_any_element(),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.download_cookies.clone()),
+                                    )
+                                    .child(self.download_cookies_browse.clone())
+                                    .into_any_element(),
                             ))
                             .child(labeled_column("执行操作", palette, action)),
                     )
@@ -289,7 +301,7 @@ impl AppView {
                         "当前视频/音频下载完毕后，若选择了总结，可在下方预览",
                         palette,
                     ))
-                    .child(self.summary_preview(palette))
+                    .child(self.summary_preview(palette, cx))
                     .child(div().mt(px(18.)).child(section_title("下载管理", palette)))
                     .child(section_desc(
                         "已下载的记录可以在下面进行管理，右击执行操作",
@@ -306,32 +318,31 @@ impl AppView {
             .into_any_element()
     }
 
-    fn summary_preview(&self, palette: Palette) -> AnyElement {
-        let empty = self.download_summary.is_empty();
+    /// 总结预览：高度随内容长高，最矮与空态一致。
+    fn summary_preview(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let markdown = summary_body(&self.download_summary);
+        let empty = markdown.is_empty();
         div()
             .w_full()
-            .h(px(SUMMARY_HEIGHT))
+            .min_h(px(SUMMARY_MIN_HEIGHT))
             .mt(px(6.))
             .rounded(palette.radius)
             .border_1()
             .border_color(palette.border)
             .overflow_hidden()
             .when(empty, |this| {
-                this.flex().items_center().justify_center().child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.muted)
-                        .child("尚未生成总结"),
-                )
+                this.h(px(SUMMARY_MIN_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child("尚未生成总结"),
+                    )
             })
-            .when(!empty, |this| {
-                this.child(
-                    TextView::markdown("summary-preview", self.download_summary.clone())
-                        .scrollable(true)
-                        .selectable(true)
-                        .p(px(12.)),
-                )
-            })
+            .when(!empty, |this| this.child(summary_text_view(markdown, cx)))
             .into_any_element()
     }
 
@@ -505,8 +516,69 @@ impl AppView {
         }
     }
 
+    /// 选一个 cookies.txt 并写进输入框。
+    pub(crate) fn browse_cookies(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("选择 cookies.txt")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let text = path.display().to_string();
+                this.update_in(cx, |this, window, cx| {
+                    let input = field_input(&this.download_cookies, cx);
+                    input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                    this.set_status(format!("cookies.txt 已设为 {text}"), cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn save_downloads(&self, cx: &App) {
         let records = self.download_table.read(cx).delegate().rows().to_vec();
         download::save_records(&self.config.downloads_index(), &records);
+    }
+}
+
+/// 渲染总结前丢掉 Markdown 的第一行 (通常是模型给的一级标题)。
+fn summary_body(text: &str) -> String {
+    match text.split_once('\n') {
+        Some((_, rest)) => rest.trim_start_matches(['\r', '\n']).to_string(),
+        None => String::new(),
+    }
+}
+
+/// 总结的 Markdown 视图：正文 text_sm，二级标题 text_base，三级及之后 text_sm。
+fn summary_text_view(markdown: String, cx: &mut Context<AppView>) -> AnyElement {
+    let theme = gpui_kit::base::Theme::global(cx);
+    let style = TextViewStyle::from_theme(&theme).with_heading(|level| {
+        let size = if level == 2 { rems(1.0) } else { rems(0.875) };
+        StyleRefinement::default().text_size(size)
+    });
+    TextView::markdown("summary-preview", SharedString::from(markdown))
+        .style(style)
+        .selectable(true)
+        .text_sm()
+        .p(px(12.))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary_body;
+
+    #[test]
+    fn the_first_line_is_dropped_before_rendering() {
+        assert_eq!(summary_body("## 标题\n\n正文"), "正文");
+        assert_eq!(summary_body("## 标题\n- 一\n- 二"), "- 一\n- 二");
+        assert_eq!(summary_body("只有一行"), "");
+        assert_eq!(summary_body(""), "");
     }
 }
