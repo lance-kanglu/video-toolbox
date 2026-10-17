@@ -56,7 +56,6 @@ pub struct Palette {
     /// 中性强调前景色：导航当前项这类不该跟随系统主题色的地方用它。
     pub accent_foreground: Hsla,
     pub radius: Pixels,
-    pub radius_lg: Pixels,
 }
 
 impl Palette {
@@ -70,7 +69,6 @@ impl Palette {
             muted_bg: theme.muted,
             accent_foreground: theme.accent_foreground,
             radius: theme.radius,
-            radius_lg: theme.radius_lg,
         }
     }
 }

@@ -10,11 +10,12 @@ use crate::theme::{self, Palette};
 use crate::tools::{self, Tool};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, IconName as ComponentIconName, ThemeMode, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSegmented};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
@@ -146,6 +147,11 @@ impl ToolField {
 /// 详情表格的委托：行数据在这里，右键菜单通过弱引用把动作送回外壳。
 pub(crate) struct EntriesTable {
     pub(crate) entries: Vec<MediaEntry>,
+    /// 插入顺序：排序回到 `Default` 时按它恢复原始顺序。
+    order: Vec<u64>,
+    next_order: u64,
+    /// 当前排序列与方向；新行插入后按它重新排一次，刷新时也用它还原表头图标。
+    sort: Option<(usize, ColumnSort)>,
     view: WeakEntity<AppView>,
 }
 
@@ -153,12 +159,91 @@ impl EntriesTable {
     fn new(view: WeakEntity<AppView>) -> Self {
         Self {
             entries: Vec::new(),
+            order: Vec::new(),
+            next_order: 0,
+            sort: None,
             view,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// 追加一行，并记下它的插入顺序；当前有排序时立刻排到正确位置。
+    pub(crate) fn push(&mut self, entry: MediaEntry) {
+        self.entries.push(entry);
+        self.order.push(self.next_order);
+        self.next_order += 1;
+        if let Some((col_ix, sort)) = self.sort {
+            self.sort_rows(col_ix, sort);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, row_ix: usize) -> Option<MediaEntry> {
+        if row_ix >= self.entries.len() {
+            return None;
+        }
+        self.order.remove(row_ix);
+        Some(self.entries.remove(row_ix))
+    }
+
+    /// 清空并返回移除的行数。
+    pub(crate) fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        self.order.clear();
+        self.sort = None;
+        count
+    }
+
+    /// 按表格当前顺序去重信息标签，供「全部复制」使用。
+    pub(crate) fn unique_tags(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut tags = Vec::new();
+        for entry in &self.entries {
+            if seen.insert(entry.tag.as_str()) {
+                tags.push(entry.tag.clone());
+            }
+        }
+        tags
+    }
+
+    /// 按某一列重排；插入顺序与行数据成对搬运，回到 `Default` 时能还原。
+    fn sort_rows(&mut self, col_ix: usize, sort: ColumnSort) {
+        let mut rows: Vec<(u64, MediaEntry)> = self
+            .order
+            .iter()
+            .copied()
+            .zip(self.entries.drain(..))
+            .collect();
+        match sort {
+            ColumnSort::Ascending => rows.sort_by(|(order_a, a), (order_b, b)| {
+                cell_text(a, col_ix)
+                    .cmp(cell_text(b, col_ix))
+                    .then_with(|| order_a.cmp(order_b))
+            }),
+            ColumnSort::Descending => rows.sort_by(|(order_a, a), (order_b, b)| {
+                cell_text(b, col_ix)
+                    .cmp(cell_text(a, col_ix))
+                    .then_with(|| order_a.cmp(order_b))
+            }),
+            ColumnSort::Default => rows.sort_by_key(|(order, _)| *order),
+        }
+        self.order = rows.iter().map(|(order, _)| *order).collect();
+        self.entries = rows.into_iter().map(|(_, entry)| entry).collect();
+    }
+}
+
+/// 某一列显示的文本；渲染与排序共用同一份口径。
+fn cell_text(entry: &MediaEntry, col_ix: usize) -> &str {
+    match col_ix {
+        0 => &entry.file_name,
+        1 => &entry.container,
+        2 => &entry.video_codec,
+        3 => &entry.resolution,
+        4 => &entry.audio_codec,
+        _ => &entry.audio_meta,
     }
 }
 
@@ -180,7 +265,25 @@ impl TableDelegate for EntriesTable {
             4 => Column::new("audio_codec", "音频流编码").width(px(130.)),
             _ => Column::new("audio_meta", "采样率与码率").width(px(168.)),
         };
-        column.resizable(false).movable(false)
+        let column = column.resizable(false).movable(false).sortable();
+        match self.sort {
+            Some((active_col, sort)) if active_col == col_ix => column.sort(sort),
+            _ => column,
+        }
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort = match sort {
+            ColumnSort::Default => None,
+            _ => Some((col_ix, sort)),
+        };
+        self.sort_rows(col_ix, sort);
     }
 
     fn render_td(
@@ -193,15 +296,10 @@ impl TableDelegate for EntriesTable {
         let Some(entry) = self.entries.get(row_ix) else {
             return div().into_any_element();
         };
-        let text = match col_ix {
-            0 => entry.file_name.clone(),
-            1 => entry.container.clone(),
-            2 => entry.video_codec.clone(),
-            3 => entry.resolution.clone(),
-            4 => entry.audio_codec.clone(),
-            _ => entry.audio_meta.clone(),
-        };
-        div().truncate().child(text).into_any_element()
+        div()
+            .truncate()
+            .child(cell_text(entry, col_ix).to_string())
+            .into_any_element()
     }
 
     fn context_menu(
@@ -244,6 +342,9 @@ pub(crate) struct AppView {
     pub(crate) mode_override: bool,
     nav: Entity<GradientSegmented>,
     mode_switch: Entity<GradientSegmented>,
+    /// 信息页表格下方的两个操作按钮。
+    pub(crate) copy_all: Entity<GradientButton>,
+    pub(crate) clear_all: Entity<GradientButton>,
     pub(crate) table: Entity<TableState<EntriesTable>>,
     pub(crate) pending: usize,
     pub(crate) status: SharedString,
@@ -310,9 +411,35 @@ impl AppView {
             })
         };
 
+        let copy_all = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .primary()
+                    .label("全部复制")
+                    .tooltip("复制去重后的信息标签")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.copy_all_tags(cx)).ok();
+                    })
+            })
+        };
+        let clear_all = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("清空列表")
+                    .tooltip("移除全部分析结果")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.clear_entries(cx)).ok();
+                    })
+            })
+        };
+
         let table = cx.new(|cx| {
             TableState::new(EntriesTable::new(weak.clone()), window, cx)
                 .row_selectable(true)
+                .col_selectable(false)
+                .sortable(true)
                 .col_resizable(false)
                 .col_movable(false)
         });
@@ -351,6 +478,8 @@ impl AppView {
             mode_override: forced,
             nav,
             mode_switch,
+            copy_all,
+            clear_all,
             table,
             pending: 0,
             status: SharedString::from("就绪"),
@@ -425,7 +554,7 @@ impl AppView {
             Ok(entry) => {
                 let name = entry.file_name.clone();
                 self.table.update(cx, |table, cx| {
-                    table.delegate_mut().entries.push(entry);
+                    table.delegate_mut().push(entry);
                     table.refresh(cx);
                     cx.notify();
                 });
@@ -447,16 +576,55 @@ impl AppView {
 
     pub(crate) fn remove_entry(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let removed = self.table.update(cx, |table, cx| {
-            if row_ix >= table.delegate().len() {
-                return None;
-            }
-            let entry = table.delegate_mut().entries.remove(row_ix);
+            let entry = table.delegate_mut().remove(row_ix);
             table.refresh(cx);
             cx.notify();
-            Some(entry)
+            entry
         });
         if let Some(entry) = removed {
             self.set_status(format!("已删除 {}", entry.file_name), cx);
+        }
+    }
+
+    /// 把当前表格里的信息标签去重后写进剪贴板，一行一条。
+    pub(crate) fn copy_all_tags(&mut self, cx: &mut Context<Self>) {
+        let (total, tags) = {
+            let table = self.table.read(cx);
+            let delegate = table.delegate();
+            (delegate.len(), delegate.unique_tags())
+        };
+        if tags.is_empty() {
+            self.set_status("列表为空，没有可复制的内容", cx);
+            return;
+        }
+
+        let unique = tags.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(tags.join("\n")));
+        if unique == total {
+            self.set_status(format!("已复制 {unique} 条信息标签"), cx);
+        } else {
+            self.set_status(
+                format!(
+                    "已复制 {unique} 条信息标签，已去除 {} 条重复",
+                    total - unique
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// 清空表格并回显移除的行数。
+    pub(crate) fn clear_entries(&mut self, cx: &mut Context<Self>) {
+        let removed = self.table.update(cx, |table, cx| {
+            let removed = table.delegate_mut().clear();
+            table.refresh(cx);
+            cx.notify();
+            removed
+        });
+        if removed == 0 {
+            self.set_status("列表已经是空的", cx);
+        } else {
+            self.set_status(format!("已清空列表，共移除 {removed} 条"), cx);
         }
     }
 

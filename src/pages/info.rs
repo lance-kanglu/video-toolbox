@@ -1,15 +1,15 @@
-//! 信息界面：拖放区、详情表格与表格右键菜单的拖动入口。
+//! 信息界面：分析结果表格、表格右键菜单与表格下方的批量操作。
 //!
-//! 每个文件一个后台任务：任务里只做阻塞的 ffprobe / mediainfo 调用，回到前台再写表格。
-//! 结果按完成顺序追加，不保证与拖入顺序一致 —— 单个文件的解析耗时相差很大。
+//! 拖放直接落在表格区域上：每个文件一个后台任务，任务里只做阻塞的 ffprobe / mediainfo
+//! 调用，回到前台再写表格。结果按完成顺序追加，不保证与拖入顺序一致 —— 单个文件的解析
+//! 耗时相差很大。
 
 use crate::app::{AppView, display_name};
 use crate::pages::{section_desc, section_title};
 use crate::probe;
 use crate::tools;
-use gpui_kit::assets::IconName;
 use gpui_kit::component::table::DataTable;
-use gpui_kit::component::{Icon, Sizable as _, Size, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 
 use gpui_kit::*;
 
@@ -32,58 +32,31 @@ impl AppView {
                     .gap(px(6.))
                     .child(section_title("视频分析", palette))
                     .child(section_desc(
-                        "请将要分析的视频文件拖动到下方的区域中去，仅识别视频文件",
-                        palette,
-                    ))
-                    .child(self.drop_zone(cx))
-                    .child(div().mt(px(10.)).child(section_title("详情展示", palette)))
-                    .child(section_desc(
-                        "在具体的条目上可以右击打开菜单，执行更多操作",
+                        "请将视频文件拖动到下方进行分析，可在结果上右击，执行更多操作",
                         palette,
                     ))
                     .child(
                         div()
+                            .id("info-table-drop")
                             .flex_1()
                             .min_h(px(160.))
                             .w_full()
                             .mt(px(4.))
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                this.handle_drop(paths, window, cx);
+                            }))
                             .child(DataTable::new(&self.table).stripe(true).bordered(true)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_start()
+                            .mt(px(4.))
+                            .gap(px(8.))
+                            .child(self.copy_all.clone())
+                            .child(self.clear_all.clone()),
                     ),
             )
-            .into_any_element()
-    }
-
-    fn drop_zone(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = self.palette;
-        div()
-            .id("info-drop-zone")
-            .w_full()
-            .h(px(136.))
-            .flex_shrink_0()
-            .rounded(palette.radius_lg)
-            .border_1()
-            .border_dashed()
-            .border_color(palette.border)
-            .bg(palette.muted_bg)
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .child(
-                Icon::new(IconName::Upload)
-                    .with_size(Size::Large)
-                    .text_color(palette.muted),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child("请拖入视频文件"),
-            )
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.handle_drop(paths, window, cx);
-            }))
             .into_any_element()
     }
 
