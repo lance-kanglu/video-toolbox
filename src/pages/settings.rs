@@ -9,6 +9,9 @@ use crate::theme::Palette;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
+/// 深色导航底色：比内容区的 #262626 再暗一档，与 demo 的侧栏一致。
+const NAV_BG_DARK: u32 = 0x232323;
+
 impl AppView {
     pub(crate) fn settings_page(&self, _window: &Window, _cx: &mut Context<Self>) -> AnyElement {
         h_flex()
@@ -31,17 +34,36 @@ impl AppView {
 
     fn settings_nav(&self) -> AnyElement {
         let palette = self.palette;
+        let background: Hsla = if self.mode.is_dark() {
+            rgb(NAV_BG_DARK).into()
+        } else {
+            palette.muted_bg
+        };
         v_flex()
             .w(px(200.))
             .h_full()
             .flex_shrink_0()
-            .bg(palette.muted_bg)
+            .bg(background)
             .border_r_1()
             .border_color(palette.border)
-            .px(px(8.))
-            .py(px(10.))
-            .gap(px(2.))
-            .child(nav_entry("外部工具", palette))
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(12.))
+                    .pb(px(6.))
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette.text)
+                    .child("设置导航"),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .px(px(8.))
+                    .pb(px(10.))
+                    .gap(px(2.))
+                    .child(nav_entry("外部工具", palette)),
+            )
             .into_any_element()
     }
 

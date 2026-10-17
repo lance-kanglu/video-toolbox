@@ -7,8 +7,8 @@ description = "视频工具箱：拖入视频即可分析容器、编码与音�
 [dependencies]
 # 唯一直接依赖的 GUI 层，带出 gpui / gpui-base / gpui-component / assets。
 gpui-kit = "0.7.3"
-# 本地拟物样式与组件库 (兄弟姐妹目录)；发版时按 rev 锁定远端仓库。
-gpui-kit-skeuomorph = { path = "../gpui-kit-skeuomorph" }
+# 拟物样式与组件库：锁定远端仓库的最新提交，改库时先提交库再更新 rev。
+gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "7871b8952a8ce32b91c1eb6aa57eb81235b21f15" }
 # 只用到窗口句柄枚举 (DWM 标题栏与材质) 与 ffprobe / mediainfo 的 JSON 输出。
 raw-window-handle = "0.6"
 serde_json = "1"

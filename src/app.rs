@@ -11,10 +11,12 @@ use crate::tools::{self, Tool};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, IconName as ComponentIconName, ThemeMode, v_flex};
+use gpui_kit::component::{ActiveTheme as _, ThemeMode, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSegmented};
+use gpui_kit_skeuomorph::{
+    DoubleBorderField, DoubleBorderInput, GradientButton, GradientSegmented,
+};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -66,11 +68,10 @@ impl Page {
     }
 }
 
-/// 外部工具的一整套控件：输入框、两个按钮与当前生效路径。
+/// 外部工具的一整套控件：库提供的单行输入框、两个按钮与当前生效路径。
 pub(crate) struct ToolField {
     pub(crate) tool: Tool,
-    pub(crate) input: Entity<InputState>,
-    /// 双层边框输入框的外观与聚焦环由样式库组件负责。
+    /// 双层边框输入框组件；单行输入状态由组件持有，宿主需要时再取回。
     pub(crate) field: Entity<DoubleBorderInput>,
     pub(crate) browse: Entity<GradientButton>,
     pub(crate) auto_button: Entity<GradientButton>,
@@ -107,14 +108,14 @@ impl ToolField {
             input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         }
 
-        let field = cx.new(|cx| DoubleBorderInput::new(input.clone(), window, cx));
+        // 输入状态交给样式库组件持有：边框、聚焦环、右键菜单都由组件负责。
+        let field = cx.new(|cx| DoubleBorderInput::new(input, window, cx));
 
         let browse = {
             let weak = weak.clone();
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .icon(ComponentIconName::FolderOpen)
                     .tooltip("选择可执行文件")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_tool(tool, cx)).ok();
@@ -126,7 +127,6 @@ impl ToolField {
             cx.new(|_| {
                 GradientButton::new()
                     .label("自动")
-                    .icon(ComponentIconName::RefreshCw)
                     .tooltip("重新按环境变量 / PATH 检测")
                     .on_click(move |_, window, cx| {
                         weak.update(cx, |this, cx| this.auto_tool(tool, window, cx))
@@ -137,11 +137,18 @@ impl ToolField {
 
         Self {
             tool,
-            input,
             field,
             browse,
             auto_button,
             resolved,
+        }
+    }
+
+    /// 从样式库组件里取回它绑定的单行输入状态。
+    pub(crate) fn input(&self, cx: &App) -> Entity<InputState> {
+        match self.field.read(cx).field() {
+            DoubleBorderField::Input(input) => input.clone(),
+            DoubleBorderField::Textarea(_) => unreachable!("工具路径只使用单行输入"),
         }
     }
 }
@@ -535,8 +542,8 @@ impl AppView {
 
         let mut subscriptions = Vec::new();
         for (tool, input) in [
-            (Tool::Ffprobe, ffprobe.input.clone()),
-            (Tool::Mediainfo, mediainfo.input.clone()),
+            (Tool::Ffprobe, ffprobe.input(cx)),
+            (Tool::Mediainfo, mediainfo.input(cx)),
         ] {
             subscriptions.push(cx.subscribe(
                 &input,
@@ -783,7 +790,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.suppress_tool_change = true;
-        let input = self.tool_field(tool).input.clone();
+        let input = self.tool_field(tool).input(cx);
         input.update(cx, |state, cx| state.set_value(text, window, cx));
         self.suppress_tool_change = false;
     }
