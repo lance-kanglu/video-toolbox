@@ -53,7 +53,8 @@ pub struct Palette {
     pub muted: Hsla,
     /// 弱底色 (顶栏之外的浅色分区、拖放区)。
     pub muted_bg: Hsla,
-    pub primary: Hsla,
+    /// 中性强调前景色：导航当前项这类不该跟随系统主题色的地方用它。
+    pub accent_foreground: Hsla,
     pub radius: Pixels,
     pub radius_lg: Pixels,
 }
@@ -67,7 +68,7 @@ impl Palette {
             text: theme.foreground,
             muted: theme.muted_foreground,
             muted_bg: theme.muted,
-            primary: theme.primary,
+            accent_foreground: theme.accent_foreground,
             radius: theme.radius,
             radius_lg: theme.radius_lg,
         }
@@ -79,9 +80,7 @@ impl Palette {
 /// 每次换模式都要重放后两步：`Theme::change` 会把它们重置回注册时的值。
 pub fn apply_mode(mode: ThemeMode, primary: Option<u32>, cx: &mut App) -> Palette {
     Theme::change(mode, None, cx);
-    if let Some(hex) = primary {
-        write_primary(hex, cx);
-    }
+    apply_primary(primary, cx);
     // 必须在改成透明之前取：内容区要拿它铺不透明底。
     let palette = Palette::capture(cx);
     if crate::platform::mica_active() {
@@ -93,19 +92,29 @@ pub fn apply_mode(mode: ThemeMode, primary: Option<u32>, cx: &mut App) -> Palett
     palette
 }
 
-/// 把系统主题色写成 primary，并顺带推导悬停 / 按下 / 前景三档。
+/// 写入系统主题色，并让表格 / 列表的选中色跟着 primary 走。
 ///
-/// 前景按 primary 的 WCAG 相对亮度二选一：黄色这类浅强调色配白字看不清。
-fn write_primary(hex: u32, cx: &mut App) {
-    let primary: Hsla = rgb(hex).into();
-    let hover = brightness(primary, 1.08);
-    let active = brightness(primary, 0.86);
-    let foreground = foreground_on(primary);
+/// `primary` 为 `None` 时保留当前模式自带的 primary，但选中色仍然从它推导 ——
+/// 取不到系统主题色的机器上，表格选中色也不会退回另一套蓝色。
+fn apply_primary(primary: Option<u32>, cx: &mut App) {
     Theme::update(cx, |theme| {
-        theme.colors.primary = primary;
-        theme.colors.primary_hover = hover;
-        theme.colors.primary_active = active;
-        theme.colors.primary_foreground = foreground;
+        if let Some(hex) = primary {
+            let accent: Hsla = rgb(hex).into();
+            // 前景按 primary 的 WCAG 相对亮度二选一：黄色这类浅强调色配白字看不清。
+            theme.colors.primary = accent;
+            theme.colors.primary_hover = brightness(accent, 1.08);
+            theme.colors.primary_active = brightness(accent, 0.86);
+            theme.colors.primary_foreground = foreground_on(accent);
+        }
+
+        let accent = theme.colors.primary;
+        // 选中底色取 20%、右击聚焦边框取 30%，与组件原先的透明度口径一致。
+        theme.colors.table_active = accent.opacity(0.2);
+        theme.colors.table_active_border = accent;
+        theme.colors.list_active = accent.opacity(0.2);
+        theme.colors.list_active_border = accent;
+        // `selection` 同时用于文字选中区与表格右击行的高亮边框。
+        theme.colors.selection = accent.opacity(0.3);
     });
 }
 

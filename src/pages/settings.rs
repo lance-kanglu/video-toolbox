@@ -32,13 +32,14 @@ impl AppView {
     fn settings_nav(&self) -> AnyElement {
         let palette = self.palette;
         v_flex()
-            .w(px(190.))
+            .w(px(200.))
             .h_full()
             .flex_shrink_0()
             .bg(palette.muted_bg)
             .border_r_1()
             .border_color(palette.border)
-            .p(px(10.))
+            .px(px(8.))
+            .py(px(10.))
             .gap(px(2.))
             .child(nav_entry("外部工具", palette))
             .into_any_element()
@@ -86,17 +87,20 @@ fn tool_field(field: &ToolField, palette: Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// 导航当前项：参考 demo 的中性 accent 观感，只靠字重与文字色区分。
+///
+/// 不染 primary、也不铺背景：默认主题里 accent 与导航底色同值，铺了也看不出差别。
 fn nav_entry(label: &'static str, palette: Palette) -> AnyElement {
     div()
-        .h(px(30.))
+        .h(px(32.))
         .w_full()
         .flex()
         .items_center()
-        .px(px(10.))
+        .px(px(12.))
         .rounded(palette.radius)
-        .bg(palette.primary.opacity(0.12))
         .text_sm()
-        .text_color(palette.primary)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.accent_foreground)
         .child(label)
         .into_any_element()
 }
