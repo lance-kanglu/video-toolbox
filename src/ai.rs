@@ -164,7 +164,103 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_status, extract_content, strip_code_fence, truncate};
+    use super::{describe_status, extract_content, strip_code_fence, summarize, truncate};
+    use crate::config::AiConfig;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// 起一个只应答一次的本地 HTTP 服务，返回它的根地址与「收到的请求」。
+    ///
+    /// 读到 300 毫秒没有新数据就当作请求发完了：ureq 用的是 keep-alive，
+    /// 客户端在拿到响应之前不会主动断开。
+    fn serve_once(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            // 读到「头部结束 + Content-Length 指定的正文长度」为止；读超时兜底。
+            let mut expected: Option<usize> = None;
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&buffer[..read]);
+                        if expected.is_none()
+                            && let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let headers = String::from_utf8_lossy(&request[..index]).to_lowercase();
+                            let length = headers
+                                .split("\r\n")
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            expected = Some(index + 4 + length);
+                        }
+                        if expected.is_some_and(|total| request.len() >= total) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn summary_round_trip_sends_bearer_and_reads_the_first_choice() {
+        let (base_url, server) =
+            serve_once(200, r###"{"choices":[{"message":{"content":"## 总结"}}]}"###);
+        let config = AiConfig {
+            base_url,
+            api_key: "sk-test".to_string(),
+            ..Default::default()
+        };
+        let summary = summarize(&config, "转写文字").unwrap();
+        assert_eq!(summary, "## 总结");
+
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /chat/completions"), "{request}");
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer sk-test"),
+            "{request}"
+        );
+        assert!(request.contains("转写文字"), "{request}");
+    }
+
+    #[test]
+    fn a_rejected_key_reads_as_a_key_problem() {
+        let (base_url, server) = serve_once(401, r#"{"error":{"message":"bad key"}}"#);
+        let config = AiConfig {
+            base_url,
+            api_key: "sk-test".to_string(),
+            ..Default::default()
+        };
+        let error = summarize(&config, "文字").unwrap_err();
+        assert!(error.contains("API Key"), "{error}");
+        assert!(error.contains("bad key"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_missing_key_is_reported_before_any_request() {
+        let error = summarize(&AiConfig::default(), "文字").unwrap_err();
+        assert!(error.contains("API Key"), "{error}");
+    }
 
     #[test]
     fn content_comes_from_the_first_choice() {
