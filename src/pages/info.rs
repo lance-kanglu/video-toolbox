@@ -50,11 +50,17 @@ impl AppView {
                     .child(
                         h_flex()
                             .w_full()
-                            .justify_start()
+                            .items_center()
+                            .justify_between()
                             .mt(px(4.))
-                            .gap(px(8.))
-                            .child(self.copy_all.clone())
-                            .child(self.clear_all.clone()),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(self.copy_all.clone())
+                                    .child(self.clear_all.clone()),
+                            )
+                            .child(self.undo.clone()),
                     ),
             )
             .into_any_element()

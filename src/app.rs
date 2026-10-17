@@ -10,13 +10,15 @@ use crate::theme::{self, Palette};
 use crate::tools::{self, Tool};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, IconName as ComponentIconName, ThemeMode, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSegmented};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
 pub const PAGE_ENV: &str = "VIDEO_TOOLBOX_PAGE";
@@ -144,6 +146,18 @@ impl ToolField {
     }
 }
 
+/// 可撤销的操作：删除一行，或一次清空整张表。
+enum UndoAction {
+    Delete {
+        order: u64,
+        entry: MediaEntry,
+    },
+    Clear {
+        entries: Vec<(u64, MediaEntry)>,
+        sort: Option<(usize, ColumnSort)>,
+    },
+}
+
 /// 详情表格的委托：行数据在这里，右键菜单通过弱引用把动作送回外壳。
 pub(crate) struct EntriesTable {
     pub(crate) entries: Vec<MediaEntry>,
@@ -152,16 +166,21 @@ pub(crate) struct EntriesTable {
     next_order: u64,
     /// 当前排序列与方向；新行插入后按它重新排一次，刷新时也用它还原表头图标。
     sort: Option<(usize, ColumnSort)>,
+    /// 用户拖出来的列宽；表格刷新时用它覆盖列定义里的默认宽度。
+    widths: Rc<RefCell<Vec<Pixels>>>,
+    undo: Vec<UndoAction>,
     view: WeakEntity<AppView>,
 }
 
 impl EntriesTable {
-    fn new(view: WeakEntity<AppView>) -> Self {
+    fn new(view: WeakEntity<AppView>, widths: Rc<RefCell<Vec<Pixels>>>) -> Self {
         Self {
             entries: Vec::new(),
             order: Vec::new(),
             next_order: 0,
             sort: None,
+            widths,
+            undo: Vec::new(),
             view,
         }
     }
@@ -180,21 +199,61 @@ impl EntriesTable {
         }
     }
 
+    /// 删除一行并记一次撤销点。
     pub(crate) fn remove(&mut self, row_ix: usize) -> Option<MediaEntry> {
         if row_ix >= self.entries.len() {
             return None;
         }
-        self.order.remove(row_ix);
-        Some(self.entries.remove(row_ix))
+        let order = self.order.remove(row_ix);
+        let entry = self.entries.remove(row_ix);
+        self.undo.push(UndoAction::Delete {
+            order,
+            entry: entry.clone(),
+        });
+        Some(entry)
     }
 
-    /// 清空并返回移除的行数。
+    /// 清空并返回移除的行数。整次清空只记一个撤销点。
     pub(crate) fn clear(&mut self) -> usize {
         let count = self.entries.len();
-        self.entries.clear();
+        if count == 0 {
+            return 0;
+        }
+
+        let entries: Vec<(u64, MediaEntry)> = self
+            .order
+            .iter()
+            .copied()
+            .zip(self.entries.drain(..))
+            .collect();
         self.order.clear();
-        self.sort = None;
+        let sort = self.sort.take();
+        self.undo.push(UndoAction::Clear { entries, sort });
         count
+    }
+
+    /// 撤销上一次删除或清空；返回给状态栏的一句话。
+    pub(crate) fn undo(&mut self) -> Option<String> {
+        match self.undo.pop()? {
+            UndoAction::Delete { order, entry } => {
+                let name = entry.file_name.clone();
+                self.entries.push(entry);
+                self.order.push(order);
+                self.resort_current();
+                Some(format!("已撤销删除 {name}"))
+            }
+            UndoAction::Clear { entries, sort } => {
+                let count = entries.len();
+                // 清空之后可能又拖入了新文件：把恢复的旧行与现有行合并，再按当前排序落位。
+                let mut restored = entries;
+                restored.extend(self.order.iter().copied().zip(self.entries.drain(..)));
+                self.order = restored.iter().map(|(order, _)| *order).collect();
+                self.entries = restored.into_iter().map(|(_, entry)| entry).collect();
+                self.sort = sort;
+                self.resort_current();
+                Some(format!("已撤销清空，恢复 {count} 条"))
+            }
+        }
     }
 
     /// 按表格当前顺序去重信息标签，供「全部复制」使用。
@@ -207,6 +266,14 @@ impl EntriesTable {
             }
         }
         tags
+    }
+
+    /// 按当前排序重排；没有排序时按插入顺序还原。
+    fn resort_current(&mut self) {
+        match self.sort {
+            Some((col_ix, sort)) => self.sort_rows(col_ix, sort),
+            None => self.sort_rows(0, ColumnSort::Default),
+        }
     }
 
     /// 按某一列重排；插入顺序与行数据成对搬运，回到 `Default` 时能还原。
@@ -265,7 +332,12 @@ impl TableDelegate for EntriesTable {
             4 => Column::new("audio_codec", "音频流编码").width(px(130.)),
             _ => Column::new("audio_meta", "采样率与码率").width(px(168.)),
         };
-        let column = column.resizable(false).movable(false).sortable();
+        // 用户拖过列宽就以拖出来的为准；表格刷新会重建列定义，不写回来宽度就会弹回默认。
+        let column = match self.widths.borrow().get(col_ix).copied() {
+            Some(width) => column.width(width),
+            None => column,
+        };
+        let column = column.resizable(true).movable(false).sortable();
         match self.sort {
             Some((active_col, sort)) if active_col == col_ix => column.sort(sort),
             _ => column,
@@ -342,9 +414,10 @@ pub(crate) struct AppView {
     pub(crate) mode_override: bool,
     nav: Entity<GradientSegmented>,
     mode_switch: Entity<GradientSegmented>,
-    /// 信息页表格下方的两个操作按钮。
+    /// 信息页表格下方的操作按钮：左侧批量操作，右侧撤销。
     pub(crate) copy_all: Entity<GradientButton>,
     pub(crate) clear_all: Entity<GradientButton>,
+    pub(crate) undo: Entity<GradientButton>,
     pub(crate) table: Entity<TableState<EntriesTable>>,
     pub(crate) pending: usize,
     pub(crate) status: SharedString,
@@ -434,14 +507,30 @@ impl AppView {
                     })
             })
         };
+        let undo = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("撤销操作")
+                    .tooltip("撤销上一次删除条目或清空列表")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.undo_last(cx)).ok();
+                    })
+            })
+        };
 
+        let column_widths = Rc::new(RefCell::new(Vec::new()));
         let table = cx.new(|cx| {
-            TableState::new(EntriesTable::new(weak.clone()), window, cx)
-                .row_selectable(true)
-                .col_selectable(false)
-                .sortable(true)
-                .col_resizable(false)
-                .col_movable(false)
+            TableState::new(
+                EntriesTable::new(weak.clone(), column_widths.clone()),
+                window,
+                cx,
+            )
+            .row_selectable(true)
+            .col_selectable(false)
+            .sortable(true)
+            .col_resizable(true)
+            .col_movable(false)
         });
 
         let mut subscriptions = Vec::new();
@@ -459,6 +548,16 @@ impl AppView {
                     this.on_tool_edited(tool, text, cx);
                 },
             ));
+        }
+
+        // 列宽变化由表格事件回传；存进共享数组，刷新重建列定义时原样写回。
+        {
+            let widths = column_widths.clone();
+            subscriptions.push(cx.subscribe(&table, move |_, _, event: &TableEvent, _| {
+                if let TableEvent::ColumnWidthsChanged(changed) = event {
+                    *widths.borrow_mut() = changed.clone();
+                }
+            }));
         }
 
         // 跟随系统深浅色：手动选过之后不再跟随。
@@ -480,6 +579,7 @@ impl AppView {
             mode_switch,
             copy_all,
             clear_all,
+            undo,
             table,
             pending: 0,
             status: SharedString::from("就绪"),
@@ -625,6 +725,22 @@ impl AppView {
             self.set_status("列表已经是空的", cx);
         } else {
             self.set_status(format!("已清空列表，共移除 {removed} 条"), cx);
+        }
+    }
+
+    /// 撤销上一次删除或清空，结果回显到状态栏。
+    pub(crate) fn undo_last(&mut self, cx: &mut Context<Self>) {
+        let message = self.table.update(cx, |table, cx| {
+            let message = table.delegate_mut().undo();
+            if message.is_some() {
+                table.refresh(cx);
+                cx.notify();
+            }
+            message
+        });
+        match message {
+            Some(message) => self.set_status(message, cx),
+            None => self.set_status("没有可撤销的操作", cx),
         }
     }
 
