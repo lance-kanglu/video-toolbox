@@ -49,7 +49,7 @@ impl AppView {
             .child(
                 div()
                     .px(px(16.))
-                    .pt(px(12.))
+                    .pt(px(16.))
                     .pb(px(6.))
                     .text_base()
                     .font_weight(FontWeight::BOLD)
@@ -71,7 +71,6 @@ impl AppView {
         let palette = self.palette;
         v_flex()
             .w_full()
-            .max_w(px(720.))
             .gap(px(6.))
             .child(section_title("外部工具", palette))
             .child(section_desc(
