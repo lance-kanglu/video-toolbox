@@ -1,6 +1,6 @@
 # video-toolbox
 
-视频工具箱：把视频文件拖进窗口，读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率，并可把一行信息复制成 `1080p HEVC-10bit AAC` 形式的信息标签。
+视频工具箱：把视频文件拖进窗口即可读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率；也可以填一个 B 站 / YouTube 链接，走 **yt-dlp 下载 → Whisper 本地转写 → AI 模型总结** 这条链路，并把每次下载的四个文件统一管理起来。
 
 > 当前版本：**v0.1** (版本号以 `Cargo.toml` 为准)
 
@@ -13,8 +13,12 @@
 | Rust | ≥1.85 | 使用 `edition 2024` |
 | gpui-kit | 0.7.3 | 唯一直接 GUI 依赖，带出 gpui / gpui-base / gpui-component / assets |
 | gpui-kit-skeuomorph | 0.1.3 | 拟物样式与组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
-| FFmpeg | ≥4.2 | 提供 `ffprobe`，优先使用；也可在设置界面手动指定 |
+| FFmpeg | ≥4.2 | 提供 `ffprobe` 与 `ffmpeg`；下载后的音视频合流也用它 |
 | MediaInfo | ≥24.01 | 兜底分析工具；也可在设置界面手动指定 |
+| Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
+| yt-dlp | — | 首次下载时由 `yt-dlp` crate 自动装到配置目录的 `bin` 下，无需手动安装 |
+
+`FFprobe` / `MediaInfo` / `Whisper-Server` 都可以在设置界面手动指定；`ffmpeg` 与 `yt-dlp` 缺哪个由 `yt-dlp` crate 自己补。
 
 ### 具体步骤
 
@@ -27,9 +31,9 @@ cargo run
 
 组件库按 `rev` 锁定在 `Cargo.toml`；改库时先提交库，再把这里的 `rev` 更新到新提交。
 
-首次编译要构建 wgpu 全家桶，耗时较长且没有输出，不是卡死；之后只改自身代码是秒级。
+首次编译要构建 wgpu 全家桶与整套下载依赖，耗时较长且没有输出，不是卡死；之后只改自身代码是秒级。
 
-调试构建同样是 Windows 窗口子系统：双击与 `cargo run` 都不带控制台，代价是 `println!` 没有输出。程序内调用 `ffprobe` / `mediainfo` 时一律带 `CREATE_NO_WINDOW`，不会闪黑窗口。
+调试构建同样是 Windows 窗口子系统：双击与 `cargo run` 都不带控制台，代价是 `println!` 没有输出。程序内调用 `ffprobe` / `mediainfo` / `ffmpeg` / `Whisper-Server` 时一律带 `CREATE_NO_WINDOW`，不会闪黑窗口。
 
 ## 使用说明
 
@@ -38,7 +42,7 @@ cargo run
 - 启动窗口 1024 × 640，最小 600 × 400，启动时水平垂直居中；
 - 启动时读取系统浅 / 深色并跟随；顶栏右侧「浅色 | 深色」可手动切换，手动选过之后本次运行不再跟随系统；
 - 启动时读取系统主题色并写成 primary 颜色；表格 / 列表的选中底色与右击聚焦边框也从它推导 (底色 20%、边框 30%)；
-- 顶栏下边与状态栏上边各有一条 1px 分隔线；
+- 顶栏下边与状态栏上边各有一条 1px 分隔线；状态栏右侧常驻显示 FFprobe / MediaInfo / Whisper 三件工具的就绪状态；
 - 顶栏与状态栏透出 Windows 11 的 Mica 系统材质 (build 22621 起)，内容区保持不透明；系统不支持时整窗退回不透明底色。
 
 ### 信息界面
@@ -53,17 +57,47 @@ cargo run
 
 码率先取 ffprobe 的 `bit_rate`，其次取 Matroska 的 `BPS` 标签，最后用 mediainfo 补缺；容器头里根本没有记录码率时 (例如 ffmpeg 封装的 MKV)，这一栏只显示采样率。
 
+### 下载界面
+
+1. 在「视频链接」里粘贴链接；YouTube 需要登录态的视频，在「cookies.txt 路径」里填 Netscape 格式的 cookies 文件；
+2. 「执行操作」四选一：**仅完整下载 / 仅下载音频 / 下载音频并总结 / 完整下载并总结**，默认停在「下载音频并总结」；
+3. 按「开始」后，进度条依次走过下载、合成、转写、总结；「重置」清空两个输入框，并把执行操作恢复默认项；
+4. 下载完成的文件按视频标题分目录存放，一个视频一个文件夹：
+
+   | 文件 | 说明 |
+   | --- | --- |
+   | `video.mp4` | 合成后的完整视频；仅在选了「完整下载」时存在 |
+   | `audio.<ext>` | 纯音频流，保留原容器扩展名 (常见为 `m4a`) |
+   | `transcript.txt` | Whisper 转写出的纯文本 |
+   | `summary.md` | AI 生成的 Markdown 总结 |
+
+5. 「总结预览」渲染最近一次生成的总结；「下载管理」表格列出历史记录，`视频 / 音频 / 转写 / 总结` 四列按磁盘上文件是否还在显示「存在」或「缺失」。右击记录可以打开所在文件夹、打开对应的文件，或「移除记录」——只删记录，磁盘上的文件保留。
+
+> **注意：** 视频与音频是分别下载后再用 ffmpeg 合流的，所以「仅完整下载」也会临时下载音频流；合成完成后中间文件会被删掉。
+
+> **提示：** 总结预览与下载管理表格都是固定高度，内容多时整页上下滚动；下载记录的 `downloads.json` 放在配置目录里，重启后仍然在。
+
 ### 设置界面
 
-- 外部工具优先从环境变量读取，其次按 PATH 搜索；
 - 左侧导航顶部是 `text_base()` 的「设置导航」标题，底色浅色取主题灰、深色固定 `#232323`；当前项只靠字重与中性前景色区分，不染系统主题色、也不铺背景；
-- 路径输入框直接用 `gpui-kit-skeuomorph` 的 `DoubleBorderInput` 组件，输入状态由组件持有；「浏览」「自动」不带图标、整体靠右，输入框自动延伸占满剩余宽度；
-- 「浏览」手动选择可执行文件，「自动」重新按环境变量 / PATH 检测；
-- 手动指定的路径会写入配置文件，字段为 `null` 表示重新跟随自动检测。
+- **外部工具**：FFprobe / MediaInfo / Whisper-Server 三个路径。优先从环境变量读取，其次按 PATH 搜索；「浏览」手动选择可执行文件，「自动」重新检测；手动指定的路径写入配置文件，字段为 `null` 表示重新跟随自动检测；
+- **Whisper 参数**：模型 (`tiny` / `base` / `small` / `medium` / `large-v3` / `distil-large-v3`)、语言 (`auto` / `zh` / `en` / `ja`)、设备 (`auto` / `cpu` / `cuda`)。服务由程序按需拉起：参数变化或服务没响应时重启，端口上已有别人启动的 Whisper 服务则直接复用；本程序启动的服务在窗口关闭时一并结束；
+- **AI 模型**：API 地址、API Key (默认打码，点眼睛显示)、模型名与提示词。总结请求只发各服务商都认的 `model` / `messages` / `temperature` / `stream`，超时 180 秒，429 与 5xx 自动重试；
+- **下载**：下载目录；留空则用默认的 `%USERPROFILE%\Downloads\video-toolbox`。
+
+路径输入框与提示词输入框都直接用 `gpui-kit-skeuomorph` 的 `DoubleBorderInput` 组件，输入状态由组件持有；提示词是多行输入，高度随内容在 3 ~ 8 行之间自动增长。
 
 #### 配置文件目录
 
-默认 `%APPDATA%\video-toolbox\config.json`。启动参数 `--config-dir <目录>` 可以把这一次运行的配置换到别处，调试与截图核对时用它避免污染真实配置：
+默认 `%APPDATA%\video-toolbox\`：
+
+| 文件 | 说明 |
+| --- | --- |
+| `config.json` | 外部工具路径、下载目录、Whisper 参数与 AI 模型设置 |
+| `downloads.json` | 下载记录 (标题、时间与四个文件的路径) |
+| `bin\` | 自动下载的 `yt-dlp.exe` 与 `ffmpeg.exe` |
+
+启动参数 `--config-dir <目录>` 可以把这一次运行的配置换到别处，调试与截图核对时用它避免污染真实配置：
 
 ```bash
 cargo run -- --config-dir D:\temp\video-toolbox
@@ -75,6 +109,7 @@ cargo run -- --config-dir D:\temp\video-toolbox
 | --- | --- |
 | `FFPROBE` / `FFPROBE_PATH` | ffprobe 可执行文件本身或它所在的目录 |
 | `MEDIAINFO` / `MEDIAINFO_PATH` | mediainfo 可执行文件本身或它所在的目录 |
+| `WHISPER_SERVER` / `WHISPER_SERVER_PATH` | Whisper-Server 可执行文件本身或它所在的目录 |
 | `VIDEO_TOOLBOX_THEME` | `light` / `dark`，强制启动主题，等同手动选过 |
 | `VIDEO_TOOLBOX_PAGE` | `info` / `download` / `convert` / `settings`，指定启动页面 |
 
@@ -90,6 +125,26 @@ python utils/window_capture.py --launch-exe "target/debug/video-toolbox.exe" \
 
 Mica 材质画在窗口背后，`PrintWindow` 抓不到；要核材质得用屏幕 `BitBlt`。
 
+下载链路有一条真联网的端到端测试，默认忽略，要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`：
+
+```bash
+VIDEO_TOOLBOX_TEST_URL="https://www.bilibili.com/video/BV1GJ411x7h7" \
+VIDEO_TOOLBOX_TEST_ACTION=audio \
+cargo test -- --ignored a_real_download
+```
+
+`VIDEO_TOOLBOX_TEST_ACTION` 可取 `audio` (默认) / `video` / `summary`；`summary` 会真的拉起 Whisper-Server 转写，但没有 API Key 时会在总结这一步停下，正好用来核对转写产物。
+
+## 常见问题
+
+- **首次下载前要等一会儿**：`yt-dlp.exe` 与缺失的 `ffmpeg.exe` 会从 GitHub 自动下载到配置目录的 `bin\`，状态栏会显示「首次使用，正在下载 yt-dlp…」。
+- **B 站下载 403**：视频与音频流都带着 yt-dlp 给出的 `Referer` 等请求头去抓；如果仍然 403，多半是链接需要登录态，填上 `cookies.txt` 再试。
+- **YouTube 提示需要登录**：在浏览器里导出 Netscape 格式的 `cookies.txt`，填到「cookies.txt 路径」。
+- **转写结果是空的**：Whisper-Server 默认开启 VAD，纯音乐或没有人声的音频会被过滤成空文本，此时不会生成总结。
+- **Whisper 启动失败 (退出码 1)**：多半是端口被占用，或选的模型本地没有缓存又处于离线环境；换端口或先用 `Whisper-Server.exe --model <名称>` 单独启动一次让它下载权重。
+- **下载很慢或中途失败**：部分 CDN 会中途断开连接，程序会把同一路流重试两次；仍然失败时状态栏会给出具体原因。
+- **许可证**：`yt-dlp` crate 是 GPL-3.0-only，分发本程序的二进制前先确认这一点。
+
 ## 更新说明
 
 ### v0.1
@@ -97,8 +152,10 @@ Mica 材质画在窗口背后，`PrintWindow` 抓不到；要核材质得用屏�
 - 顶栏渐变描边按钮组切换「信息 / 下载 / 转换 / 设置」，右侧按钮组指示并切换浅色 / 深色；
 - 顶栏下边、状态栏上边各有一条 1px 分隔线；
 - 信息界面：直接在表格上拖放分析、列排序与列宽调整、条目右键菜单 (复制信息标签 / 删除条目，无图标，删除项用语义色)，以及表格下方的「全部复制」「清空列表」「撤销操作」；
-- 设置界面：左侧带「设置导航」标题的灰色导航 (深色 `#232323`) 与「外部工具」区块，FFprobe / MediaInfo 路径直接使用 `DoubleBorderInput` 组件，「浏览」「自动」无图标并靠右对齐，路径写入配置文件；
+- 下载界面：视频链接、cookies.txt 路径与「执行操作」下拉菜单三等分一行，默认「下载音频并总结」；「开始」「重置」下方是进度条、固定高度的总结预览 Markdown 区与固定高度的下载管理表格；右击记录可打开文件或移除记录；
+- 下载链路：`yt-dlp` crate 取元数据与抓流、ffmpeg 合流、Whisper-Server 转写、OpenAI 兼容接口总结，四类文件按视频标题分目录保存，记录写入 `downloads.json`；
+- 设置界面：左侧带「设置导航」标题的灰色导航 (深色 `#232323`) 与「外部工具 / Whisper 参数 / AI 模型 / 下载」四节；FFprobe / MediaInfo / Whisper-Server 路径用 `DoubleBorderInput`，「浏览」「自动」无图标并靠右对齐；Whisper 三个下拉菜单、AI 四个输入框与下载目录都即时写回配置；
 - 启动跟随系统深浅色与主题色，顶栏与状态栏挂 Windows 11 Mica 材质；
 - 表格选中底色与右击聚焦边框跟随系统主题色；设置导航当前项用中性色，不染主题色、也不铺背景；
 - 调试与发布构建都不带控制台，调用外部命令不闪黑窗口；
-- 下载与转换界面暂时留空。
+- 转换界面暂时留空。
