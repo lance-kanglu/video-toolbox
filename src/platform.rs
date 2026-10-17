@@ -1,0 +1,291 @@
+//! 窗口层接线：系统主题色、DWM 标题栏深浅与 Mica 系统背景材质。
+//!
+//! 这里只碰窗口与系统信息，不知道宿主界面长什么样，所以留在应用外壳而不进样式库。
+//! 非 Windows 目标全部退化为 no-op，保证跨平台仍能编译。
+//!
+//! 材质的两条硬约束：
+//! 1. 窗口背景取 `MicaBackdrop` 时才按半透明合成；系统不支持时保持 `Opaque`；
+//! 2. 挂材质失败必须把窗口还原成不透明 ——「透明 + 没材质」透出来的是桌面本身，
+//!    比不做更糟。界面只认 [`mica_active`] 这一个状态量。
+
+use gpui_kit::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 材质真的被 DWM 收下了 (而不是系统够不够格)。
+static MICA_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// `DWMWA_SYSTEMBACKDROP_TYPE` 到 Windows 11 22H2 (build 22621) 才有。
+const MICA_MIN_BUILD: u32 = 22621;
+
+/// DWM 画在窗口背后的材质是否已经生效。
+pub fn mica_active() -> bool {
+    MICA_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// 系统版本够不够格挂材质。决定窗口要不要按非不透明创建。
+pub fn mica_supported() -> bool {
+    #[cfg(windows)]
+    {
+        windows_build() >= MICA_MIN_BUILD
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 挂 Mica，返回是否真的挂上；失败会把窗口背景还原成不透明。
+///
+/// 要排在界面构造之前调用：界面里的主题同步会读 [`mica_active`]。
+pub fn apply_mica(window: &Window) -> bool {
+    #[cfg(windows)]
+    let applied = mica_supported() && {
+        use std::ffi::c_void;
+        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+        const DWMSBT_MAINWINDOW: i32 = 2;
+        hwnd_of(window).is_some_and(|hwnd| unsafe {
+            ffi::DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &DWMSBT_MAINWINDOW as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+        })
+    };
+    #[cfg(not(windows))]
+    let applied = false;
+
+    if !applied {
+        // 挂不上就别留一个透明窗口：没有材质时透出来的是桌面本身。
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+    }
+    MICA_ACTIVE.store(applied, Ordering::Relaxed);
+    applied
+}
+
+/// 让 DWM 非客户区 (标题栏与窗口边框) 跟随应用深浅色。
+pub fn set_titlebar_dark(window: &Window, dark: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+        let Some(hwnd) = hwnd_of(window) else {
+            return false;
+        };
+        let value: i32 = if dark { 1 } else { 0 };
+        let ok = |attribute: u32| unsafe {
+            ffi::DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &value as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+        };
+        // 属性号 20 从 Windows 10 2004 起才有，老系统只认 19。
+        ok(DWMWA_USE_IMMERSIVE_DARK_MODE) || ok(DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, dark);
+        false
+    }
+}
+
+/// 标题栏同步的缓存。渲染每帧都调用，但只在目标或系统外观真的变了时才碰系统接口。
+#[derive(Default)]
+pub struct TitlebarAppearance {
+    applied: Option<(bool, WindowAppearance)>,
+}
+
+impl TitlebarAppearance {
+    pub fn sync(&mut self, window: &Window, dark: bool) {
+        let system = window.appearance();
+        // 缓存必须连当时的系统外观一起记：系统主题一变，GPUI 会把非客户区改回系统
+        // 那一套；此时应用主题和目标 dark 都没变，只比 dark 就再也不会纠正。
+        if self.applied == Some((dark, system)) {
+            return;
+        }
+        if set_titlebar_dark(window, dark) {
+            self.applied = Some((dark, system));
+        }
+    }
+}
+
+/// 读取系统主题色 (0xRRGGBB)。
+///
+/// 注册表三处按可靠性排：AccentPalette 第 4 项 (偏移 12) 与 WinRT 的 Accent 逐位相同；
+/// AccentColorMenu 老系统也有；DWM 那份在关掉「标题栏显示主题色」后就不再刷新，只能垫底。
+pub fn system_accent() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        const ACCENT_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+        const DWM_KEY: &str = "Software\\Microsoft\\Windows\\DWM";
+
+        if let Some(bytes) = reg_binary(ACCENT_KEY, "AccentPalette") {
+            // 8 个色调各 4 字节，第 4 项是基准色；形状不对就别猜。
+            if bytes.len() >= 16 {
+                let value = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                return Some(abgr_to_rgb(value));
+            }
+        }
+        if let Some(value) = reg_dword(ACCENT_KEY, "AccentColorMenu") {
+            return Some(abgr_to_rgb(value));
+        }
+        if let Some(value) = reg_dword(DWM_KEY, "AccentColor") {
+            return Some(abgr_to_rgb(value));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 32 位 ABGR (与 Win32 的 COLORREF 同序) 转 0xRRGGBB。
+pub fn abgr_to_rgb(value: u32) -> u32 {
+    ((value & 0x0000_00ff) << 16) | (value & 0x0000_ff00) | ((value >> 16) & 0x0000_00ff)
+}
+
+#[cfg(windows)]
+fn hwnd_of(window: &Window) -> Option<isize> {
+    use raw_window_handle::RawWindowHandle;
+    match raw_window_handle::HasWindowHandle::window_handle(window)
+        .ok()?
+        .as_raw()
+    {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+mod ffi {
+    use std::ffi::c_void;
+
+    pub type Hkey = isize;
+    /// `HKEY_CURRENT_USER` 预定义句柄：0xFFFFFFFF80000001 符号扩展到 64 位。
+    pub const HKEY_CURRENT_USER: Hkey = 0xffff_ffff_8000_0001u64 as isize;
+
+    pub const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
+    pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn RegGetValueW(
+            hkey: Hkey,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        pub fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        pub fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct OsVersionInfoW {
+        pub size: u32,
+        pub major: u32,
+        pub minor: u32,
+        pub build: u32,
+        pub platform: u32,
+        pub csd: [u16; 128],
+    }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn reg_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    let subkey = wide(subkey);
+    let value = wide(value);
+    let mut size = 64u32;
+    let mut data = vec![0u8; size as usize];
+    let mut kind = 0u32;
+    let status = unsafe {
+        ffi::RegGetValueW(
+            ffi::HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            ffi::RRF_RT_REG_BINARY,
+            &mut kind,
+            data.as_mut_ptr() as *mut c_void,
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    data.truncate(size as usize);
+    Some(data)
+}
+
+#[cfg(windows)]
+fn reg_dword(subkey: &str, value: &str) -> Option<u32> {
+    use std::ffi::c_void;
+    let subkey = wide(subkey);
+    let value = wide(value);
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut kind = 0u32;
+    let status = unsafe {
+        ffi::RegGetValueW(
+            ffi::HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            ffi::RRF_RT_REG_DWORD,
+            &mut kind,
+            &mut data as *mut u32 as *mut c_void,
+            &mut size,
+        )
+    };
+    (status == 0).then_some(data)
+}
+
+#[cfg(windows)]
+fn windows_build() -> u32 {
+    let mut info = ffi::OsVersionInfoW {
+        size: std::mem::size_of::<ffi::OsVersionInfoW>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        csd: [0; 128],
+    };
+    let status = unsafe { ffi::RtlGetVersion(&mut info) };
+    if status == 0 { info.build } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::abgr_to_rgb;
+
+    #[test]
+    fn abgr_channels_map_to_rgb() {
+        // 蓝色主题色、金色 (DWM 那份常是过期的旧色) 与另一种蓝。
+        assert_eq!(abgr_to_rgb(0x00D47800), 0x0078_D4);
+        assert_eq!(abgr_to_rgb(0xFF00B9FF), 0x00FF_B900);
+        assert_eq!(abgr_to_rgb(0xFFC06700), 0x0000_67C0);
+    }
+}

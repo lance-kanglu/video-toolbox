@@ -1,0 +1,73 @@
+//! 视频工具箱：启动入口、窗口参数与启动主题。
+//!
+//! 顺序有讲究：启动主题要在开窗之前算好 (首帧才是对的)，材质要在界面构造之前挂上
+//! (界面构造时的主题同步要读材质是否真的生效)。
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod config;
+mod pages;
+mod platform;
+mod probe;
+mod theme;
+mod tools;
+
+use gpui_kit::*;
+
+fn main() {
+    let config = config::Config::load();
+    // 系统够格才按非不透明创建；挂不上会由 apply_mica 还原成不透明。
+    let background = if platform::mica_supported() {
+        WindowBackgroundAppearance::MicaBackdrop
+    } else {
+        WindowBackgroundAppearance::Opaque
+    };
+
+    gpui_kit::application()
+        // 漏掉 assets 时所有图标静默不渲染，且不报错。
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            // 组件内建文案 (日期选择、剪贴板提示等) 中文化。
+            gpui_kit::component::set_locale("zh-CN");
+
+            let startup = theme::StartupTheme::resolve(cx);
+
+            gpui_kit::open_window(
+                WindowOptions {
+                    // 客户区逻辑像素：1024 × 640，取显示器可见区域的中心。
+                    window_bounds: Some(WindowBounds::centered(size(px(1024.), px(640.)), cx)),
+                    // 最小 600 × 400。
+                    window_min_size: Some(size(px(600.), px(400.))),
+                    window_background: background,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("视频工具箱".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    // 挂材质要排在界面构造之前：界面里的主题同步会读 mica_active()。
+                    platform::apply_mica(window);
+                    // 主题 + 系统主题色 + 根表面处理；返回内容区要用的不透明调色板。
+                    let palette = startup.apply(cx);
+                    platform::set_titlebar_dark(window, startup.mode.is_dark());
+
+                    cx.new(|cx| {
+                        app::AppView::new(
+                            startup.mode,
+                            startup.primary,
+                            startup.forced,
+                            palette,
+                            config,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("打开窗口失败");
+        });
+}
