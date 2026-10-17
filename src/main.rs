@@ -2,8 +2,12 @@
 //!
 //! 顺序有讲究：启动主题要在开窗之前算好 (首帧才是对的)，材质要在界面构造之前挂上
 //! (界面构造时的主题同步要读材质是否真的生效)。
+//!
+//! 窗口子系统无条件取 Windows：调试构建也不带控制台，双击与 `cargo run` 都是一样的
+//! 观感。代价是 `println!` 不再有输出；调用外部命令由调用方带 `CREATE_NO_WINDOW`，
+//! 与这里配套 (见 `probe::run`)。
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod config;

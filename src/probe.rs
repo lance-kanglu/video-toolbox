@@ -140,33 +140,24 @@ fn mediainfo_info(exe: &Path, path: &Path) -> Result<MediaInfo, String> {
     Ok(parse_mediainfo(&json))
 }
 
-/// 运行外部命令。GUI 产物没有控制台，子进程默认会弹一个黑窗口，所以先带
-/// `CREATE_NO_WINDOW`；个别环境下句柄继承会报 WinError 6，这时去掉标志重试一次。
+/// 运行外部命令。窗口子系统没有控制台，子进程若是控制台程序 (ffprobe / mediainfo)
+/// 会自己弹一个黑窗口，所以必须带 `CREATE_NO_WINDOW`。
+///
+/// 失败时不能去掉这个标志重试：去掉之后子进程会拿到一个新控制台，黑窗口一闪而过，
+/// 正是这里要避免的。启动不了就原样报回状态栏。
 fn run(exe: &Path, args: &[&str], file: &Path) -> Result<Vec<u8>, String> {
-    let build = |no_window: bool| {
-        let mut command = Command::new(exe);
-        command.args(args).arg(file).stdin(Stdio::null());
-        #[cfg(windows)]
-        if no_window {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(not(windows))]
-        let _ = no_window;
-        command
-    };
-
-    match build(true).output() {
-        Ok(output) => finish(output),
-        #[cfg(windows)]
-        Err(first) => match build(false).output() {
-            Ok(output) => finish(output),
-            Err(_) => Err(format!("无法启动 ({first})")),
-        },
-        #[cfg(not(windows))]
-        Err(error) => Err(format!("无法启动 ({error})")),
+    let mut command = Command::new(exe);
+    command.args(args).arg(file).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
+    command
+        .output()
+        .map_err(|error| format!("无法启动 ({error})"))
+        .and_then(finish)
 }
 
 fn finish(output: Output) -> Result<Vec<u8>, String> {

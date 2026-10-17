@@ -54,10 +54,8 @@ pub struct Palette {
     /// 弱底色 (顶栏之外的浅色分区、拖放区)。
     pub muted_bg: Hsla,
     pub primary: Hsla,
-    pub ring: Hsla,
     pub radius: Pixels,
     pub radius_lg: Pixels,
-    pub dark: bool,
 }
 
 impl Palette {
@@ -70,10 +68,8 @@ impl Palette {
             muted: theme.muted_foreground,
             muted_bg: theme.muted,
             primary: theme.primary,
-            ring: theme.ring,
             radius: theme.radius,
             radius_lg: theme.radius_lg,
-            dark: theme.mode.is_dark(),
         }
     }
 }

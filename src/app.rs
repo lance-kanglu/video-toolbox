@@ -8,14 +8,13 @@ use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
 use crate::theme::{self, Palette};
 use crate::tools::{self, Tool};
-use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
-use gpui_kit::component::{IconName as ComponentIconName, ThemeMode, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName as ComponentIconName, ThemeMode, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{GradientButton, GradientSegmented};
+use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSegmented};
 use std::path::{Path, PathBuf};
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
@@ -68,6 +67,8 @@ impl Page {
 pub(crate) struct ToolField {
     pub(crate) tool: Tool,
     pub(crate) input: Entity<InputState>,
+    /// 双层边框输入框的外观与聚焦环由样式库组件负责。
+    pub(crate) field: Entity<DoubleBorderInput>,
     pub(crate) browse: Entity<GradientButton>,
     pub(crate) auto_button: Entity<GradientButton>,
     /// 当前真正会拿去调用的可执行文件；`None` 表示没找到。
@@ -103,6 +104,8 @@ impl ToolField {
             input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         }
 
+        let field = cx.new(|cx| DoubleBorderInput::new(input.clone(), window, cx));
+
         let browse = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -132,6 +135,7 @@ impl ToolField {
         Self {
             tool,
             input,
+            field,
             browse,
             auto_button,
             resolved,
@@ -205,24 +209,23 @@ impl TableDelegate for EntriesTable {
         row_ix: usize,
         menu: PopupMenu,
         _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         if self.entries.get(row_ix).is_none() {
             return menu;
         }
         let view = self.view.clone();
         let view_for_delete = self.view.clone();
+        // 删除是不可逆操作：用主题的语义色 (danger) 标出来，菜单项本身不带图标。
+        let danger = cx.theme().danger;
 
         menu.item(
-            PopupMenuItem::new("复制信息标签")
-                .icon(IconName::ClipboardCopy)
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.copy_entry(row_ix, cx)).ok();
-                }),
+            PopupMenuItem::new("复制信息标签").on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| this.copy_entry(row_ix, cx)).ok();
+            }),
         )
         .item(
-            PopupMenuItem::new("删除条目")
-                .icon(IconName::Trash)
+            PopupMenuItem::element(move |_, _| div().text_color(danger).child("删除条目"))
                 .on_click(move |_, _, cx| {
                     view_for_delete
                         .update(cx, |this, cx| this.remove_entry(row_ix, cx))
@@ -595,6 +598,7 @@ impl AppView {
     }
 
     fn top_bar(&self) -> AnyElement {
+        let palette = self.palette;
         div()
             .h(px(TOP_BAR_HEIGHT))
             .w_full()
@@ -603,6 +607,8 @@ impl AppView {
             .items_center()
             .justify_between()
             .px(px(16.))
+            .border_b_1()
+            .border_color(palette.border)
             .child(self.nav.clone())
             .child(self.mode_switch.clone())
             .into_any_element()
@@ -626,6 +632,8 @@ impl AppView {
             .px(px(16.))
             .text_xs()
             .text_color(palette.muted)
+            .border_t_1()
+            .border_color(palette.border)
             .child(div().truncate().child(self.status.clone()))
             .child(
                 div()

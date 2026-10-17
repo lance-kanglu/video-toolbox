@@ -55,7 +55,6 @@ impl AppView {
 
     fn drop_zone(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        let primary = palette.primary;
         div()
             .id("info-drop-zone")
             .w_full()
@@ -71,7 +70,6 @@ impl AppView {
             .items_center()
             .justify_center()
             .gap(px(8.))
-            .hover(move |style| style.border_color(primary))
             .child(
                 Icon::new(IconName::Upload)
                     .with_size(Size::Large)
