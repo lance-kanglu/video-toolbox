@@ -8,45 +8,66 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
+    /// 下载合流与音频处理都要用；yt-dlp 缺它时会自己下载。
+    Ffmpeg,
     Ffprobe,
     Mediainfo,
     /// 本地语音转文字服务 (Whisper-Server)。
     Whisper,
+    /// 下载元数据与抓流；yt-dlp crate 缺它时会自己下载。
+    Ytdlp,
 }
 
 impl Tool {
     pub fn label(self) -> &'static str {
         match self {
+            Tool::Ffmpeg => "FFmpeg",
             Tool::Ffprobe => "FFprobe",
             Tool::Mediainfo => "MediaInfo",
             Tool::Whisper => "Whisper-Server",
+            Tool::Ytdlp => "yt-dlp",
         }
     }
 
     pub fn exe(self) -> &'static str {
         match self {
+            Tool::Ffmpeg => "ffmpeg",
             Tool::Ffprobe => "ffprobe",
             Tool::Mediainfo => "mediainfo",
             Tool::Whisper => "Whisper-Server",
+            Tool::Ytdlp => "yt-dlp",
         }
     }
 
     /// 优先读取的专用环境变量。
     pub fn env_vars(self) -> &'static [&'static str] {
         match self {
+            Tool::Ffmpeg => &["FFMPEG", "FFMPEG_PATH"],
             Tool::Ffprobe => &["FFPROBE", "FFPROBE_PATH"],
             Tool::Mediainfo => &["MEDIAINFO", "MEDIAINFO_PATH"],
             Tool::Whisper => &["WHISPER_SERVER", "WHISPER_SERVER_PATH"],
+            Tool::Ytdlp => &["YT_DLP", "YT_DLP_PATH", "YTDLP"],
         }
     }
 
     pub fn placeholder(self) -> &'static str {
         match self {
+            Tool::Ffmpeg => "未检测到 FFmpeg，下载时会自动获取",
             Tool::Ffprobe => "未检测到 FFprobe，请点击「自动」或「浏览」",
             Tool::Mediainfo => "未检测到 MediaInfo，请点击「自动」或「浏览」",
             Tool::Whisper => "未检测到 Whisper-Server，请点击「自动」或「浏览」",
+            Tool::Ytdlp => "未检测到 yt-dlp，下载时会自动获取",
         }
     }
+}
+
+/// 配置目录 `bin` 下由程序托管的可执行文件路径 (下载回来的那份)。
+pub fn bundled_path(bin_dir: &Path, tool: Tool) -> PathBuf {
+    let name = exe_candidates(tool.exe())
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| tool.exe().to_string());
+    bin_dir.join(name)
 }
 
 /// 自动检测：先看专用环境变量，再按 PATH 搜索。

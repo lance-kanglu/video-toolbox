@@ -17,7 +17,7 @@ use gpui_kit_skeuomorph::gradient_select;
 /// 相邻两节之间的留白。
 const SECTION_GAP: f32 = 24.;
 
-const SECTIONS: [&str; 4] = ["外部工具", "Whisper 参数", "AI 模型", "下载"];
+const SECTIONS: [&str; 4] = ["外部工具", "Whisper 参数", "AI 模型", "保存"];
 
 impl AppView {
     pub(crate) fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -77,9 +77,11 @@ impl AppView {
                 "所需的外部工具会优先从环境变量中自动读取，亦可在下方手动重新指定",
                 palette,
             ))
-            .child(div().mt(px(12.)).child(tool_field(&self.ffprobe, palette)))
+            .child(div().mt(px(12.)).child(tool_field(&self.ffmpeg, palette)))
+            .child(div().mt(px(8.)).child(tool_field(&self.ffprobe, palette)))
             .child(div().mt(px(8.)).child(tool_field(&self.mediainfo, palette)))
             .child(div().mt(px(8.)).child(tool_field(&self.whisper, palette)))
+            .child(div().mt(px(8.)).child(tool_field(&self.ytdlp, palette)))
             .into_any_element()
     }
 
@@ -112,7 +114,7 @@ impl AppView {
             .gap(px(6.))
             .child(section_title("Whisper 参数", palette))
             .child(section_desc(
-                "音频转文字由本机的 Whisper-Server 完成；首次使用某个模型时服务端会自动下载权重",
+                "音频转文字由本机的 Whisper-Server 完成，首次使用某个模型时服务端会自动下载权重",
                 palette,
             ))
             .child(row)
@@ -126,7 +128,7 @@ impl AppView {
             .gap(px(6.))
             .child(section_title("AI 模型", palette))
             .child(section_desc(
-                "总结会调用 OpenAI 兼容的 chat/completions 接口；地址里不要漏掉服务商要求的路径前缀 (如 /v1)",
+                "总结会调用 OpenAI 兼容的 chat/completions 接口，地址里不要漏掉服务商要求的路径前缀 (如 /v1)",
                 palette,
             ))
             .child(
@@ -154,9 +156,9 @@ impl AppView {
         v_flex()
             .w_full()
             .gap(px(6.))
-            .child(section_title("下载", palette))
+            .child(section_title("保存", palette))
             .child(section_desc(
-                "视频、音频、转写与总结按视频标题分目录存放；留空则使用默认目录",
+                "视频、音频、转写与总结按视频标题分目录存放，留空则保存到用户下载文件夹下的默认目录",
                 palette,
             ))
             .child(
@@ -170,7 +172,7 @@ impl AppView {
                                 div()
                                     .text_sm()
                                     .text_color(palette.text)
-                                    .child("下载目录"),
+                                    .child("下载保存目录"),
                             )
                             .child(
                                 h_flex()
@@ -278,8 +280,8 @@ impl AppView {
         self.config.downloads_dir = stored;
         self.config.save();
         let message = match value.is_empty() {
-            true => "下载目录已恢复默认".to_string(),
-            false => format!("下载目录已设为 {value}"),
+            true => "下载保存目录已恢复默认".to_string(),
+            false => format!("下载保存目录已设为 {value}"),
         };
         self.set_status(message, cx);
     }
@@ -289,7 +291,7 @@ impl AppView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(SharedString::from("选择下载目录")),
+            prompt: Some(SharedString::from("选择下载保存目录")),
         };
         let receiver = cx.prompt_for_paths(options);
         cx.spawn(async move |this, cx| {
@@ -302,7 +304,7 @@ impl AppView {
                     this.config.save();
                     let input = field_input(&this.downloads_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    this.set_status(format!("下载目录已设为 {text}"), cx);
+                    this.set_status(format!("下载保存目录已设为 {text}"), cx);
                 })
                 .ok();
             }

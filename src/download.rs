@@ -158,6 +158,9 @@ pub struct JobRequest {
     pub task: JobTask,
     pub downloads_dir: PathBuf,
     pub bin_dir: PathBuf,
+    /// 设置里解析出来的 FFmpeg / yt-dlp；两个都为 `None` 时才去下载。
+    pub ffmpeg: Option<PathBuf>,
+    pub ytdlp: Option<PathBuf>,
     pub whisper_exe: PathBuf,
     pub whisper: WhisperConfig,
     pub ai: AiConfig,
@@ -841,26 +844,34 @@ async fn ensure_binaries(
         .map_err(|error| format!("无法创建工具目录 {}：{error}", bin_dir.display()))?;
     validate_local_binaries(bin_dir);
 
-    let ytdlp = match resolve_ytdlp(bin_dir) {
+    // 解析顺序：设置里已找到的 (环境变量 / PATH / 手动指定 / 托管目录) → 托管目录 →
+    // 自动下载。下载走的是后台线程，界面照常轮询进度。
+    let ytdlp = match request.ytdlp.clone().filter(|path| path.is_file()) {
         Some(path) => path,
-        None => {
-            set_phase(state, Phase::Preparing, 0.8, "首次使用，正在下载 yt-dlp…");
-            LibraryInstaller::new(bin_dir.clone())
-                .install_youtube(None)
-                .await
-                .map_err(|error| format!("下载 yt-dlp 失败：{}", describe(&error)))?
-        }
+        None => match resolve_ytdlp(bin_dir) {
+            Some(path) => path,
+            None => {
+                set_phase(state, Phase::Preparing, 0.8, "首次使用，正在下载 yt-dlp…");
+                LibraryInstaller::new(bin_dir.clone())
+                    .install_youtube(None)
+                    .await
+                    .map_err(|error| format!("下载 yt-dlp 失败：{}", describe(&error)))?
+            }
+        },
     };
 
-    let ffmpeg = match resolve_ffmpeg(bin_dir) {
+    let ffmpeg = match request.ffmpeg.clone().filter(|path| path.is_file()) {
         Some(path) => path,
-        None => {
-            set_phase(state, Phase::Preparing, 1.2, "首次使用，正在下载 ffmpeg…");
-            LibraryInstaller::new(bin_dir.clone())
-                .install_ffmpeg(None)
-                .await
-                .map_err(|error| format!("下载 ffmpeg 失败：{}", describe(&error)))?
-        }
+        None => match resolve_ffmpeg(bin_dir) {
+            Some(path) => path,
+            None => {
+                set_phase(state, Phase::Preparing, 1.2, "首次使用，正在下载 ffmpeg…");
+                LibraryInstaller::new(bin_dir.clone())
+                    .install_ffmpeg(None)
+                    .await
+                    .map_err(|error| format!("下载 ffmpeg 失败：{}", describe(&error)))?
+            }
+        },
     };
 
     Ok((ytdlp, ffmpeg))
@@ -1092,6 +1103,8 @@ mod tests {
             },
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
+            ffmpeg: None,
+            ytdlp: None,
             whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
                 .unwrap_or_else(|| std::path::PathBuf::from("unused.exe")),
             whisper: crate::config::WhisperConfig::default(),

@@ -89,10 +89,15 @@ impl ToolField {
         tool: Tool,
         stored: Option<&str>,
         weak: WeakEntity<AppView>,
+        bin_dir: &Path,
         window: &mut Window,
         cx: &mut Context<AppView>,
     ) -> Self {
-        let detected = tools::detect(tool);
+        // 环境变量 → PATH → 配置目录下由程序托管的那一份 (下载回来的 ffmpeg / yt-dlp)。
+        let detected = tools::detect(tool).or_else(|| {
+            let bundled = tools::bundled_path(bin_dir, tool);
+            bundled.is_file().then_some(bundled)
+        });
         let manual = stored
             .map(str::trim)
             .filter(|text| !text.is_empty())
@@ -489,9 +494,11 @@ pub(crate) struct AppView {
     pub(crate) table: Entity<TableState<EntriesTable>>,
     pub(crate) pending: usize,
     pub(crate) status: SharedString,
+    pub(crate) ffmpeg: ToolField,
     pub(crate) ffprobe: ToolField,
     pub(crate) mediainfo: ToolField,
     pub(crate) whisper: ToolField,
+    pub(crate) ytdlp: ToolField,
 
     // —— 下载页 ——
     pub(crate) download_url: Entity<DoubleBorderInput>,
@@ -560,10 +567,20 @@ impl AppView {
         let weak = cx.entity().downgrade();
         let page = Page::from_env().unwrap_or(Page::Info);
 
+        let bin_dir = config.bin_dir();
+        let ffmpeg = ToolField::new(
+            Tool::Ffmpeg,
+            config.ffmpeg.as_deref(),
+            weak.clone(),
+            &bin_dir,
+            window,
+            cx,
+        );
         let ffprobe = ToolField::new(
             Tool::Ffprobe,
             config.ffprobe.as_deref(),
             weak.clone(),
+            &bin_dir,
             window,
             cx,
         );
@@ -571,6 +588,7 @@ impl AppView {
             Tool::Mediainfo,
             config.mediainfo.as_deref(),
             weak.clone(),
+            &bin_dir,
             window,
             cx,
         );
@@ -578,6 +596,15 @@ impl AppView {
             Tool::Whisper,
             config.whisper_server.as_deref(),
             weak.clone(),
+            &bin_dir,
+            window,
+            cx,
+        );
+        let ytdlp = ToolField::new(
+            Tool::Ytdlp,
+            config.ytdlp.as_deref(),
+            weak.clone(),
+            &bin_dir,
             window,
             cx,
         );
@@ -747,7 +774,7 @@ impl AppView {
             cx,
             window,
             &config.downloads_dir().display().to_string(),
-            "下载文件保存目录",
+            "默认目录在用户下载文件夹下",
             false,
         );
         let downloads_dir_browse = {
@@ -755,7 +782,7 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择下载目录")
+                    .tooltip("选择下载保存目录")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_downloads_dir(cx))
                             .ok();
@@ -781,9 +808,11 @@ impl AppView {
 
         let mut subscriptions = Vec::new();
         for (tool, input) in [
+            (Tool::Ffmpeg, ffmpeg.input(cx)),
             (Tool::Ffprobe, ffprobe.input(cx)),
             (Tool::Mediainfo, mediainfo.input(cx)),
             (Tool::Whisper, whisper.input(cx)),
+            (Tool::Ytdlp, ytdlp.input(cx)),
         ] {
             subscriptions.push(cx.subscribe(
                 &input,
@@ -880,9 +909,11 @@ impl AppView {
             table,
             pending: 0,
             status: SharedString::from("就绪"),
+            ffmpeg,
             ffprobe,
             mediainfo,
             whisper,
+            ytdlp,
             download_url,
             download_cookies,
             download_cookies_browse,
@@ -1089,17 +1120,21 @@ impl AppView {
 
     fn tool_field(&self, tool: Tool) -> &ToolField {
         match tool {
+            Tool::Ffmpeg => &self.ffmpeg,
             Tool::Ffprobe => &self.ffprobe,
             Tool::Mediainfo => &self.mediainfo,
             Tool::Whisper => &self.whisper,
+            Tool::Ytdlp => &self.ytdlp,
         }
     }
 
     fn tool_field_mut(&mut self, tool: Tool) -> &mut ToolField {
         match tool {
+            Tool::Ffmpeg => &mut self.ffmpeg,
             Tool::Ffprobe => &mut self.ffprobe,
             Tool::Mediainfo => &mut self.mediainfo,
             Tool::Whisper => &mut self.whisper,
+            Tool::Ytdlp => &mut self.ytdlp,
         }
     }
 
@@ -1131,9 +1166,11 @@ impl AppView {
         }
         let stored = if auto { None } else { Some(text.clone()) };
         match tool {
+            Tool::Ffmpeg => self.config.ffmpeg = stored,
             Tool::Ffprobe => self.config.ffprobe = stored,
             Tool::Mediainfo => self.config.mediainfo = stored,
             Tool::Whisper => self.config.whisper_server = stored,
+            Tool::Ytdlp => self.config.ytdlp = stored,
         }
         self.config.save();
 
@@ -1153,9 +1190,11 @@ impl AppView {
             field.resolved = detected.clone();
         }
         match tool {
+            Tool::Ffmpeg => self.config.ffmpeg = None,
             Tool::Ffprobe => self.config.ffprobe = None,
             Tool::Mediainfo => self.config.mediainfo = None,
             Tool::Whisper => self.config.whisper_server = None,
+            Tool::Ytdlp => self.config.ytdlp = None,
         }
         self.config.save();
         self.write_tool_text(tool, text, window, cx);
@@ -1204,9 +1243,11 @@ impl AppView {
             field.resolved = Some(path);
         }
         match tool {
+            Tool::Ffmpeg => self.config.ffmpeg = Some(text.clone()),
             Tool::Ffprobe => self.config.ffprobe = Some(text.clone()),
             Tool::Mediainfo => self.config.mediainfo = Some(text.clone()),
             Tool::Whisper => self.config.whisper_server = Some(text.clone()),
+            Tool::Ytdlp => self.config.ytdlp = Some(text.clone()),
         }
         self.config.save();
         self.write_tool_text(tool, text.clone(), window, cx);

@@ -125,9 +125,11 @@ impl AiConfig {
 
 pub struct Config {
     pub dir: PathBuf,
+    pub ffmpeg: Option<String>,
     pub ffprobe: Option<String>,
     pub mediainfo: Option<String>,
     pub whisper_server: Option<String>,
+    pub ytdlp: Option<String>,
     /// 下载根目录；`None` 表示用 [`Self::downloads_dir`] 的默认值。
     pub downloads_dir: Option<String>,
     pub whisper: WhisperConfig,
@@ -179,9 +181,11 @@ impl Config {
     /// 写回磁盘。失败保持静默：配置只是便利项，不该挡住界面。
     pub fn save(&self) {
         let file = ConfigFile {
+            ffmpeg: self.ffmpeg.clone(),
             ffprobe: self.ffprobe.clone(),
             mediainfo: self.mediainfo.clone(),
             whisper_server: self.whisper_server.clone(),
+            ytdlp: self.ytdlp.clone(),
             downloads_dir: self.downloads_dir.clone(),
             whisper: self.whisper.clone(),
             ai: self.ai.clone(),
@@ -195,9 +199,11 @@ impl Config {
     }
 
     fn apply(&mut self, file: ConfigFile) {
+        self.ffmpeg = file.ffmpeg;
         self.ffprobe = file.ffprobe;
         self.mediainfo = file.mediainfo;
         self.whisper_server = file.whisper_server;
+        self.ytdlp = file.ytdlp;
         self.downloads_dir = file.downloads_dir;
         self.whisper = file.whisper;
         self.ai = file.ai;
@@ -208,9 +214,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             dir: default_dir(),
+            ffmpeg: None,
             ffprobe: None,
             mediainfo: None,
             whisper_server: None,
+            ytdlp: None,
             downloads_dir: None,
             whisper: WhisperConfig::default(),
             ai: AiConfig::default(),
@@ -222,9 +230,11 @@ impl Default for Config {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ConfigFile {
+    ffmpeg: Option<String>,
     ffprobe: Option<String>,
     mediainfo: Option<String>,
     whisper_server: Option<String>,
+    ytdlp: Option<String>,
     downloads_dir: Option<String>,
     whisper: WhisperConfig,
     ai: AiConfig,
@@ -237,6 +247,9 @@ impl ConfigFile {
             return Self::default();
         };
         let mut file = Self::default();
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffmpeg")) {
+            file.ffmpeg = normalize_optional(text);
+        }
         if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffprobe"))
         {
             file.ffprobe = normalize_optional(text);
@@ -249,6 +262,9 @@ impl ConfigFile {
             serde_json::from_value::<Option<String>>(value_of(&value, "whisper_server"))
         {
             file.whisper_server = normalize_optional(text);
+        }
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ytdlp")) {
+            file.ytdlp = normalize_optional(text);
         }
         if let Ok(Some(text)) =
             serde_json::from_value::<Option<String>>(value_of(&value, "downloads_dir"))
