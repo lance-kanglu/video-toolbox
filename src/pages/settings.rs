@@ -8,17 +8,12 @@ use crate::config::{
     WHISPER_DEVICE_KEY, WHISPER_DEVICES, WHISPER_LANGUAGE_KEY, WHISPER_LANGUAGES,
     WHISPER_MODEL_KEY, WHISPER_MODELS,
 };
-use crate::pages::{section_desc, section_title};
+use crate::pages::{NAV_WIDTH, nav_entry, section_desc, section_title, side_nav};
 use crate::theme::Palette;
 use gpui_kit::component::{Size, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::gradient_select;
 
-/// 深色导航底色：比内容区的 #262626 再暗一档，与 demo 的侧栏一致。
-const NAV_BG_DARK: u32 = 0x232323;
-/// 导航栏宽度；算三等分的下拉菜单宽度时要用。
-const NAV_WIDTH: f32 = 208.;
 /// 相邻两节之间的留白。
 const SECTION_GAP: f32 = 24.;
 
@@ -56,48 +51,20 @@ impl AppView {
 
     fn settings_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        let background: Hsla = if self.mode.is_dark() {
-            rgb(NAV_BG_DARK).into()
-        } else {
-            palette.muted_bg
-        };
         let mut entries = Vec::new();
         for (index, title) in SECTIONS.into_iter().enumerate() {
             entries.push(nav_entry(
+                "settings-nav",
                 index,
                 title,
                 palette,
                 index == self.settings_section,
                 cx,
+                move |this, cx| this.select_settings_section(index, cx),
             ));
         }
 
-        v_flex()
-            .w(px(NAV_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .bg(background)
-            .border_r_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .px(px(16.))
-                    .pt(px(16.))
-                    .pb(px(6.))
-                    .text_base()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.text)
-                    .child("设置导航"),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .px(px(8.))
-                    .pb(px(10.))
-                    .gap(px(2.))
-                    .children(entries),
-            )
-            .into_any_element()
+        side_nav("设置导航", palette, self.mode.is_dark(), entries)
     }
 
     fn tools_section(&self) -> AnyElement {
@@ -395,44 +362,5 @@ fn select_field(label: &'static str, palette: Palette, control: AnyElement) -> A
         .gap(px(4.))
         .child(div().text_sm().text_color(palette.text).child(label))
         .child(control)
-        .into_any_element()
-}
-
-/// 导航项：32px 高、12px 横向内边距、圆角取主题半径。
-///
-/// 选中铺 `accent` 底 + `accent_foreground` 文字 + MEDIUM 字重；未选中是
-/// `muted_foreground`，悬停时变成与选中一致的 accent 底与前景色。
-fn nav_entry(
-    index: usize,
-    label: &'static str,
-    palette: Palette,
-    selected: bool,
-    cx: &mut Context<AppView>,
-) -> AnyElement {
-    let accent = palette.accent;
-    let accent_foreground = palette.accent_foreground;
-    div()
-        .id(("settings-nav", index))
-        .h(px(32.))
-        .w_full()
-        .flex()
-        .items_center()
-        .px(px(12.))
-        .rounded(palette.radius)
-        .text_sm()
-        .cursor_pointer()
-        .when(selected, |this| {
-            this.bg(accent)
-                .text_color(accent_foreground)
-                .font_weight(FontWeight::MEDIUM)
-        })
-        .when(!selected, |this| {
-            this.text_color(palette.muted)
-                .hover(move |this| this.bg(accent).text_color(accent_foreground))
-        })
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.select_settings_section(index, cx)
-        }))
         .into_any_element()
 }

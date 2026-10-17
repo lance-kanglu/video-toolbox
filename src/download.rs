@@ -14,6 +14,7 @@ use crate::whisper::WhisperService;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
@@ -138,11 +139,23 @@ impl DownloadRecord {
     }
 }
 
-/// 一次下载请求：界面在手按「开始」时把所有参数拍成一份，之后不再读界面状态。
+/// 任务类型：一次完整下载，或对已有记录补做转写 / 总结。
+#[derive(Clone)]
+pub enum JobTask {
+    Download {
+        url: String,
+        cookies: Option<PathBuf>,
+        action: DownloadAction,
+    },
+    /// 只重跑转写，适用于转写文件缺失的记录。
+    Retranscribe { record: DownloadRecord },
+    /// 只重跑总结；转写也缺失时先补转写。
+    Resummarize { record: DownloadRecord },
+}
+
+/// 一次任务的请求：界面在下手时把所有参数拍成一份，之后不再读界面状态。
 pub struct JobRequest {
-    pub url: String,
-    pub cookies: Option<PathBuf>,
-    pub action: DownloadAction,
+    pub task: JobTask,
     pub downloads_dir: PathBuf,
     pub bin_dir: PathBuf,
     pub whisper_exe: PathBuf,
@@ -162,14 +175,49 @@ pub struct JobState {
 
 /// 任务结束时的产出：记录、总结预览与错误各一份，互不排斥。
 pub struct JobOutcome {
-    /// 一个文件都没落下时为 `None`，此时不新增记录。
+    /// 一个文件都没落下时为 `None`，此时不新增也不更新记录。
     pub record: Option<DownloadRecord>,
     pub summary: Option<String>,
     pub error: Option<String>,
+    /// 用户点了「终止」：界面已经收掉进度条，不必再改状态文案。
+    pub cancelled: bool,
+}
+
+/// 取消开关。下载在等待完成的循环里每 200 毫秒看一次，其余阶段在边界上看。
+#[derive(Default)]
+pub struct JobControl {
+    cancelled: AtomicBool,
+}
+
+impl JobControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 界面点「终止」时调用；任务会在下一个检查点收尾。
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// 任务在阶段边界上提前收尾的信号。
+enum RunError {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<String> for RunError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 /// 起一个后台线程跑完整任务；返回后由界面轮询 [`JobState`]。
-pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>) {
+pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<JobControl>) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -178,43 +226,64 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>) {
         let result = match runtime {
             // 任务里一处 panic 不该让界面一直停在「下载中」。
             Ok(runtime) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runtime.block_on(execute(request, &state))
+                runtime.block_on(execute(request, &state, &control))
             }))
             .unwrap_or_else(|_| JobOutcome {
                 record: None,
                 summary: None,
                 error: Some("下载线程异常退出".to_string()),
+                cancelled: false,
             }),
             Err(error) => JobOutcome {
                 record: None,
                 summary: None,
                 error: Some(format!("无法创建下载运行时：{error}")),
+                cancelled: false,
             },
         };
         if let Ok(mut guard) = state.lock() {
-            guard.phase = if result.error.is_some() {
-                Phase::Failed
+            if result.cancelled {
+                guard.phase = Phase::Idle;
+            } else if result.error.is_some() {
+                guard.phase = Phase::Failed;
             } else {
                 guard.progress = 100.0;
-                Phase::Finished
-            };
+                guard.phase = Phase::Finished;
+            }
             guard.result = Some(result);
         }
     });
 }
 
-async fn execute(request: JobRequest, state: &Arc<Mutex<JobState>>) -> JobOutcome {
-    let mut record = DownloadRecord::new(&request.url);
-    match run(&request, state, &mut record).await {
+async fn execute(
+    request: JobRequest,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+) -> JobOutcome {
+    let mut record = match &request.task {
+        JobTask::Download { url, .. } => DownloadRecord::new(url),
+        JobTask::Retranscribe { record } | JobTask::Resummarize { record } => record.clone(),
+    };
+
+    let result = run(&request, state, control, &mut record).await;
+    match result {
         Ok(summary) => JobOutcome {
             record: record.has_files().then_some(record),
             summary,
             error: None,
+            cancelled: false,
         },
-        Err(error) => JobOutcome {
+        Err(RunError::Cancelled) => JobOutcome {
+            record: record.has_files().then_some(record),
+            summary: None,
+            error: None,
+            cancelled: true,
+        },
+        Err(RunError::Failed(error)) => JobOutcome {
             record: record.has_files().then_some(record),
             summary: None,
             error: Some(error),
+            cancelled: false,
         },
     }
 }
@@ -222,15 +291,79 @@ async fn execute(request: JobRequest, state: &Arc<Mutex<JobState>>) -> JobOutcom
 async fn run(
     request: &JobRequest,
     state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
     record: &mut DownloadRecord,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, RunError> {
+    match &request.task {
+        JobTask::Download {
+            url,
+            cookies,
+            action,
+        } => {
+            run_download(
+                request,
+                url,
+                cookies.as_deref(),
+                *action,
+                state,
+                control,
+                record,
+            )
+            .await
+        }
+        JobTask::Retranscribe { .. } => {
+            let audio = audio_of(record)?;
+            let folder = record.folder.clone();
+            let text = transcribe(request, &audio, state, control).await?;
+            write_transcript(&folder, record, &text).await?;
+            Ok(None)
+        }
+        JobTask::Resummarize { .. } => {
+            let folder = record.folder.clone();
+            let text = match record.transcript.as_ref().filter(|path| path.is_file()) {
+                Some(path) => tokio::fs::read_to_string(path)
+                    .await
+                    .map_err(|error| RunError::Failed(format!("读取转写结果失败：{error}")))?,
+                None => {
+                    let audio = audio_of(record)?;
+                    let text = transcribe(request, &audio, state, control).await?;
+                    write_transcript(&folder, record, &text).await?;
+                    text
+                }
+            };
+            let content = summarize(request, &text, state, control).await?;
+            write_summary(&folder, record, &content).await?;
+            Ok(Some(content))
+        }
+    }
+}
+
+fn audio_of(record: &DownloadRecord) -> Result<PathBuf, RunError> {
+    record
+        .audio
+        .as_ref()
+        .filter(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| RunError::Failed("该记录里没有可用的音频文件".to_string()))
+}
+
+async fn run_download(
+    request: &JobRequest,
+    url: &str,
+    cookies: Option<&Path>,
+    action: DownloadAction,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+    record: &mut DownloadRecord,
+) -> Result<Option<String>, RunError> {
     set_phase(state, Phase::Preparing, 0.5, "正在准备 yt-dlp 与 ffmpeg…");
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
+    check(control)?;
 
     let mut builder = Downloader::builder(Libraries::new(ytdlp.clone(), ffmpeg), &request.downloads_dir)
         // yt-dlp 取元数据与 ffmpeg 合流都受这个超时管；长视频给到 15 分钟。
         .with_timeout(Duration::from_secs(900));
-    if let Some(cookies) = &request.cookies {
+    if let Some(cookies) = cookies {
         builder = builder.with_cookies(cookies);
     }
     let downloader = builder
@@ -240,8 +373,37 @@ async fn run(
 
     let forwarder = tokio::spawn(forward_events(downloader.subscribe_events(), state.clone()));
 
+    let result = download_with(
+        request,
+        url,
+        cookies,
+        action,
+        &downloader,
+        &ytdlp,
+        state,
+        control,
+        record,
+    )
+    .await;
+    forwarder.abort();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_with(
+    request: &JobRequest,
+    url: &str,
+    cookies: Option<&Path>,
+    action: DownloadAction,
+    downloader: &Downloader,
+    ytdlp: &Path,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+    record: &mut DownloadRecord,
+) -> Result<Option<String>, RunError> {
     set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
-    let video = fetch_video(&ytdlp, &request.url, request.cookies.as_deref()).await?;
+    let video = fetch_video(ytdlp, url, cookies).await?;
+    check(control)?;
 
     record.title = clean_title(&video.title, &video.id);
     let folder = unique_folder(&request.downloads_dir, &record.title);
@@ -256,31 +418,32 @@ async fn run(
     // 不用 `DownloadBuilder::execute`：它并发抓两路，B 站的 CDN 上有一路会以
     // 「error decoding response body」告终，而同样的流单独抓是稳定的。
     let mut video_stream = None;
-    if request.action.wants_video() {
+    if action.wants_video() {
         let format = video
             .select_video_format(VideoQuality::Best, VideoCodecPreference::Any)
-            .ok_or_else(|| "该视频没有可用的视频流".to_string())?;
+            .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
         // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
         let path = folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
-        download_stream(&downloader, format, &path).await?;
+        download_stream(downloader, format, &path, control).await?;
         video_stream = Some(path);
     }
 
     let mut audio_path = None;
     // 只要出完整视频，就一定要先有音频流才能合成。
-    if request.action.wants_video() || request.action.wants_audio() {
+    if action.wants_video() || action.wants_audio() {
         let format = video
             .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
-            .ok_or_else(|| "该视频没有可用的纯音频流".to_string())?;
+            .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
         let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
-        download_stream(&downloader, format, &path).await?;
+        download_stream(downloader, format, &path, control).await?;
         audio_path = Some(path);
     }
+    check(control)?;
 
     if let Some(stream) = video_stream {
         let audio = audio_path
             .as_ref()
-            .ok_or_else(|| "缺少音频流，无法合成视频".to_string())?;
+            .ok_or_else(|| RunError::Failed("缺少音频流，无法合成视频".to_string()))?;
         set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
         let output = folder.join("video.mp4");
         let merged = downloader
@@ -288,64 +451,122 @@ async fn run(
             .await
             .map_err(|error| format!("合成视频失败：{}", describe(&error)))?;
         if !merged.is_file() {
-            return Err(format!("合成后的视频不存在：{}", merged.display()));
+            return Err(RunError::Failed(format!(
+                "合成后的视频不存在：{}",
+                merged.display()
+            )));
         }
         let _ = tokio::fs::remove_file(&stream).await;
         record.video = Some(merged);
         // 只是完整下载时，音频只是合成用的中间件，不留也不记录。
-        if !request.action.wants_audio() {
+        if !action.wants_audio() {
             let _ = tokio::fs::remove_file(audio).await;
             audio_path = None;
         }
     }
     record.audio = audio_path.clone();
-    forwarder.abort();
+    check(control)?;
 
     let mut transcript = None;
-    if request.action.wants_transcript() {
-        let audio = audio_path.ok_or_else(|| "没有音频文件可供转写".to_string())?;
-        set_phase(state, Phase::Transcribing, 74.0, "正在转写音频…");
-
-        let service = request.whisper_service.clone();
-        let exe = request.whisper_exe.clone();
-        let config = request.whisper.clone();
-        let state_for_note = state.clone();
-        let text = tokio::task::spawn_blocking(move || {
-            service.transcribe(&exe, &config, &audio, &|detail| {
-                set_phase(&state_for_note, Phase::Transcribing, 74.0, detail);
-            })
-        })
-        .await
-        .map_err(|error| format!("转写任务异常：{error}"))??;
-
-        let path = folder.join("transcript.txt");
-        tokio::fs::write(&path, &text)
-            .await
-            .map_err(|error| format!("写入转写结果失败：{error}"))?;
-        record.transcript = Some(path);
+    if action.wants_transcript() {
+        let audio = audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
+        let text = transcribe(request, &audio, state, control).await?;
+        write_transcript(&folder, record, &text).await?;
         transcript = Some(text);
     }
 
-    let mut summary = None;
-    if request.action.wants_summary() {
-        let text = transcript.ok_or_else(|| "没有转写文字可供总结".to_string())?;
-        set_phase(state, Phase::Summarizing, 88.0, "正在生成总结…");
-
-        let config = request.ai.clone();
-        let content = tokio::task::spawn_blocking(move || ai::summarize(&config, &text))
-            .await
-            .map_err(|error| format!("总结任务异常：{error}"))??;
-
-        let path = folder.join("summary.md");
-        tokio::fs::write(&path, &content)
-            .await
-            .map_err(|error| format!("写入总结失败：{error}"))?;
-        record.summary = Some(path);
-        summary = Some(content);
-    }
+    let summary = if action.wants_summary() {
+        let text = transcript.ok_or_else(|| RunError::Failed("没有转写文字可供总结".to_string()))?;
+        let content = summarize(request, &text, state, control).await?;
+        write_summary(&folder, record, &content).await?;
+        Some(content)
+    } else {
+        None
+    };
 
     set_phase(state, Phase::Finished, 100.0, "完成");
     Ok(summary)
+}
+
+fn check(control: &JobControl) -> Result<(), RunError> {
+    if control.is_cancelled() {
+        Err(RunError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// 转写一步：起 Whisper 服务并等它出文本，期间不可中断，回来后检查一次取消。
+async fn transcribe(
+    request: &JobRequest,
+    audio: &Path,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+) -> Result<String, RunError> {
+    check(control)?;
+    set_phase(state, Phase::Transcribing, 74.0, "正在转写音频…");
+
+    let service = request.whisper_service.clone();
+    let exe = request.whisper_exe.clone();
+    let config = request.whisper.clone();
+    let audio = audio.to_path_buf();
+    let state_for_note = state.clone();
+    let text = tokio::task::spawn_blocking(move || {
+        service.transcribe(&exe, &config, &audio, &|detail| {
+            set_phase(&state_for_note, Phase::Transcribing, 74.0, detail);
+        })
+    })
+    .await
+    .map_err(|error| RunError::Failed(format!("转写任务异常：{error}")))??;
+
+    check(control)?;
+    Ok(text)
+}
+
+/// 总结一步：同样不可中断，回来后检查取消，避免把已终止任务的结果落盘。
+async fn summarize(
+    request: &JobRequest,
+    transcript: &str,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+) -> Result<String, RunError> {
+    check(control)?;
+    set_phase(state, Phase::Summarizing, 88.0, "正在生成总结…");
+
+    let config = request.ai.clone();
+    let transcript = transcript.to_string();
+    let content = tokio::task::spawn_blocking(move || ai::summarize(&config, &transcript))
+        .await
+        .map_err(|error| RunError::Failed(format!("总结任务异常：{error}")))??;
+
+    check(control)?;
+    Ok(content)
+}
+
+async fn write_transcript(
+    folder: &Path,
+    record: &mut DownloadRecord,
+    text: &str,
+) -> Result<(), RunError> {
+    let path = folder.join("transcript.txt");
+    tokio::fs::write(&path, text)
+        .await
+        .map_err(|error| RunError::Failed(format!("写入转写结果失败：{error}")))?;
+    record.transcript = Some(path);
+    Ok(())
+}
+
+async fn write_summary(
+    folder: &Path,
+    record: &mut DownloadRecord,
+    content: &str,
+) -> Result<(), RunError> {
+    let path = folder.join("summary.md");
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|error| RunError::Failed(format!("写入总结失败：{error}")))?;
+    record.summary = Some(path);
+    Ok(())
 }
 
 /// 把下载过程中的字节进度汇总成 2% ~ 70% 之间的总进度。
@@ -395,26 +616,29 @@ async fn forward_events(
     }
 }
 
-/// 下载纯音频流。
+/// 下载一条媒体流。
 ///
 /// 不能用 `Downloader::download_format_to_path`：它自建 Fetcher 时丢掉了
 /// `format.download_info.http_headers`，B 站的 CDN 会直接回 403 (缺 Referer)。
-/// 这里改走下载管理器，把格式自带的请求头一起带过去。
+/// 这里改走下载管理器，把格式自带的请求头一起带过去；等待完成期间每 200 毫秒
+/// 看一次取消开关，点了「终止」就取消这一路下载。
 async fn download_stream(
     downloader: &Downloader,
     format: &yt_dlp::model::format::Format,
     path: &Path,
-) -> Result<(), String> {
+    control: &Arc<JobControl>,
+) -> Result<(), RunError> {
     let url = format
         .download_info
         .url
         .clone()
-        .ok_or_else(|| "媒体流没有下载地址".to_string())?;
+        .ok_or_else(|| RunError::Failed("媒体流没有下载地址".to_string()))?;
 
     // 部分 CDN 会中途断开连接，crate 把 body 解码错误当作不可重试。这里整段重来一次：
     // 先删掉半截文件，再按同一个格式重新入队。
     let mut last_error = String::new();
     for attempt in 0..3 {
+        check(control)?;
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -428,17 +652,29 @@ async fn download_stream(
                 Some(format.download_info.http_headers.clone()),
             )
             .await;
-        match downloader.wait_for_download(id).await {
+
+        let wait = downloader.wait_for_download(id);
+        tokio::pin!(wait);
+        let status = loop {
+            tokio::select! {
+                status = &mut wait => break status,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if control.is_cancelled() {
+                        let _ = downloader.cancel_download(id).await;
+                    }
+                }
+            }
+        };
+
+        check(control)?;
+        match status {
             Some(DownloadStatus::Completed) => return Ok(()),
             Some(DownloadStatus::Failed { reason }) => last_error = reason,
-            Some(DownloadStatus::Canceled) => {
-                last_error = "下载已取消".to_string();
-                break;
-            }
+            Some(DownloadStatus::Canceled) => return Err(RunError::Cancelled),
             _ => last_error = "下载没有正常结束".to_string(),
         }
     }
-    Err(format!("下载失败：{last_error}"))
+    Err(RunError::Failed(format!("下载失败：{last_error}")))
 }
 
 /// 自己跑一次 `yt-dlp --dump-single-json` 取元数据，再反序列化成 crate 的 [`Video`]。
@@ -603,6 +839,7 @@ async fn ensure_binaries(
     tokio::fs::create_dir_all(bin_dir)
         .await
         .map_err(|error| format!("无法创建工具目录 {}：{error}", bin_dir.display()))?;
+    validate_local_binaries(bin_dir);
 
     let ytdlp = match resolve_ytdlp(bin_dir) {
         Some(path) => path,
@@ -627,6 +864,38 @@ async fn ensure_binaries(
     };
 
     Ok((ytdlp, ffmpeg))
+}
+
+/// 进程内只校验一次：上次运行若在下载中途被关掉，`bin` 下会留一个残缺的可执行文件，
+/// 直接拿来用只会得到一句莫名其妙的报错。校验不过就删掉，让它重新下载。
+fn validate_local_binaries(bin_dir: &Path) {
+    static VALIDATED: AtomicBool = AtomicBool::new(false);
+    if VALIDATED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for (name, arg) in [("yt-dlp", "--version"), ("ffmpeg", "-version")] {
+        let path = bin_dir.join(executable_name(name));
+        if path.is_file() && !binary_works(&path, arg) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn binary_works(path: &Path, arg: &str) -> bool {
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(path);
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.status().is_ok_and(|status| status.success())
 }
 
 fn executable_name(name: &str) -> String {
@@ -816,9 +1085,11 @@ mod tests {
         };
         let dir = std::env::temp_dir().join("video-toolbox-e2e");
         let request = super::JobRequest {
-            url,
-            cookies: None,
-            action,
+            task: super::JobTask::Download {
+                url,
+                cookies: None,
+                action,
+            },
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
             whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
@@ -828,7 +1099,8 @@ mod tests {
             whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
         };
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::JobState::default()));
-        super::spawn_job(request, state.clone());
+        let control = std::sync::Arc::new(super::JobControl::new());
+        super::spawn_job(request, state.clone(), control);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         loop {

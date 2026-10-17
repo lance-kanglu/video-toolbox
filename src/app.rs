@@ -4,7 +4,7 @@
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
 use crate::config::{Config, WHISPER_DEVICE_KEY, WHISPER_LANGUAGE_KEY, WHISPER_MODEL_KEY};
-use crate::download::{self, DownloadAction, Phase};
+use crate::download::{self, DownloadAction, JobControl, Phase};
 use crate::pages::download::DownloadsTable;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
     DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState, GradientSegmented,
-    GradientSelectState,
+    GradientSelectState, ThemeProgress,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -502,11 +502,24 @@ pub(crate) struct AppView {
     pub(crate) download_buttons: Entity<GradientButtonState>,
     pub(crate) download_start: Entity<GradientButton>,
     pub(crate) download_reset: Entity<GradientButton>,
+    pub(crate) download_terminate: Entity<GradientButton>,
     pub(crate) download_table: Entity<TableState<DownloadsTable>>,
-    /// 下载页整页滚动位置：总结预览与表格都是固定高度，最小窗口下必须能滚。
+    /// 下载页整页滚动位置：窗口最小 600 × 400 时几节内容会超出高度。
     pub(crate) download_scroll: ScrollHandle,
+    /// 下载页导航当前选中的一节，也是滚动定位的目标。
+    pub(crate) download_section: usize,
     pub(crate) download_phase: Phase,
-    pub(crate) download_progress: f32,
+    /// 主题色进度条只在任务运行期间挂在页面上。
+    pub(crate) download_progress: Entity<ThemeProgress>,
+    pub(crate) download_progress_visible: bool,
+    /// 当前轮询的任务号；启动新任务时自增，旧任务的迟到结果会被丢掉。
+    pub(crate) download_job: Option<u64>,
+    pub(crate) download_job_counter: u64,
+    pub(crate) download_control: Option<Arc<JobControl>>,
+    /// 用户点了「终止」：忽略随后到达的阶段与进度，只保留可能的部分记录。
+    pub(crate) download_cancelled: bool,
+    /// 当前任务的短名：下载 / 转写 / 总结，用来拼状态栏文案。
+    pub(crate) download_task: &'static str,
     /// 当前阶段的说明文字，只用于状态栏，进度条本身不带标签。
     pub(crate) download_detail: SharedString,
     pub(crate) download_summary: SharedString,
@@ -655,14 +668,14 @@ impl AppView {
             cx,
             window,
             "",
-            "粘贴视频链接，例如 https://www.bilibili.com/video/BV...",
+            "例如 https://www.bilibili.com/video/BV...",
             false,
         );
         let download_cookies = text_field(
             cx,
             window,
             "",
-            "可选：cookies.txt 的完整路径",
+            "可留空",
             false,
         );
         let download_cookies_browse = {
@@ -701,6 +714,19 @@ impl AppView {
                     })
             })
         };
+        let download_terminate = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("终止")
+                    .tooltip("停止当前的下载、转写或总结任务")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.terminate_download(cx))
+                            .ok();
+                    })
+            })
+        };
+        let download_progress = cx.new(|_| ThemeProgress::new());
         let download_table = cx.new(|cx| {
             TableState::new(DownloadsTable::new(weak.clone()), window, cx)
                 .row_selectable(true)
@@ -864,10 +890,18 @@ impl AppView {
             download_buttons,
             download_start,
             download_reset,
+            download_terminate,
             download_table,
             download_scroll: ScrollHandle::new(),
+            download_section: 0,
             download_phase: Phase::Idle,
-            download_progress: 0.,
+            download_progress,
+            download_progress_visible: false,
+            download_job: None,
+            download_job_counter: 0,
+            download_control: None,
+            download_cancelled: false,
+            download_task: "",
             download_detail: SharedString::default(),
             download_summary: SharedString::default(),
             whisper_service: Arc::new(WhisperService::new()),
