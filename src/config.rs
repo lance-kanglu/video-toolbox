@@ -1,36 +1,147 @@
-//! 用户配置：外部工具的路径覆盖。
+//! 用户配置：外部工具路径、下载目录、Whisper 参数与 AI 模型。
 //!
 //! 默认落在 `%APPDATA%\video-toolbox\config.json`；启动参数 `--config-dir <目录>` 可以
 //! 把这一次运行的配置换到别处，调试与截图核对时用它避开真实配置。
 //!
-//! 文件里只存「用户手动指定过」的路径：字段为 null 表示跟随自动检测 (环境变量 → PATH)。
-//! 这样升级或换机之后不会拿着一条已经失效的旧路径。
+//! 文件里的每个字段都有 `#[serde(default)]`：缺字段或旧版本的配置照样能读，坏掉的
+//! 单个字段退回默认值也不会把整份配置废掉。外部工具路径为 `null` 表示跟随自动检测
+//! (环境变量 → PATH)，这样升级或换机之后不会拿着一条已经失效的旧路径。
 
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// 改配置目录的启动参数。
 pub const CONFIG_DIR_ARG: &str = "--config-dir";
 const FILE_NAME: &str = "config.json";
 
+/// Whisper 的转写参数：模型、语言、设备与本地服务端口。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhisperConfig {
+    pub model: String,
+    /// `auto` 表示不传 `language`，由服务端自动检测。
+    pub language: String,
+    pub device: String,
+    pub port: u16,
+}
+
+impl Default for WhisperConfig {
+    fn default() -> Self {
+        Self {
+            model: "small".to_string(),
+            language: "auto".to_string(),
+            device: "auto".to_string(),
+            port: 8000,
+        }
+    }
+}
+
+/// 「Whisper 参数」下拉菜单的选项；第一项都是默认值。
+pub const WHISPER_MODELS: [&str; 6] = [
+    "tiny",
+    "base",
+    "small",
+    "medium",
+    "large-v3",
+    "distil-large-v3",
+];
+pub const WHISPER_LANGUAGES: [&str; 4] = ["auto", "zh", "en", "ja"];
+pub const WHISPER_DEVICES: [&str; 3] = ["auto", "cpu", "cuda"];
+
+impl WhisperConfig {
+    /// 选项在对应下拉菜单里的下标；配置里存的是选项文字本身。
+    fn index_of(options: &[&str], value: &str, fallback: usize) -> usize {
+        options
+            .iter()
+            .position(|option| *option == value.trim())
+            .unwrap_or(fallback)
+    }
+
+    pub fn model_index(&self) -> usize {
+        Self::index_of(&WHISPER_MODELS, &self.model, 2)
+    }
+
+    pub fn language_index(&self) -> usize {
+        Self::index_of(&WHISPER_LANGUAGES, &self.language, 0)
+    }
+
+    pub fn device_index(&self) -> usize {
+        Self::index_of(&WHISPER_DEVICES, &self.device, 0)
+    }
+}
+
+/// 总结用的 OpenAI 兼容接口。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// 接口根地址；不含 `/chat/completions` 时由 [`Self::chat_endpoint`] 补上。
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub temperature: f32,
+    /// 系统提示词，界面上可改。
+    pub prompt: String,
+}
+
+/// 默认提示词：让模型输出便于直接渲染的 Markdown。
+pub const DEFAULT_SUMMARY_PROMPT: &str = "你是一名专业的内容总结助手。请阅读用户给出的视频转写文字，\
+输出一份结构清晰的 Markdown 总结：先用一句话概括主题，再按内容分点列出关键信息，最后给出结论。\
+要求：只依据转写文字，不编造原文没有的信息；保留专有名词与数字；使用二级标题与无序列表组织内容；\
+不要输出 Markdown 代码块包裹整篇总结。";
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.deepseek.com".to_string(),
+            // 密钥绝不预填：用户自己的密钥只从本机 config.json 或「设置」进入。
+            api_key: String::new(),
+            model: "deepseek-chat".to_string(),
+            temperature: 0.3,
+            prompt: DEFAULT_SUMMARY_PROMPT.to_string(),
+        }
+    }
+}
+
+impl AiConfig {
+    /// `POST` 的完整地址。先 `trim`、砍掉所有尾部斜杠，已经贴了整条端点就原样用。
+    pub fn chat_endpoint(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.api_key.trim().is_empty()
+    }
+}
+
 pub struct Config {
     pub dir: PathBuf,
     pub ffprobe: Option<String>,
     pub mediainfo: Option<String>,
+    pub whisper_server: Option<String>,
+    /// 下载根目录；`None` 表示用 [`Self::downloads_dir`] 的默认值。
+    pub downloads_dir: Option<String>,
+    pub whisper: WhisperConfig,
+    pub ai: AiConfig,
 }
 
 impl Config {
-    /// 读取配置；目录或文件缺失、内容损坏都退回「全部自动检测」。
+    /// 读取配置；目录或文件缺失、内容损坏都退回默认值。
     pub fn load() -> Self {
         let dir = config_dir_from_args(std::env::args().skip(1)).unwrap_or_else(default_dir);
         let mut config = Self {
             dir,
-            ffprobe: None,
-            mediainfo: None,
+            ..Default::default()
         };
         if let Ok(text) = std::fs::read_to_string(config.path()) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                config.ffprobe = string_field(&value, "ffprobe");
-                config.mediainfo = string_field(&value, "mediainfo");
+            // 整份反序列化失败时退到逐字段读取：某个字段类型不对不该让其它设置一起复位。
+            match serde_json::from_str::<ConfigFile>(&text) {
+                Ok(file) => config.apply(file),
+                Err(_) => config.apply(ConfigFile::salvage(&text)),
             }
         }
         config
@@ -40,28 +151,127 @@ impl Config {
         self.dir.join(FILE_NAME)
     }
 
+    /// 下载到的文件放哪里：用户指定优先，否则 `%USERPROFILE%\Downloads\video-toolbox`。
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.downloads_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_downloads_dir(&self.dir))
+    }
+
+    /// 下载记录的持久化文件。
+    pub fn downloads_index(&self) -> PathBuf {
+        self.dir.join("downloads.json")
+    }
+
+    /// yt-dlp 与 ffmpeg 的托管目录：缺哪个由 yt-dlp crate 自己下载。
+    pub fn bin_dir(&self) -> PathBuf {
+        self.dir.join("bin")
+    }
+
     /// 写回磁盘。失败保持静默：配置只是便利项，不该挡住界面。
     pub fn save(&self) {
-        let value = serde_json::json!({
-            "ffprobe": self.ffprobe.as_deref(),
-            "mediainfo": self.mediainfo.as_deref(),
-        });
-        let Ok(text) = serde_json::to_string_pretty(&value) else {
+        let file = ConfigFile {
+            ffprobe: self.ffprobe.clone(),
+            mediainfo: self.mediainfo.clone(),
+            whisper_server: self.whisper_server.clone(),
+            downloads_dir: self.downloads_dir.clone(),
+            whisper: self.whisper.clone(),
+            ai: self.ai.clone(),
+        };
+        let Ok(text) = serde_json::to_string_pretty(&file) else {
             return;
         };
         if std::fs::create_dir_all(&self.dir).is_ok() {
             let _ = std::fs::write(self.path(), text);
         }
     }
+
+    fn apply(&mut self, file: ConfigFile) {
+        self.ffprobe = file.ffprobe;
+        self.mediainfo = file.mediainfo;
+        self.whisper_server = file.whisper_server;
+        self.downloads_dir = file.downloads_dir;
+        self.whisper = file.whisper;
+        self.ai = file.ai;
+    }
 }
 
-fn string_field(value: &serde_json::Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(|field| field.as_str())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            dir: default_dir(),
+            ffprobe: None,
+            mediainfo: None,
+            whisper_server: None,
+            downloads_dir: None,
+            whisper: WhisperConfig::default(),
+            ai: AiConfig::default(),
+        }
+    }
+}
+
+/// 落盘形状与 [`Config`] 分开：`dir` 不进文件。
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ConfigFile {
+    ffprobe: Option<String>,
+    mediainfo: Option<String>,
+    whisper_server: Option<String>,
+    downloads_dir: Option<String>,
+    whisper: WhisperConfig,
+    ai: AiConfig,
+}
+
+impl ConfigFile {
+    /// 整份反序列化失败时逐字段抢救：坏的字段退回默认值，好的照常读出来。
+    fn salvage(text: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Self::default();
+        };
+        let mut file = Self::default();
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffprobe"))
+        {
+            file.ffprobe = normalize_optional(text);
+        }
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "mediainfo"))
+        {
+            file.mediainfo = normalize_optional(text);
+        }
+        if let Ok(Some(text)) =
+            serde_json::from_value::<Option<String>>(value_of(&value, "whisper_server"))
+        {
+            file.whisper_server = normalize_optional(text);
+        }
+        if let Ok(Some(text)) =
+            serde_json::from_value::<Option<String>>(value_of(&value, "downloads_dir"))
+        {
+            file.downloads_dir = normalize_optional(text);
+        }
+        if let Ok(whisper) = serde_json::from_value(value_of(&value, "whisper")) {
+            file.whisper = whisper;
+        }
+        if let Ok(ai) = serde_json::from_value(value_of(&value, "ai")) {
+            file.ai = ai;
+        }
+        file
+    }
+}
+
+fn value_of(value: &serde_json::Value, key: &str) -> serde_json::Value {
+    value.get(key).cloned().unwrap_or(serde_json::Value::Null)
+}
+
+/// 空串与纯空白一律当「没填」，落回自动检测。
+fn normalize_optional(text: String) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 /// 解析 `--config-dir <目录>` 与 `--config-dir=<目录>` 两种写法。
@@ -92,9 +302,16 @@ fn default_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".video-toolbox"))
 }
 
+/// `%USERPROFILE%\Downloads\video-toolbox`；取不到用户目录时退到配置目录下的 downloads。
+fn default_downloads_dir(config_dir: &Path) -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|base| PathBuf::from(base).join("Downloads").join("video-toolbox"))
+        .unwrap_or_else(|| config_dir.join("downloads"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::config_dir_from_args;
+    use super::{AiConfig, Config, ConfigFile, WhisperConfig, config_dir_from_args};
     use std::path::PathBuf;
 
     fn parse(args: &[&str]) -> Option<PathBuf> {
@@ -123,5 +340,64 @@ mod tests {
         assert_eq!(parse(&["--config-dir", "  "]), None);
         assert_eq!(parse(&["--config-dir="]), None);
         assert_eq!(parse(&[]), None);
+    }
+
+    #[test]
+    fn chat_endpoint_appends_the_path_only_once() {
+        let base = |url: &str| AiConfig {
+            base_url: url.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            base("https://api.deepseek.com").chat_endpoint(),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            base("https://api.deepseek.com/").chat_endpoint(),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            base("https://api.openai.com/v1/chat/completions").chat_endpoint(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn a_broken_field_does_not_reset_the_whole_config() {
+        let text = r#"{
+            "ffprobe": "C:\\tools\\ffprobe.exe",
+            "whisper_server": "C:\\tools\\Whisper-Server.exe",
+            "whisper": {"model": "medium", "language": "zh", "device": "cuda", "port": 9000},
+            "ai": "not an object"
+        }"#;
+        let file = ConfigFile::salvage(text);
+        assert_eq!(file.ffprobe.as_deref(), Some("C:\\tools\\ffprobe.exe"));
+        assert_eq!(
+            file.whisper_server.as_deref(),
+            Some("C:\\tools\\Whisper-Server.exe")
+        );
+        assert_eq!(file.whisper.model, "medium");
+        assert_eq!(file.whisper.port, 9000);
+        // 坏掉的 ai 退回默认值，其它字段不受影响。
+        assert_eq!(file.ai.model, AiConfig::default().model);
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let config: ConfigFile = serde_json::from_str("{}").unwrap();
+        assert!(config.ffprobe.is_none());
+        assert_eq!(config.whisper.model, WhisperConfig::default().model);
+        assert_eq!(config.whisper.port, 8000);
+    }
+
+    #[test]
+    fn downloads_dir_follows_the_configured_value() {
+        let mut config = Config {
+            downloads_dir: Some("D:\\videos".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.downloads_dir(), PathBuf::from("D:\\videos"));
+        config.downloads_dir = Some("   ".to_string());
+        assert!(config.downloads_dir().ends_with("Downloads\\video-toolbox"));
     }
 }

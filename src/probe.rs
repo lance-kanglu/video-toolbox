@@ -468,7 +468,7 @@ fn container_from_ffprobe(format_name: &str, extension: &str) -> String {
         "flac" => "FLAC".to_string(),
         "aac" => "AAC".to_string(),
         "rm" => "RM".to_string(),
-        other if other.is_empty() => String::new(),
+        "" => String::new(),
         other => other.to_string(),
     }
 }

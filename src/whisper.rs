@@ -1,0 +1,305 @@
+//! 语音转文字：管理 `Whisper-Server.exe` 子进程，并通过它的 HTTP 接口上传音频。
+//!
+//! Whisper-Server 没有一次性转写的命令行：它的 CLI 只负责启动一个常驻 HTTP 服务，转写
+//! 必须 `POST /transcribe` 上传音频、取回 JSON 里的 `text`。所以这里的做法是
+//!
+//! 1. 同一个进程内复用一份服务：参数 (exe / 模型 / 设备 / 端口) 不变就不再重启；
+//! 2. 端口上已经有别的应用启动的 Whisper 服务时直接复用，不去抢端口；
+//! 3. 服务就绪与否只看 `GET /health`，不解析日志；
+//! 4. 本进程启动的服务在本进程退出时 kill 掉，别留一个占几 GB 内存的孤儿进程。
+//!
+//! 首次使用某个模型时服务端会去 Hugging Face 下载权重 (small 约 464 MB)，启动等待
+//! 因此给到 300 秒。
+
+use crate::config::WhisperConfig;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use ureq::unversioned::multipart::Form;
+
+/// 服务首次加载模型可能很久；超过这个时间就判定启动失败。
+const START_TIMEOUT: Duration = Duration::from_secs(300);
+/// 单次转写预算，长音频也能跑完。
+const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(900);
+/// 健康检查只用一点点时间：服务没起来时不该把界面卡在探测上。
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 一份运行期持有的 Whisper 服务。
+///
+/// 只保留「本进程启动的」子进程句柄；复用别人启动的服务时 `child` 为 `None`，
+/// 退出时不会误杀。
+pub struct WhisperService {
+    server: Mutex<Option<ServerHandle>>,
+}
+
+impl Default for WhisperService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WhisperService {
+    pub fn new() -> Self {
+        Self {
+            server: Mutex::new(None),
+        }
+    }
+
+    /// 把一条本地音频转成纯文本。`note` 用来把「正在启动服务」这类进度写进界面。
+    pub fn transcribe(
+        &self,
+        exe: &Path,
+        config: &WhisperConfig,
+        audio: &Path,
+        note: &dyn Fn(&str),
+    ) -> Result<String, String> {
+        self.ensure_server(exe, config, note)?;
+
+        note("正在转写音频…");
+        let form = Form::new()
+            .text("task", "transcribe")
+            .file("file", audio)
+            .map_err(|error| format!("无法读取音频文件 {}：{error}", audio.display()))?;
+        let form = if config.language.trim().is_empty() || config.language.trim() == "auto" {
+            form
+        } else {
+            form.text("language", config.language.trim())
+        };
+
+        let url = format!("http://127.0.0.1:{}/transcribe", config.port);
+        let mut response = ureq::post(&url)
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(TRANSCRIBE_TIMEOUT))
+            .build()
+            .send(form)
+            .map_err(|error| format!("请求转写接口失败：{error}"))?;
+
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| format!("读取转写结果失败：{error}"))?;
+        if !(200..300).contains(&status) {
+            return Err(describe_failure(status, &text));
+        }
+
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("转写结果不是合法 JSON：{error}"))?;
+        let transcript = value
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "转写结果里没有 text 字段".to_string())?
+            .trim()
+            .to_string();
+        if transcript.is_empty() {
+            return Err("转写结果是空的 (音频里可能没有人声)".to_string());
+        }
+        Ok(transcript)
+    }
+
+    /// 参数与端口都对得上就直接用，否则重启一份。
+    fn ensure_server(
+        &self,
+        exe: &Path,
+        config: &WhisperConfig,
+        note: &dyn Fn(&str),
+    ) -> Result<(), String> {
+        let key = ServerKey {
+            exe: exe.to_path_buf(),
+            model: config.model.clone(),
+            device: config.device.clone(),
+            port: config.port,
+        };
+        let mut guard = self
+            .server
+            .lock()
+            .map_err(|_| "Whisper 服务状态已损坏".to_string())?;
+
+        let reusable = guard.as_mut().is_some_and(|handle| {
+            handle.key == key && handle.is_alive() && health(config.port)
+        });
+        if reusable {
+            return Ok(());
+        }
+        // 参数变了、进程死了或服务没响应：全部推倒重来。
+        *guard = None;
+
+        if !exe.is_file() {
+            return Err(format!(
+                "未找到 Whisper-Server：{}。请在「设置 → 外部工具」里指定",
+                exe.display()
+            ));
+        }
+
+        // 端口上已经有一份别人启动的服务 (例如用户自己开的)，直接复用。
+        if health(config.port) {
+            *guard = Some(ServerHandle {
+                key,
+                child: None,
+            });
+            return Ok(());
+        }
+
+        note("正在启动 Whisper 服务…");
+        let port = config.port.to_string();
+        let mut command = Command::new(exe);
+        command
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--model",
+                config.model.trim(),
+                "--device",
+                config.device.trim(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("无法启动 Whisper-Server：{error}"))?;
+
+        // 等服务就绪；期间子进程先退出 (模型缺失、端口被占) 就立刻报错。
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| format!("无法检查 Whisper 服务状态：{error}"))?
+            {
+                let code = status.code().unwrap_or(-1);
+                return Err(format!(
+                    "Whisper 服务启动失败 (退出码 {code})，请检查端口 {} 是否被占用、模型 {} 是否存在",
+                    config.port, config.model
+                ));
+            }
+            if health(config.port) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Whisper 服务启动超时 ({} 秒)，首次使用模型 {} 需要先下载权重",
+                    START_TIMEOUT.as_secs(),
+                    config.model
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+
+        *guard = Some(ServerHandle {
+            key,
+            child: Some(child),
+        });
+        Ok(())
+    }
+}
+
+impl Drop for WhisperService {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.server.lock() {
+            *guard = None;
+        }
+    }
+}
+
+struct ServerKey {
+    exe: PathBuf,
+    model: String,
+    device: String,
+    port: u16,
+}
+
+impl PartialEq for ServerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.exe == other.exe
+            && self.model == other.model
+            && self.device == other.device
+    }
+}
+
+/// 一份由本进程启动的服务进程；`None` 表示复用端口上已有的服务。
+struct ServerHandle {
+    key: ServerKey,
+    child: Option<Child>,
+}
+
+impl ServerHandle {
+    fn is_alive(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => true,
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `GET /health` 返回 200 就当作就绪。
+fn health(port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{port}/health");
+    let result = ureq::get(&url)
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(HEALTH_TIMEOUT))
+        .build()
+        .call();
+    matches!(result, Ok(response) if response.status().as_u16() == 200)
+}
+
+/// 从 FastAPI 的错误体里取 `detail`，拼一句中文。
+fn describe_failure(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("detail").cloned())
+        .map(|detail| match detail {
+            Value::String(text) => text,
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+    let detail = if detail.is_empty() {
+        "没有返回内容".to_string()
+    } else {
+        detail
+    };
+    format!("转写接口返回 {status}：{detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_failure;
+
+    #[test]
+    fn fastapi_detail_is_surfaced() {
+        let message = describe_failure(400, r#"{"detail":"Transcription failed: bad data"}"#);
+        assert!(message.contains("400"));
+        assert!(message.contains("bad data"));
+    }
+
+    #[test]
+    fn an_empty_body_still_reads_well() {
+        let message = describe_failure(500, "");
+        assert!(message.contains("500"));
+        assert!(message.contains("没有返回内容"));
+    }
+}

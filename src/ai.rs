@@ -1,0 +1,199 @@
+//! 总结：把转写出来的文字交给 OpenAI 兼容的 `chat/completions` 接口，要回一份 Markdown。
+//!
+//! 协议按 OpenAI 那份写 (Bearer 鉴权、`messages`、`choices[0].message.content`)，只发
+//! 各服务商都认的字段：`model`、`messages`、`temperature`、`stream`。不认识的字段一律
+//! 不发，免得某些兼容实现直接 400。
+//!
+//! 这个模块是纯同步逻辑，不碰 GPUI：调用方负责把它扔到后台线程 (见 `download::spawn_job`)。
+
+use crate::config::AiConfig;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// 生成一次总结的整次调用预算；长转写 + 慢模型也够用。
+const SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 转写文字超过这个长度就截断：再长会撞上模型的上下文上限，而且总结也不需要全文。
+const MAX_TRANSCRIPT_CHARS: usize = 60_000;
+
+/// 把一段转写文字总结成 Markdown。
+pub fn summarize(config: &AiConfig, transcript: &str) -> Result<String, String> {
+    if !config.is_configured() {
+        return Err("请先在「设置 → AI 模型」里填写 API Key".to_string());
+    }
+    let transcript = transcript.trim();
+    if transcript.is_empty() {
+        return Err("转写结果为空，无法总结".to_string());
+    }
+
+    let transcript = truncate(transcript, MAX_TRANSCRIPT_CHARS);
+    let body = json!({
+        "model": config.model,
+        "messages": [
+            {"role": "system", "content": config.prompt},
+            {"role": "user", "content": format!("以下是视频的转写文字：\n\n{transcript}")},
+        ],
+        "temperature": config.temperature,
+        "stream": false,
+    });
+
+    let text = post_chat(config, &body, SUMMARY_TIMEOUT)?;
+    let content = extract_content(&text)?.trim().to_string();
+    if content.is_empty() {
+        return Err("接口返回了空内容".to_string());
+    }
+    Ok(strip_code_fence(&content).to_string())
+}
+
+/// 发一次 chat 请求：最多四趟，只对网络错误与 429 / 5xx 重试。
+fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<String, String> {
+    let url = config.chat_endpoint();
+    let payload = serde_json::to_string(body).map_err(|error| format!("请求体序列化失败：{error}"))?;
+    let authorization = format!("Bearer {}", config.api_key.trim());
+
+    let mut last_error: Option<String> = None;
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(800 * (1 << attempt.min(2))));
+        }
+
+        let response = ureq::post(&url)
+            .header("Authorization", &authorization)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout))
+            .build()
+            .send(payload.as_str());
+
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(format!("请求 {url} 失败：{error}"));
+                continue;
+            }
+        };
+
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_else(|_| String::new());
+        if (200..300).contains(&status) {
+            return Ok(text);
+        }
+
+        let detail = extract_error_message(&text).unwrap_or_else(|| truncate(&text, 300));
+        let message = describe_status(status, &detail);
+        if status != 429 && status < 500 {
+            return Err(message);
+        }
+        last_error = Some(message);
+    }
+
+    Err(last_error.unwrap_or_else(|| "请求接口失败".to_string()))
+}
+
+/// 状态码 + 服务商给的原文，拼成一句能照着排查的中文。
+fn describe_status(status: u16, detail: &str) -> String {
+    let hint = match status {
+        400 => "请求格式有问题 (也可能是不支持某个可选参数)",
+        401 => "API Key 无效或已失效",
+        402 => "账户余额不足",
+        403 => "该 Key 无权访问此模型",
+        404 => "路径不存在，检查地址是不是少写了 /v1 或服务商要求的路径前缀",
+        422 => "请求参数不被接受",
+        429 => "请求过于频繁或额度不足",
+        500..=599 => "服务端临时故障",
+        _ => "接口返回异常",
+    };
+    format!("接口返回 {status} ({hint})：{detail}")
+}
+
+fn extract_content(text: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("响应不是合法 JSON：{error} (原文：{})", truncate(text, 200)))?;
+    let content = value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            format!(
+                "响应里没有 choices[0].message.content (原文：{})",
+                truncate(text, 200)
+            )
+        })?;
+    Ok(content.to_string())
+}
+
+fn extract_error_message(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    value
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// 有些模型会把整篇 Markdown 包进 ```` ```markdown ```` 里，剥掉再渲染。
+fn strip_code_fence(text: &str) -> &str {
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    // 跳过语言标注那一行。
+    let Some(rest) = rest.split_once('\n').map(|(_, body)| body) else {
+        return text;
+    };
+    rest.strip_suffix("```").map(str::trim).unwrap_or(rest)
+}
+
+/// 按字符 (而非字节) 截断，避免把中文切坏。
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{describe_status, extract_content, strip_code_fence, truncate};
+
+    #[test]
+    fn content_comes_from_the_first_choice() {
+        let text = "{\"choices\":[{\"message\":{\"content\":\"## 标题\\n正文\"}}]}";
+        assert_eq!(extract_content(text).unwrap(), "## 标题\n正文");
+    }
+
+    #[test]
+    fn a_payload_without_choices_is_an_error() {
+        assert!(extract_content(r#"{"data":[]}"#).is_err());
+        assert!(extract_content("not json").is_err());
+    }
+
+    #[test]
+    fn statuses_map_to_actionable_hints() {
+        assert!(describe_status(401, "bad key").contains("API Key"));
+        assert!(describe_status(404, "nope").contains("/v1"));
+        assert!(describe_status(503, "down").contains("服务端"));
+    }
+
+    #[test]
+    fn code_fences_are_stripped_but_plain_text_is_kept() {
+        assert_eq!(strip_code_fence("```markdown\n## 标题\n```"), "## 标题");
+        assert_eq!(strip_code_fence("## 标题"), "## 标题");
+    }
+
+    #[test]
+    fn truncate_counts_chars_not_bytes() {
+        assert_eq!(truncate("中文", 10), "中文");
+        assert_eq!(truncate("一二三四", 2), "一二…");
+    }
+}

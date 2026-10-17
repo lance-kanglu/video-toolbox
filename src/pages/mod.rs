@@ -1,5 +1,6 @@
 //! 各页面的共用排版口径：标题用 `text_base`，说明小字用 `text_xs` 加弱前景色。
 
+pub mod download;
 pub mod info;
 pub mod placeholder;
 pub mod settings;

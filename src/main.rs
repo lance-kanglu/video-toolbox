@@ -9,13 +9,16 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod config;
+mod download;
 mod pages;
 mod platform;
 mod probe;
 mod theme;
 mod tools;
+mod whisper;
 
 use gpui_kit::*;
 

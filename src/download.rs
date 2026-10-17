@@ -1,0 +1,854 @@
+//! 下载任务的编排与记录持久化。
+//!
+//! 一次下载是一个独立线程里的 tokio 运行时 (yt-dlp crate 内部 `tokio::spawn`，不能跑在
+//! GPUI 的执行器上)：先由 yt-dlp 取元数据，再按选项下载视频 / 音频，需要时调用
+//! Whisper 转写、再调用 AI 做总结，最后把文件路径写进记录。
+//!
+//! 进度只经 [`JobState`] 这一条共享通道回到界面：下载过程中的字节进度来自 yt-dlp 的
+//! 事件总线，转写 / 总结是阶段性的常量进度。界面每 100 毫秒读一次，不在回调里碰 GPUI。
+
+use crate::ai;
+use crate::config::{AiConfig, WhisperConfig};
+use crate::tools;
+use crate::whisper::WhisperService;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
+use yt_dlp::VideoSelection as _;
+use yt_dlp::client::deps::{Libraries, LibraryInstaller};
+use yt_dlp::events::DownloadEvent;
+use yt_dlp::model::selector::{
+    AudioCodecPreference, AudioQuality, VideoCodecPreference, VideoQuality,
+};
+
+/// 下载页「执行操作」下拉菜单在共享状态里的键。
+pub const ACTION_KEY: &str = "download-action";
+
+/// 下载选项，顺序与界面下拉菜单一致。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownloadAction {
+    VideoOnly,
+    AudioOnly,
+    AudioWithSummary,
+    VideoWithSummary,
+}
+
+impl DownloadAction {
+    pub const LABELS: [&'static str; 4] = [
+        "仅完整下载",
+        "仅下载音频",
+        "下载音频并总结",
+        "完整下载并总结",
+    ];
+
+    /// 默认落在「下载音频并总结」。
+    pub const DEFAULT_INDEX: usize = 2;
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::VideoOnly,
+            1 => Self::AudioOnly,
+            3 => Self::VideoWithSummary,
+            _ => Self::AudioWithSummary,
+        }
+    }
+
+    pub fn wants_video(self) -> bool {
+        matches!(self, Self::VideoOnly | Self::VideoWithSummary)
+    }
+
+    pub fn wants_audio(self) -> bool {
+        matches!(self, Self::AudioOnly | Self::AudioWithSummary | Self::VideoWithSummary)
+    }
+
+    pub fn wants_transcript(self) -> bool {
+        matches!(self, Self::AudioWithSummary | Self::VideoWithSummary)
+    }
+
+    pub fn wants_summary(self) -> bool {
+        matches!(self, Self::AudioWithSummary | Self::VideoWithSummary)
+    }
+}
+
+/// 任务的当前阶段；界面据此决定进度条是定值还是「不确定」动画。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Phase {
+    /// 还没有任务。
+    #[default]
+    Idle,
+    Preparing,
+    Fetching,
+    Downloading,
+    Transcribing,
+    Summarizing,
+    Finished,
+    Failed,
+}
+
+impl Phase {
+    /// 转写与总结没有可量化的字节进度，进度条改为不确定动画。
+    pub fn is_indeterminate(self) -> bool {
+        matches!(self, Self::Transcribing | Self::Summarizing)
+    }
+
+    pub fn is_busy(self) -> bool {
+        !matches!(self, Self::Idle | Self::Finished | Self::Failed)
+    }
+}
+
+/// 一条下载记录：标题、时间与四个文件的落点。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub folder: PathBuf,
+    /// 形如 `2025-10-17 20:31`。
+    pub downloaded_at: String,
+    pub video: Option<PathBuf>,
+    pub audio: Option<PathBuf>,
+    pub transcript: Option<PathBuf>,
+    pub summary: Option<PathBuf>,
+}
+
+impl DownloadRecord {
+    fn new(url: &str) -> Self {
+        Self {
+            id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+            title: String::new(),
+            url: url.to_string(),
+            folder: PathBuf::new(),
+            downloaded_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            video: None,
+            audio: None,
+            transcript: None,
+            summary: None,
+        }
+    }
+
+    /// 四个文件里存在任意一个，才算一次有效的下载。
+    pub fn has_files(&self) -> bool {
+        self.video.is_some() || self.audio.is_some() || self.summary.is_some()
+    }
+}
+
+/// 一次下载请求：界面在手按「开始」时把所有参数拍成一份，之后不再读界面状态。
+pub struct JobRequest {
+    pub url: String,
+    pub cookies: Option<PathBuf>,
+    pub action: DownloadAction,
+    pub downloads_dir: PathBuf,
+    pub bin_dir: PathBuf,
+    pub whisper_exe: PathBuf,
+    pub whisper: WhisperConfig,
+    pub ai: AiConfig,
+    pub whisper_service: Arc<WhisperService>,
+}
+
+/// 界面轮询的共享状态。
+#[derive(Default)]
+pub struct JobState {
+    pub phase: Phase,
+    pub progress: f32,
+    pub detail: String,
+    pub result: Option<JobOutcome>,
+}
+
+/// 任务结束时的产出：记录、总结预览与错误各一份，互不排斥。
+pub struct JobOutcome {
+    /// 一个文件都没落下时为 `None`，此时不新增记录。
+    pub record: Option<DownloadRecord>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 起一个后台线程跑完整任务；返回后由界面轮询 [`JobState`]。
+pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build();
+        let result = match runtime {
+            // 任务里一处 panic 不该让界面一直停在「下载中」。
+            Ok(runtime) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(execute(request, &state))
+            }))
+            .unwrap_or_else(|_| JobOutcome {
+                record: None,
+                summary: None,
+                error: Some("下载线程异常退出".to_string()),
+            }),
+            Err(error) => JobOutcome {
+                record: None,
+                summary: None,
+                error: Some(format!("无法创建下载运行时：{error}")),
+            },
+        };
+        if let Ok(mut guard) = state.lock() {
+            guard.phase = if result.error.is_some() {
+                Phase::Failed
+            } else {
+                guard.progress = 100.0;
+                Phase::Finished
+            };
+            guard.result = Some(result);
+        }
+    });
+}
+
+async fn execute(request: JobRequest, state: &Arc<Mutex<JobState>>) -> JobOutcome {
+    let mut record = DownloadRecord::new(&request.url);
+    match run(&request, state, &mut record).await {
+        Ok(summary) => JobOutcome {
+            record: record.has_files().then_some(record),
+            summary,
+            error: None,
+        },
+        Err(error) => JobOutcome {
+            record: record.has_files().then_some(record),
+            summary: None,
+            error: Some(error),
+        },
+    }
+}
+
+async fn run(
+    request: &JobRequest,
+    state: &Arc<Mutex<JobState>>,
+    record: &mut DownloadRecord,
+) -> Result<Option<String>, String> {
+    set_phase(state, Phase::Preparing, 0.5, "正在准备 yt-dlp 与 ffmpeg…");
+    let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
+
+    let mut builder = Downloader::builder(Libraries::new(ytdlp.clone(), ffmpeg), &request.downloads_dir)
+        // yt-dlp 取元数据与 ffmpeg 合流都受这个超时管；长视频给到 15 分钟。
+        .with_timeout(Duration::from_secs(900));
+    if let Some(cookies) = &request.cookies {
+        builder = builder.with_cookies(cookies);
+    }
+    let downloader = builder
+        .build()
+        .await
+        .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
+
+    let forwarder = tokio::spawn(forward_events(downloader.subscribe_events(), state.clone()));
+
+    set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
+    let video = fetch_video(&ytdlp, &request.url, request.cookies.as_deref()).await?;
+
+    record.title = clean_title(&video.title, &video.id);
+    let folder = unique_folder(&request.downloads_dir, &record.title);
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|error| format!("无法创建目录 {}：{error}", folder.display()))?;
+    record.folder = folder.clone();
+
+    set_phase(state, Phase::Downloading, 2.0, "正在下载…");
+
+    // 各自下成独立的流文件：纯视频与纯音频分开抓，再交给 ffmpeg 合成。
+    // 不用 `DownloadBuilder::execute`：它并发抓两路，B 站的 CDN 上有一路会以
+    // 「error decoding response body」告终，而同样的流单独抓是稳定的。
+    let mut video_stream = None;
+    if request.action.wants_video() {
+        let format = video
+            .select_video_format(VideoQuality::Best, VideoCodecPreference::Any)
+            .ok_or_else(|| "该视频没有可用的视频流".to_string())?;
+        // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
+        let path = folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
+        download_stream(&downloader, format, &path).await?;
+        video_stream = Some(path);
+    }
+
+    let mut audio_path = None;
+    // 只要出完整视频，就一定要先有音频流才能合成。
+    if request.action.wants_video() || request.action.wants_audio() {
+        let format = video
+            .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
+            .ok_or_else(|| "该视频没有可用的纯音频流".to_string())?;
+        let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
+        download_stream(&downloader, format, &path).await?;
+        audio_path = Some(path);
+    }
+
+    if let Some(stream) = video_stream {
+        let audio = audio_path
+            .as_ref()
+            .ok_or_else(|| "缺少音频流，无法合成视频".to_string())?;
+        set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
+        let output = folder.join("video.mp4");
+        let merged = downloader
+            .combine_audio_and_video_to_path(audio, &stream, &output)
+            .await
+            .map_err(|error| format!("合成视频失败：{}", describe(&error)))?;
+        if !merged.is_file() {
+            return Err(format!("合成后的视频不存在：{}", merged.display()));
+        }
+        let _ = tokio::fs::remove_file(&stream).await;
+        record.video = Some(merged);
+        // 只是完整下载时，音频只是合成用的中间件，不留也不记录。
+        if !request.action.wants_audio() {
+            let _ = tokio::fs::remove_file(audio).await;
+            audio_path = None;
+        }
+    }
+    record.audio = audio_path.clone();
+    forwarder.abort();
+
+    let mut transcript = None;
+    if request.action.wants_transcript() {
+        let audio = audio_path.ok_or_else(|| "没有音频文件可供转写".to_string())?;
+        set_phase(state, Phase::Transcribing, 74.0, "正在转写音频…");
+
+        let service = request.whisper_service.clone();
+        let exe = request.whisper_exe.clone();
+        let config = request.whisper.clone();
+        let state_for_note = state.clone();
+        let text = tokio::task::spawn_blocking(move || {
+            service.transcribe(&exe, &config, &audio, &|detail| {
+                set_phase(&state_for_note, Phase::Transcribing, 74.0, detail);
+            })
+        })
+        .await
+        .map_err(|error| format!("转写任务异常：{error}"))??;
+
+        let path = folder.join("transcript.txt");
+        tokio::fs::write(&path, &text)
+            .await
+            .map_err(|error| format!("写入转写结果失败：{error}"))?;
+        record.transcript = Some(path);
+        transcript = Some(text);
+    }
+
+    let mut summary = None;
+    if request.action.wants_summary() {
+        let text = transcript.ok_or_else(|| "没有转写文字可供总结".to_string())?;
+        set_phase(state, Phase::Summarizing, 88.0, "正在生成总结…");
+
+        let config = request.ai.clone();
+        let content = tokio::task::spawn_blocking(move || ai::summarize(&config, &text))
+            .await
+            .map_err(|error| format!("总结任务异常：{error}"))??;
+
+        let path = folder.join("summary.md");
+        tokio::fs::write(&path, &content)
+            .await
+            .map_err(|error| format!("写入总结失败：{error}"))?;
+        record.summary = Some(path);
+        summary = Some(content);
+    }
+
+    set_phase(state, Phase::Finished, 100.0, "完成");
+    Ok(summary)
+}
+
+/// 把下载过程中的字节进度汇总成 2% ~ 70% 之间的总进度。
+async fn forward_events(
+    mut events: tokio::sync::broadcast::Receiver<Arc<DownloadEvent>>,
+    state: Arc<Mutex<JobState>>,
+) {
+    let mut files: HashMap<u64, (u64, u64)> = HashMap::new();
+    loop {
+        match events.recv().await {
+            Ok(event) => match &*event {
+                DownloadEvent::DownloadProgress {
+                    download_id,
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    files.insert(*download_id, (*downloaded_bytes, *total_bytes));
+                    let done: u64 = files.values().map(|(done, _)| *done).sum();
+                    let total: u64 = files.values().map(|(_, total)| *total).sum();
+                    if total == 0 {
+                        continue;
+                    }
+                    let progress = 2.0 + done as f32 / total as f32 * 68.0;
+                    if let Ok(mut guard) = state.lock() {
+                        // 已经进入转写阶段时，迟到的下载事件不该把进度拉回去。
+                        if guard.phase == Phase::Downloading {
+                            guard.progress = progress;
+                        }
+                    }
+                }
+                DownloadEvent::DownloadCompleted {
+                    download_id,
+                    total_bytes,
+                    ..
+                } => {
+                    let entry = files.entry(*download_id).or_insert((0, 0));
+                    entry.0 = *total_bytes;
+                    entry.1 = entry.1.max(*total_bytes);
+                }
+                _ => {}
+            },
+            // 落后丢事件不是错误：继续收，进度只是短暂跳一下。
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// 下载纯音频流。
+///
+/// 不能用 `Downloader::download_format_to_path`：它自建 Fetcher 时丢掉了
+/// `format.download_info.http_headers`，B 站的 CDN 会直接回 403 (缺 Referer)。
+/// 这里改走下载管理器，把格式自带的请求头一起带过去。
+async fn download_stream(
+    downloader: &Downloader,
+    format: &yt_dlp::model::format::Format,
+    path: &Path,
+) -> Result<(), String> {
+    let url = format
+        .download_info
+        .url
+        .clone()
+        .ok_or_else(|| "媒体流没有下载地址".to_string())?;
+
+    // 部分 CDN 会中途断开连接，crate 把 body 解码错误当作不可重试。这里整段重来一次：
+    // 先删掉半截文件，再按同一个格式重新入队。
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let _ = tokio::fs::remove_file(path).await;
+        let id = downloader
+            .download_manager()
+            .enqueue_with_headers(
+                &url,
+                path.to_path_buf(),
+                Some(DownloadPriority::Normal),
+                Some(format.download_info.http_headers.clone()),
+            )
+            .await;
+        match downloader.wait_for_download(id).await {
+            Some(DownloadStatus::Completed) => return Ok(()),
+            Some(DownloadStatus::Failed { reason }) => last_error = reason,
+            Some(DownloadStatus::Canceled) => {
+                last_error = "下载已取消".to_string();
+                break;
+            }
+            _ => last_error = "下载没有正常结束".to_string(),
+        }
+    }
+    Err(format!("下载失败：{last_error}"))
+}
+
+/// 自己跑一次 `yt-dlp --dump-single-json` 取元数据，再反序列化成 crate 的 [`Video`]。
+///
+/// 不走 `Downloader::fetch_video_infos` 是因为它的反序列化对 B 站不友好：B 站返回的
+/// `duration` 是浮点数 (如 `212.393`)，而模型的字段是 `i64`，整份 JSON 会解析失败。
+/// 这里先把这些整数字段收敛成整数，再交给同一个模型。
+async fn fetch_video(
+    ytdlp: &Path,
+    url: &str,
+    cookies: Option<&Path>,
+) -> Result<yt_dlp::model::Video, String> {
+    use std::process::Stdio;
+
+    let mut command = tokio::process::Command::new(ytdlp);
+    command.args(["--no-progress", "--no-warnings", "--no-playlist", "--dump-single-json"]);
+    if let Some(cookies) = cookies {
+        command.arg(format!("--cookies={}", cookies.display()));
+    }
+    command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command
+        .output()
+        .await
+        .map_err(|error| format!("无法运行 yt-dlp：{error}"))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            format!("yt-dlp 退出码 {}", output.status.code().unwrap_or(-1))
+        } else {
+            format!("yt-dlp 解析失败：{message}")
+        });
+    }
+
+    let mut value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("yt-dlp 输出不是合法 JSON：{error}"))?;
+    normalize_integers(&mut value);
+    fill_video_defaults(&mut value);
+    fill_thumbnail_defaults(&mut value);
+    let mut video: yt_dlp::model::Video = serde_json::from_value(value)
+        .map_err(|error| format!("解析视频信息失败：{error}"))?;
+    for format in &mut video.formats {
+        format.video_id = Some(video.id.clone());
+    }
+    Ok(video)
+}
+
+/// 模型里几个非可选的字段在部分站点上不存在 (B 站就没有 `age_limit`)；缺的都补成中性值。
+fn fill_video_defaults(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    ensure_number(object, "age_limit", 0);
+    ensure_string(object, "live_status", "");
+    ensure_string(object, "extractor", "");
+    ensure_string(object, "extractor_key", "");
+    ensure_bool(object, "playable_in_embed", false);
+
+    if !object.get("_version").is_some_and(|version| version.is_object()) {
+        object.insert(
+            "_version".to_string(),
+            serde_json::json!({"version": "", "repository": ""}),
+        );
+    }
+    if let Some(version) = object.get_mut("_version").and_then(|value| value.as_object_mut()) {
+        ensure_string(version, "version", "");
+        ensure_string(version, "repository", "");
+    }
+}
+
+fn ensure_number(object: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: i64) {
+    if !object.get(key).is_some_and(|it| it.is_number()) {
+        object.insert(key.to_string(), serde_json::json!(value));
+    }
+}
+
+fn ensure_string(object: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &str) {
+    if !object.get(key).is_some_and(|it| it.is_string()) {
+        object.insert(key.to_string(), serde_json::json!(value));
+    }
+}
+
+fn ensure_bool(object: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: bool) {
+    if !object.get(key).is_some_and(|it| it.is_boolean()) {
+        object.insert(key.to_string(), serde_json::json!(value));
+    }
+}
+
+/// 缩略图在模型里必须有 `url` / `preference` / `id` 三个字段，而 B 站只给 `url`。
+fn fill_thumbnail_defaults(value: &mut serde_json::Value) {
+    let Some(thumbnails) = value.get_mut("thumbnails").and_then(|it| it.as_array_mut()) else {
+        return;
+    };
+    for thumbnail in thumbnails {
+        let Some(object) = thumbnail.as_object_mut() else {
+            continue;
+        };
+        object
+            .entry("preference")
+            .or_insert_with(|| serde_json::json!(0));
+        object.entry("id").or_insert_with(|| serde_json::json!(""));
+        object
+            .entry("url")
+            .or_insert_with(|| serde_json::json!(""));
+    }
+}
+
+/// 这些字段在模型里是整数，但部分站点会给出浮点；按字段名四舍五入成整数。
+const INTEGER_FIELDS: &[&str] = &[
+    "duration",
+    "upload_date",
+    "release_timestamp",
+    "release_year",
+    "view_count",
+    "like_count",
+    "dislike_count",
+    "comment_count",
+    "repost_count",
+    "channel_follower_count",
+    "concurrent_view_count",
+    "age_limit",
+    "filesize",
+    "filesize_approx",
+];
+
+fn normalize_integers(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if INTEGER_FIELDS.contains(&key.as_str())
+                    && let Some(number) = child.as_f64()
+                {
+                    *child = serde_json::json!(number.round() as i64);
+                }
+                normalize_integers(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                normalize_integers(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// yt-dlp 与 ffmpeg 都放在配置目录的 `bin` 下；缺哪个由 crate 自己下载。
+async fn ensure_binaries(
+    request: &JobRequest,
+    state: &Arc<Mutex<JobState>>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let bin_dir = &request.bin_dir;
+    tokio::fs::create_dir_all(bin_dir)
+        .await
+        .map_err(|error| format!("无法创建工具目录 {}：{error}", bin_dir.display()))?;
+
+    let ytdlp = match resolve_ytdlp(bin_dir) {
+        Some(path) => path,
+        None => {
+            set_phase(state, Phase::Preparing, 0.8, "首次使用，正在下载 yt-dlp…");
+            LibraryInstaller::new(bin_dir.clone())
+                .install_youtube(None)
+                .await
+                .map_err(|error| format!("下载 yt-dlp 失败：{}", describe(&error)))?
+        }
+    };
+
+    let ffmpeg = match resolve_ffmpeg(bin_dir) {
+        Some(path) => path,
+        None => {
+            set_phase(state, Phase::Preparing, 1.2, "首次使用，正在下载 ffmpeg…");
+            LibraryInstaller::new(bin_dir.clone())
+                .install_ffmpeg(None)
+                .await
+                .map_err(|error| format!("下载 ffmpeg 失败：{}", describe(&error)))?
+        }
+    };
+
+    Ok((ytdlp, ffmpeg))
+}
+
+fn executable_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn resolve_ytdlp(bin_dir: &Path) -> Option<PathBuf> {
+    let local = bin_dir.join(executable_name("yt-dlp"));
+    if local.is_file() {
+        return Some(local);
+    }
+    tools::which("yt-dlp")
+}
+
+fn resolve_ffmpeg(bin_dir: &Path) -> Option<PathBuf> {
+    let local = bin_dir.join(executable_name("ffmpeg"));
+    if local.is_file() {
+        return Some(local);
+    }
+    tools::which("ffmpeg")
+}
+
+fn set_phase(state: &Arc<Mutex<JobState>>, phase: Phase, progress: f32, detail: impl Into<String>) {
+    if let Ok(mut guard) = state.lock() {
+        guard.phase = phase;
+        guard.progress = progress;
+        guard.detail = detail.into();
+    }
+}
+
+/// `Error::IO` 的 `Display` 不含底层原因，这里把整条 source 链拼出来。
+fn describe(error: &yt_dlp::error::Error) -> String {
+    use std::error::Error as _;
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(&format!(" (原因：{cause_text})"));
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// Windows 文件名不允许的字符与结尾点 / 空格都换成安全形式。
+fn clean_title(title: &str, fallback: &str) -> String {
+    const INVALID: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    let replaced: String = title
+        .chars()
+        .map(|ch| {
+            if INVALID.contains(&ch) || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_end_matches(['.', ' ']).trim();
+    let limited: String = trimmed.chars().take(80).collect();
+    if limited.trim().is_empty() {
+        let fallback = fallback.trim();
+        if fallback.is_empty() {
+            "未命名视频".to_string()
+        } else {
+            fallback.to_string()
+        }
+    } else {
+        limited
+    }
+}
+
+/// 同名目录已存在时依次尝试 `标题 (2)`、`标题 (3)`。
+fn unique_folder(root: &Path, name: &str) -> PathBuf {
+    let first = root.join(name);
+    if !first.exists() {
+        return first;
+    }
+    for index in 2..1000 {
+        let candidate = root.join(format!("{name} ({index})"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// 读取下载记录；文件缺失或损坏都当作空列表。
+pub fn load_records(path: &Path) -> Vec<DownloadRecord> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// 写回下载记录。失败保持静默：记录丢失不该挡住界面。
+pub fn save_records(path: &Path, records: &[DownloadRecord]) {
+    let Ok(text) = serde_json::to_string_pretty(records) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DownloadAction, clean_title, load_records, save_records};
+
+    #[test]
+    fn actions_map_to_their_file_set() {
+        let audio_summary = DownloadAction::from_index(DownloadAction::DEFAULT_INDEX);
+        assert_eq!(audio_summary, DownloadAction::AudioWithSummary);
+        assert!(audio_summary.wants_audio());
+        assert!(!audio_summary.wants_video());
+        assert!(audio_summary.wants_transcript());
+
+        let video_summary = DownloadAction::from_index(3);
+        assert!(video_summary.wants_video());
+        assert!(video_summary.wants_audio());
+
+        let video_only = DownloadAction::from_index(0);
+        assert!(video_only.wants_video());
+        assert!(!video_only.wants_audio());
+        assert!(!video_only.wants_summary());
+    }
+
+    #[test]
+    fn titles_are_made_safe_for_windows() {
+        assert_eq!(clean_title("a/b:c*d?", "id"), "a b c d");
+        assert_eq!(clean_title("   ", "abc123"), "abc123");
+        assert_eq!(clean_title("trailing dots...", "id"), "trailing dots");
+        assert_eq!(clean_title("", ""), "未命名视频");
+    }
+
+    #[test]
+    fn records_round_trip_through_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+        record.title = "示例".to_string();
+        record.folder = dir.join("示例");
+        record.audio = Some(record.folder.join("audio.m4a"));
+        assert!(record.has_files());
+
+        save_records(&path, std::slice::from_ref(&record));
+        let loaded = load_records(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "示例");
+        assert_eq!(loaded[0].audio, record.audio);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真联网的端到端检查：自己装 yt-dlp/ffmpeg，抓一个视频的音频，最后落一条记录。
+    ///
+    /// 默认忽略；要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`，再执行
+    /// `cargo test -- --ignored a_real_download`。产物留在临时目录里便于核对。
+    #[test]
+    #[ignore = "需要联网，且要设置 VIDEO_TOOLBOX_TEST_URL"]
+    fn a_real_download_produces_a_record() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off")),
+            )
+            .try_init();
+        let url = std::env::var("VIDEO_TOOLBOX_TEST_URL").expect("设置 VIDEO_TOOLBOX_TEST_URL");
+        let action = match std::env::var("VIDEO_TOOLBOX_TEST_ACTION").as_deref() {
+            Ok("video") => super::DownloadAction::VideoOnly,
+            Ok("summary") => super::DownloadAction::AudioWithSummary,
+            _ => super::DownloadAction::AudioOnly,
+        };
+        let dir = std::env::temp_dir().join("video-toolbox-e2e");
+        let request = super::JobRequest {
+            url,
+            cookies: None,
+            action,
+            downloads_dir: dir.join("downloads"),
+            bin_dir: dir.join("bin"),
+            whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
+                .unwrap_or_else(|| std::path::PathBuf::from("unused.exe")),
+            whisper: crate::config::WhisperConfig::default(),
+            ai: crate::config::AiConfig::default(),
+            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
+        };
+        let state = std::sync::Arc::new(std::sync::Mutex::new(super::JobState::default()));
+        super::spawn_job(request, state.clone());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if state.lock().unwrap().result.is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "下载超时");
+        }
+
+        let mut guard = state.lock().unwrap();
+        let outcome = guard.result.take().expect("任务结果");
+        assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
+        let record = outcome.record.expect("下载记录");
+        if action.wants_video() {
+            let video = record.video.expect("视频路径");
+            assert!(video.is_file(), "视频不存在：{}", video.display());
+        } else {
+            let audio = record.audio.expect("音频路径");
+            assert!(audio.is_file(), "音频不存在：{}", audio.display());
+        }
+    }
+}

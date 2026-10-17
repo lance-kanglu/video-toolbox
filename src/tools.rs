@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub enum Tool {
     Ffprobe,
     Mediainfo,
+    /// 本地语音转文字服务 (Whisper-Server)。
+    Whisper,
 }
 
 impl Tool {
@@ -17,6 +19,7 @@ impl Tool {
         match self {
             Tool::Ffprobe => "FFprobe",
             Tool::Mediainfo => "MediaInfo",
+            Tool::Whisper => "Whisper-Server",
         }
     }
 
@@ -24,6 +27,7 @@ impl Tool {
         match self {
             Tool::Ffprobe => "ffprobe",
             Tool::Mediainfo => "mediainfo",
+            Tool::Whisper => "Whisper-Server",
         }
     }
 
@@ -32,6 +36,7 @@ impl Tool {
         match self {
             Tool::Ffprobe => &["FFPROBE", "FFPROBE_PATH"],
             Tool::Mediainfo => &["MEDIAINFO", "MEDIAINFO_PATH"],
+            Tool::Whisper => &["WHISPER_SERVER", "WHISPER_SERVER_PATH"],
         }
     }
 
@@ -39,6 +44,7 @@ impl Tool {
         match self {
             Tool::Ffprobe => "未检测到 FFprobe，请点击「自动」或「浏览」",
             Tool::Mediainfo => "未检测到 MediaInfo，请点击「自动」或「浏览」",
+            Tool::Whisper => "未检测到 Whisper-Server，请点击「自动」或「浏览」",
         }
     }
 }
@@ -46,10 +52,10 @@ impl Tool {
 /// 自动检测：先看专用环境变量，再按 PATH 搜索。
 pub fn detect(tool: Tool) -> Option<PathBuf> {
     for name in tool.env_vars() {
-        if let Some(raw) = std::env::var_os(name) {
-            if let Some(path) = resolve_env_candidate(tool, &raw) {
-                return Some(path);
-            }
+        if let Some(raw) = std::env::var_os(name)
+            && let Some(path) = resolve_env_candidate(tool, &raw)
+        {
+            return Some(path);
         }
     }
     which(tool.exe())
