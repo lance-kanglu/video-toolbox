@@ -2,7 +2,7 @@
 
 视频工具箱：把视频文件拖进窗口即可读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率；也可以填一个 B 站 / YouTube 链接，走 **yt-dlp 下载 → Whisper 本地转写 → AI 模型总结** 这条链路，并把每次下载的四个文件统一管理起来；还可以把视频转成 MP4，**ffmpeg 压制 → 内封字幕烧录**，逐文件显示进度、速度与剩余时间。
 
-> 当前版本：**v0.1** (版本号以 `Cargo.toml` 为准)
+> 当前版本：**v1** (版本号以 `Cargo.toml` 为准)
 
 ## 部署流程
 
@@ -18,6 +18,11 @@
 | Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
 | yt-dlp | — | 首次下载时由 `yt-dlp` crate 自动装到配置目录的 `bin` 下，无需手动安装 |
 | Deno | ≥2.0 | yt-dlp 解 YouTube 签名用的 JS 运行时；设置里解析到的路径会通过 `--js-runtimes` 交给 yt-dlp |
+| 7-Zip | ≥26.00 | 打包时压 `Setup.7z`、安装时解压；`7za.exe` 在 `Path` 上，或用完整版 7-Zip 的 `7z.exe` |
+| Gen-InstallScript3 | ≥3.2 | 生成 `Setup.ps1` 与 `Setup.cmd` 安装器，实测 v3.3 |
+| PowerShell | 5.1 | 运行 `utils\` 下的三个打包脚本与生成的安装器，Windows 10 及以上自带 |
+
+7-Zip / Gen-InstallScript3 / PowerShell 只在打包分发时需要，`cargo run` 不需要。
 
 `FFprobe` / `MediaInfo` / `Whisper-Server` 都可以在设置界面手动指定；`ffmpeg` 与 `yt-dlp` 缺哪个由 `yt-dlp` crate 自己补。`Deno` 没装也不会挡住下载链路，只是 YouTube 的部分格式会取不到。
 
@@ -37,6 +42,29 @@ cargo run
 程序图标取仓库根目录的 `icon.ico`：`build.rs` 用 `winresource` 把它编进 exe 的资源段 (ID 1)，而 GPUI 注册窗口类时正好按 ID 1 取图标，所以 exe、标题栏与任务栏用的是同一张图。这一步需要 Windows SDK 的 `rc.exe` (MSVC 工具链默认带)，缺失时编译会直接报错并提示。
 
 调试构建同样是 Windows 窗口子系统：双击与 `cargo run` 都不带控制台，代价是 `println!` 没有输出。程序内调用 `ffprobe` / `mediainfo` / `ffmpeg` / `Whisper-Server` 时一律带 `CREATE_NO_WINDOW`，不会闪黑窗口。
+
+### 打包与安装
+
+日常开发只要 `cargo run`；要分发或本机安装时用 `utils/` 下的三个 PowerShell 脚本。产物是「压缩包 + 安装器脚本」共三件 (安装器本身是 `Setup.ps1` 本体加 `Setup.cmd` 启动层)：安装器把程序装到 `%LocalAppData%\Programs\video-toolbox\`，并按询问创建桌面快捷方式「视频工具箱」。
+
+| 脚本 | 作用 | 产物 |
+| --- | --- | --- |
+| `utils/build.ps1` | `cargo build --release`，把 exe 归拢到 `dist\`，并自检 PE 头 (GUI 子系统与图标资源) | `dist/video-toolbox.exe` |
+| `utils/drop.ps1` | 压缩 `Setup.7z`，调 `Gen-InstallScript3` 生成安装脚本 | 桌面 `video-toolbox\` 下的 `Setup.7z` + `Setup.ps1` + `Setup.cmd` |
+| `utils/install.ps1` | 依次执行前两者，再新窗口启动桌面上的 `Setup.cmd` | 同上，随后进入交互式安装 |
+
+```powershell
+# 在项目根目录：编译 → 打包 → 启动安装器
+pwsh -NoProfile -File .\utils\install.ps1
+
+# 也可以只做其中一步
+pwsh -NoProfile -File .\utils\build.ps1
+pwsh -NoProfile -File .\utils\drop.ps1
+```
+
+安装完成后，`%LocalAppData%\Programs\video-toolbox\video-toolbox.exe` 与桌面快捷方式「视频工具箱」都应存在，双击快捷方式即可启动。
+
+> **注意：** `drop.ps1` 需要 `7za.exe` (实测 26.00) 或完整版 7-Zip，以及 `Gen-InstallScript3.exe` (实测 v3.3) 在 `Path` 上；三个脚本都存成 UTF-8 带 BOM，双击 `.ps1` 会被执行策略拦下，请从终端调用 —— 拿到安装包后，双击包里的 `Setup.cmd` 即可安装。
 
 ## 使用说明
 
@@ -198,7 +226,9 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 
 ## 更新说明
 
-### v0.1
+### v1
+
+第一个正式版本。
 
 - 顶栏渐变描边按钮组切换「信息 / 下载 / 转换 / 设置」，右侧按钮组指示并切换浅色 / 深色；
 - 顶栏「浅色 | 深色」左侧的置顶开关：`pin` / `pin-off` 两枚渐变描边图标按钮原位互换，按下后窗口置顶并回报状态栏；
@@ -214,6 +244,7 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 - 数据表格的删除项前面加分隔线；下载管理的「打开文件夹」更名「打开目录」，信息页右击也新增「打开目录」；总结预览有内容时可右击「重置预览」，回到空态；
 - 表格选中底色与右击聚焦边框跟随系统主题色；设置导航当前项用中性色，不染主题色、也不铺背景；
 - 程序图标取自仓库根目录的 `icon.ico`，编进 exe 资源段，标题栏与任务栏一起生效；
+- `utils/` 三脚本 (build / drop / install) 一键打包为 `Setup.ps1` + `Setup.cmd` 安装器，桌面快捷方式名为「视频工具箱」；
 - 调试与发布构建都不带控制台，调用外部命令不闪黑窗口；
 - 转换界面：左侧「转换导航」与四节主体；拖入视频即探测时长与内封软字幕，表格六列 (文件名 / 字幕 / 状态 / 进度 / 速度 / 剩余时间)，字幕下拉菜单默认第一条、有字幕时最后一项为「关闭」、无字幕时禁用并显示「无字幕」，空表只显示占位图标；预设参考 Batch-Encode 的 SVT-AV1 / H.264 / H.265 三档，切换预设重置 CRF、速度与像素格式；「输出到源目录」勾选后输入框与「浏览」禁用，取消勾选恢复原路径；左侧「开始」「暂停」、右侧「中止」，转换中「开始」与预设控件禁用、「暂停」「中止」可用，点下暂停后按钮立即禁用，空闲时反过来；暂停会完成当前文件后停下，剩余文件等待继续；转换中禁止拖入新视频、字幕下拉菜单与源目录相关控件一并禁用；逐文件显示进度、速度与剩余时间，进度列改用 `ThemeProgress` (小进度按圆点绘制)，命令回显实时追加且高度随内容增长，右击有「滚动到底」与空闲时的「重置回显」，转换中「移除条目」禁用；
 - 转换链路：ffmpeg 烧录内封文本字幕 (按字幕流序号传 `si`)、AAC 重编码或复制原音轨、`+faststart`；输出文件在源文件名后加 `_结果`，已存在的目标跳过；失败原因留在命令回显与日志里。
