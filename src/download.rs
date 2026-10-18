@@ -13,8 +13,9 @@ use crate::tools;
 use crate::whisper::WhisperService;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
@@ -435,6 +436,16 @@ async fn redownload(
         .await
         .map_err(|error| format!("无法创建目录 {}：{error}", folder.display()))?;
 
+    // 记录里的页面地址决定要不要自带 Referer。
+    let progress = StreamProgress::default();
+    let target = StreamTarget {
+        downloader: &downloader,
+        state,
+        control,
+        progress: &progress,
+        referer: stream_referer(&record.url),
+    };
+
     match kind {
         RedownloadKind::Video => {
             set_phase(state, Phase::Downloading, 2.0, "正在下载视频…");
@@ -443,7 +454,7 @@ async fn redownload(
                     // 中间流单独起名，不能盖掉记录里已有的 video.mp4 与 audio.*。
                     let stream =
                         folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
-                    download_stream(&downloader, format, &stream, control).await?;
+                    download_stream(&target, format, &stream).await?;
 
                     let audio_format = video
                         .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
@@ -454,7 +465,7 @@ async fn redownload(
                         "audio_stream.{}",
                         audio_format.download_info.ext.as_str()
                     ));
-                    download_stream(&downloader, audio_format, &audio_stream, control).await?;
+                    download_stream(&target, audio_format, &audio_stream).await?;
                     check(control)?;
 
                     set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
@@ -480,7 +491,7 @@ async fn redownload(
                     })?;
                     let path =
                         folder.join(format!("video.{}", format.download_info.ext.as_str()));
-                    download_stream(&downloader, format, &path, control).await?;
+                    download_stream(&target, format, &path).await?;
                     record.video = Some(path);
                 }
             }
@@ -493,7 +504,7 @@ async fn redownload(
                 Some(format) => {
                     let path =
                         folder.join(format!("audio.{}", format.download_info.ext.as_str()));
-                    download_stream(&downloader, format, &path, control).await?;
+                    download_stream(&target, format, &path).await?;
                     path
                 }
                 None => {
@@ -503,7 +514,7 @@ async fn redownload(
                     })?;
                     let temp =
                         folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
-                    download_stream(&downloader, format, &temp, control).await?;
+                    download_stream(&target, format, &temp).await?;
                     set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
                     let audio = folder.join("audio.m4a");
                     extract_audio(&ffmpeg, &temp, &audio).await?;
@@ -608,6 +619,16 @@ async fn download_with(
 
     set_phase(state, Phase::Downloading, 2.0, "正在下载…");
 
+    // B 站的流要自带 Referer，其余站点仍走 crate 下载器；进度按同一套算法累加。
+    let progress = StreamProgress::default();
+    let target = StreamTarget {
+        downloader,
+        state,
+        control,
+        progress: &progress,
+        referer: stream_referer(url),
+    };
+
     // 各自下成独立的流文件：纯视频与纯音频分开抓，再交给 ffmpeg 合成。
     // 不用 `DownloadBuilder::execute`：它并发抓两路，B 站的 CDN 上有一路会以
     // 「error decoding response body」告终，而同样的流单独抓是稳定的。
@@ -620,14 +641,14 @@ async fn download_with(
                 // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
                 let path =
                     folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
-                download_stream(downloader, format, &path, control).await?;
+                download_stream(&target, format, &path).await?;
                 video_stream = Some(path);
             }
             None => {
                 let format = muxed_format(&video)
                     .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
                 let path = folder.join(format!("video.{}", format.download_info.ext.as_str()));
-                download_stream(downloader, format, &path, control).await?;
+                download_stream(&target, format, &path).await?;
                 muxed_video = Some(path);
             }
         }
@@ -639,7 +660,7 @@ async fn download_with(
         match video.select_audio_format(AudioQuality::Best, AudioCodecPreference::Any) {
             Some(format) => {
                 let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
-                download_stream(downloader, format, &path, control).await?;
+                download_stream(&target, format, &path).await?;
                 audio_path = Some(path);
             }
             None => {
@@ -652,7 +673,7 @@ async fn download_with(
                         })?;
                         let temp =
                             folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
-                        download_stream(downloader, format, &temp, control).await?;
+                        download_stream(&target, format, &temp).await?;
                         temp
                     }
                 };
@@ -879,17 +900,88 @@ fn stream_kind(format: &yt_dlp::model::format::Format) -> &'static str {
     }
 }
 
-/// 下载一条媒体流。
+/// B 站媒体流的防盗链要求请求带 `Referer`，取值只需要站点根地址。
+///
+/// 实测 `upos-*.bilivideo.com` 源站：无 Referer 一律 403，补上 Referer 立刻 206；
+/// 而 `*.mcdn.bilivideo.cn` 边缘节点不校验，这就是同一台机器上时而成功、时而 403
+/// 的原因 —— 分到热门视频的 PCDN 节点就过，分到源站就挂。
+fn stream_referer(page_url: &str) -> Option<&'static str> {
+    let host = host_of(page_url);
+    let host = host.split(':').next().unwrap_or(host);
+    let is_bilibili = host == "bilibili.com"
+        || host.ends_with(".bilibili.com")
+        || host == "b23.tv"
+        || host.ends_with(".b23.tv");
+    is_bilibili.then_some("https://www.bilibili.com/")
+}
+
+/// 单文件直链才自己抓：m3u8 / mpd 这类清单要按分片下载，仍交给 crate。
+fn is_direct_media(format: &yt_dlp::model::format::Format) -> bool {
+    if format.download_info.manifest_url.is_some() {
+        return false;
+    }
+    let Some(url) = format.download_info.url.as_deref() else {
+        return false;
+    };
+    let path = url.split('?').next().unwrap_or(url);
+    !path.ends_with(".m3u8") && !path.ends_with(".mpd")
+}
+
+/// 自己抓流时的进度累加：与 [`forward_events`] 同一套算法，按流累计字节再汇总，
+/// 换算成 2% ~ 70% 的总进度。
+#[derive(Clone, Default)]
+struct StreamProgress {
+    files: Arc<Mutex<HashMap<u64, (u64, u64)>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl StreamProgress {
+    /// 给一条流分配编号：同一次任务里的多条流各记一份进度，汇总时一起算。
+    fn begin(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn report(&self, id: u64, done: u64, total: u64, state: &Arc<Mutex<JobState>>) {
+        let (sum_done, sum_total) = {
+            let Ok(mut files) = self.files.lock() else {
+                return;
+            };
+            files.insert(id, (done, total));
+            let sum_done: u64 = files.values().map(|(done, _)| *done).sum();
+            let sum_total: u64 = files.values().map(|(_, total)| *total).sum();
+            (sum_done, sum_total)
+        };
+        if sum_total == 0 {
+            return;
+        }
+        if let Ok(mut guard) = state.lock()
+            && guard.phase == Phase::Downloading
+        {
+            guard.progress = 2.0 + sum_done as f32 / sum_total as f32 * 68.0;
+        }
+    }
+}
+
+/// 一条流的下载上下文：crate 下载器与自带下载器共用的那几样东西。
+struct StreamTarget<'a> {
+    downloader: &'a Downloader,
+    state: &'a Arc<Mutex<JobState>>,
+    control: &'a Arc<JobControl>,
+    progress: &'a StreamProgress,
+    /// 页面地址推导出来的 Referer；`None` 表示这个站点不需要防盗链头。
+    referer: Option<&'static str>,
+}
+
+/// 下载一条媒体流，按站点选下载器。
 ///
 /// 不能用 `Downloader::download_format_to_path`：它自建 Fetcher 时丢掉了
-/// `format.download_info.http_headers`，B 站的 CDN 会直接回 403 (缺 Referer)。
-/// 这里改走下载管理器，把格式自带的请求头一起带过去；等待完成期间每 200 毫秒
-/// 看一次取消开关，点了「终止」就取消这一路下载。
+/// `format.download_info.http_headers`。改走下载管理器能把格式自带的头带过去，
+/// 但 crate 的 `HttpHeaders` 里没有 `Referer` 字段 (反序列化时被静默丢弃)，
+/// B 站的源站照样回 403，所以 B 站的流由 [`download_stream_http`] 自己直取。
 async fn download_stream(
-    downloader: &Downloader,
+    target: &StreamTarget<'_>,
     format: &yt_dlp::model::format::Format,
     path: &Path,
-    control: &Arc<JobControl>,
 ) -> Result<(), RunError> {
     let url = format
         .download_info
@@ -900,7 +992,35 @@ async fn download_stream(
     // 格式号与主机是排障的两把钥匙：失败时先看落在源站还是边缘节点、选中的是哪条流。
     let kind = stream_kind(format);
     let host = host_of(&url);
-    crate::logger::info(format!("下载{kind}：格式 {} · 主机 {host}", format.format_id));
+    let referer = target.referer.filter(|_| is_direct_media(format));
+    let lane = match referer {
+        Some(_) => "自带下载器 (附 Referer)",
+        None => "crate 下载器",
+    };
+    crate::logger::info(format!(
+        "下载{kind}：格式 {} · 主机 {host} · {lane}",
+        format.format_id
+    ));
+
+    match referer {
+        Some(referer) => download_stream_http(target, format, &url, referer, path).await,
+        None => download_stream_crate(target, format, &url, path).await,
+    }
+}
+
+/// 走 crate 的下载管理器抓一条流。
+///
+/// 等待完成期间每 200 毫秒看一次取消开关，点了「终止」就取消这一路下载。
+async fn download_stream_crate(
+    target: &StreamTarget<'_>,
+    format: &yt_dlp::model::format::Format,
+    url: &str,
+    path: &Path,
+) -> Result<(), RunError> {
+    let kind = stream_kind(format);
+    let host = host_of(url);
+    let control = target.control;
+    let downloader = target.downloader;
 
     // 部分 CDN 会中途断开连接，crate 把 body 解码错误当作不可重试。这里整段重来一次：
     // 先删掉半截文件，再按同一个格式重新入队。
@@ -914,7 +1034,7 @@ async fn download_stream(
         let id = downloader
             .download_manager()
             .enqueue_with_headers(
-                &url,
+                url,
                 path.to_path_buf(),
                 Some(DownloadPriority::Normal),
                 Some(format.download_info.http_headers.clone()),
@@ -948,6 +1068,157 @@ async fn download_stream(
             }
             Some(DownloadStatus::Canceled) => return Err(RunError::Cancelled),
             _ => last_error = "下载没有正常结束".to_string(),
+        }
+    }
+    Err(RunError::Failed(format!(
+        "下载失败：{last_error} (格式 {} · 主机 {host})",
+        format.format_id
+    )))
+}
+
+/// 自带下载器的一次尝试：阻塞地把一条流写进文件。
+struct FetchJob {
+    url: String,
+    http_headers: yt_dlp::model::format::HttpHeaders,
+    referer: &'static str,
+    path: PathBuf,
+    control: Arc<JobControl>,
+    state: Arc<Mutex<JobState>>,
+    progress: StreamProgress,
+    id: u64,
+}
+
+/// 自带下载器的结果：写完了多少字节，或用户中途点了「终止」。
+enum FetchOutcome {
+    Done(u64),
+    Cancelled,
+}
+
+/// 自带下载器的失败原因：状态码单列，方便对 403 给出有针对性的提示。
+enum FetchFailure {
+    Status(u16),
+    Message(String),
+}
+
+impl FetchFailure {
+    fn describe(&self) -> String {
+        match self {
+            Self::Status(code) => format!("HTTP {code}"),
+            Self::Message(message) => message.clone(),
+        }
+    }
+}
+
+/// 一条流抓满一次：带 UA / Accept / Referer 直连 CDN，边收边写盘。
+///
+/// 每收 128 KiB 一块，取消开关每块看一次，点了「终止」最迟一块之内就停。
+fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
+    let mut response = ureq::get(&job.url)
+        .header("User-Agent", &job.http_headers.user_agent)
+        .header("Accept", &job.http_headers.accept)
+        .header("Accept-Language", &job.http_headers.accept_language)
+        .header("Referer", job.referer)
+        .config()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build()
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(code) => FetchFailure::Status(code),
+            other => FetchFailure::Message(format!("请求失败：{other}")),
+        })?;
+
+    // 有的 CDN 不给 Content-Length：那就把已下载量当总量，进度条照样往前走。
+    let total = response.body().content_length().unwrap_or(0);
+    let mut reader = response.body_mut().as_reader();
+    let file = std::fs::File::create(&job.path)
+        .map_err(|error| FetchFailure::Message(format!("创建文件失败：{error}")))?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut done: u64 = 0;
+
+    loop {
+        if job.control.is_cancelled() {
+            return Ok(FetchOutcome::Cancelled);
+        }
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| FetchFailure::Message(format!("读取响应体失败：{error}")))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| FetchFailure::Message(format!("写入文件失败：{error}")))?;
+        done += read as u64;
+        job.progress
+            .report(job.id, done, total.max(done), &job.state);
+    }
+    writer
+        .flush()
+        .map_err(|error| FetchFailure::Message(format!("写入文件失败：{error}")))?;
+    Ok(FetchOutcome::Done(done))
+}
+
+/// 自己抓流：请求头里补上 crate 丢掉的 `Referer`，B 站源站才肯给文件。
+async fn download_stream_http(
+    target: &StreamTarget<'_>,
+    format: &yt_dlp::model::format::Format,
+    url: &str,
+    referer: &'static str,
+    path: &Path,
+) -> Result<(), RunError> {
+    let kind = stream_kind(format);
+    let host = host_of(url);
+    let id = target.progress.begin();
+    let mut last_error = String::new();
+
+    for attempt in 0..3 {
+        check(target.control)?;
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let _ = tokio::fs::remove_file(path).await;
+
+        let job = FetchJob {
+            url: url.to_string(),
+            http_headers: format.download_info.http_headers.clone(),
+            referer,
+            path: path.to_path_buf(),
+            control: target.control.clone(),
+            state: target.state.clone(),
+            progress: target.progress.clone(),
+            id,
+        };
+        let outcome = tokio::task::spawn_blocking(move || fetch_stream(&job))
+            .await
+            .map_err(|error| RunError::Failed(format!("下载任务异常：{error}")))?;
+
+        check(target.control)?;
+        match outcome {
+            Ok(FetchOutcome::Done(bytes)) => {
+                crate::logger::info(format!(
+                    "下载{kind}完成：格式 {} · {bytes} 字节",
+                    format.format_id
+                ));
+                return Ok(());
+            }
+            Ok(FetchOutcome::Cancelled) => return Err(RunError::Cancelled),
+            Err(failure) => {
+                let reason = failure.describe();
+                crate::logger::warn(format!(
+                    "下载{kind}失败 (第 {} 次)：{reason} · 格式 {} · 主机 {host}",
+                    attempt + 1,
+                    format.format_id
+                ));
+                if matches!(failure, FetchFailure::Status(403)) {
+                    // 补了 Referer 还 403，多半是这条清晰度要大会员登录态。
+                    crate::logger::warn(
+                        "403 复查：Referer 已带上；若仍失败，该清晰度可能需要 cookies 登录",
+                    );
+                }
+                last_error = reason;
+            }
         }
     }
     Err(RunError::Failed(format!(
@@ -1368,7 +1639,24 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadAction, clean_title, host_of, js_runtime_args, load_records, save_records};
+    use super::{
+        DownloadAction, clean_title, host_of, js_runtime_args, load_records, save_records,
+        stream_referer,
+    };
+
+    #[test]
+    fn bilibili_pages_get_a_referer_and_others_do_not() {
+        let bilibili = Some("https://www.bilibili.com/");
+        assert_eq!(
+            stream_referer("https://www.bilibili.com/video/BV147m1BsEbb"),
+            bilibili
+        );
+        assert_eq!(stream_referer("https://bilibili.com/video/BV1x"), bilibili);
+        assert_eq!(stream_referer("https://b23.tv/abc"), bilibili);
+        assert_eq!(stream_referer("https://www.youtube.com/watch?v=x"), None);
+        // 只认域名后缀，别把 bilibili.com.evil.example 这类伪域名放进来。
+        assert_eq!(stream_referer("https://bilibili.com.evil.example/v"), None);
+    }
 
     #[test]
     fn hosts_are_pulled_out_of_stream_urls() {
@@ -1535,6 +1823,8 @@ mod tests {
             .ok()
             .map(std::path::PathBuf::from);
         let dir = std::env::temp_dir().join("video-toolbox-e2e");
+        // 联网用例失败时只剩一句断言，把运行日志一并留在临时目录里备查。
+        crate::logger::init(&dir);
         let request = e2e_request(
             &dir,
             super::JobTask::Download {
