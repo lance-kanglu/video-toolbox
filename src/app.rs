@@ -4,8 +4,10 @@
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
 use crate::config::{Config, WHISPER_DEVICE_KEY, WHISPER_LANGUAGE_KEY, WHISPER_MODEL_KEY};
+use crate::convert;
 use crate::download::{self, DownloadAction, JobControl, Phase};
 use crate::pages::SectionScroll;
+use crate::pages::convert::ConvertTable;
 use crate::pages::download::DownloadsTable;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
@@ -19,14 +21,15 @@ use gpui_kit::component::{ActiveTheme as _, ThemeMode, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
-    DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState, GradientSegmented,
-    GradientSelectState, ThemeProgress,
+    ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState,
+    GradientSegmented, GradientSelectState, ThemeProgress,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
 pub const PAGE_ENV: &str = "VIDEO_TOOLBOX_PAGE";
@@ -542,6 +545,40 @@ pub(crate) struct AppView {
     /// 本进程启动的 Whisper 服务；窗口关闭时随实体一起 kill。
     pub(crate) whisper_service: Arc<WhisperService>,
 
+    // —— 转换页 ——
+    /// 转换页四个下拉菜单的选中项：预设 / 编码速度 / 像素格式 / 音频处理。
+    pub(crate) convert_selects: Entity<GradientSelectState>,
+    pub(crate) convert_buttons: Entity<GradientButtonState>,
+    /// 当前预设下标；预设一变就按它重置速度、像素格式与 CRF。
+    pub(crate) convert_preset: usize,
+    pub(crate) convert_crf: Entity<DoubleBorderInput>,
+    pub(crate) convert_audio_bitrate: Entity<DoubleBorderInput>,
+    pub(crate) convert_output: Entity<DoubleBorderInput>,
+    /// 勾选「输出到源目录」之前输入框里的路径，取消勾选时恢复。
+    pub(crate) convert_output_kept: String,
+    pub(crate) convert_source_mode: bool,
+    pub(crate) convert_to_source: Entity<ChoiceCheckbox>,
+    pub(crate) convert_browse: Entity<GradientButton>,
+    /// 勾上「输出到源目录」时替换用的禁用版「浏览」按钮。
+    pub(crate) convert_browse_disabled: Entity<GradientButton>,
+    pub(crate) convert_open: Entity<GradientButton>,
+    pub(crate) convert_start: Entity<GradientButton>,
+    pub(crate) convert_abort: Entity<GradientButton>,
+    pub(crate) convert_table: Entity<TableState<ConvertTable>>,
+    /// 转换页右栏的滚动位置与当前选中节。
+    pub(crate) convert_sections: SectionScroll,
+    pub(crate) convert_echo: SharedString,
+    pub(crate) convert_echo_revision: u64,
+    /// 各行的 `revision` 之和：变了才重绘表格，避免空闲时每 100 毫秒白刷一次。
+    pub(crate) convert_row_revision: u64,
+    pub(crate) convert_echo_handle: ScrollHandle,
+    /// 正在探测字幕的视频数。
+    pub(crate) convert_pending: usize,
+    pub(crate) convert_running: bool,
+    pub(crate) convert_job_counter: u64,
+    pub(crate) convert_active_job: Option<u64>,
+    pub(crate) convert_cancel: Option<Arc<AtomicBool>>,
+
     // —— 设置页新增控件 ——
     pub(crate) downloads_dir: Entity<DoubleBorderInput>,
     pub(crate) downloads_dir_browse: Entity<GradientButton>,
@@ -787,6 +824,104 @@ impl AppView {
             table.refresh(cx);
         });
 
+        // —— 转换页 ——
+        let convert_selects = cx.new(|_| {
+            let mut state = GradientSelectState::new();
+            state.set_selected(convert::PRESET_KEY, 0);
+            state.set_selected(convert::AUDIO_KEY, 0);
+            // 三种预设各有自己的速度与像素格式键，先全部写上默认值；
+            // 切换预设时 `sync_convert_preset` 会把对应的一组重置。
+            for spec in &convert::PRESETS {
+                state.set_selected(spec.speed_key, spec.speed_default);
+                state.set_selected(spec.pix_fmt_key, spec.pix_fmt_default);
+            }
+            state
+        });
+        let convert_buttons = cx.new(|_| GradientButtonState::new());
+        let crf_default = convert::preset(0).crf_default.to_string();
+        let convert_crf = text_field(cx, window, &crf_default, "例如 30", false);
+        let convert_audio_bitrate = text_field(cx, window, "128k", "例如 128k", false);
+        let output_default = config.downloads_dir().display().to_string();
+        let convert_output = text_field(cx, window, &output_default, "选择输出目录", false);
+        let convert_to_source = {
+            let weak = weak.clone();
+            cx.new(|cx| {
+                ChoiceCheckbox::new(cx)
+                    .label("输出到源目录")
+                    .on_change(move |checked, cx| {
+                        let weak = weak.clone();
+                        cx.spawn(async move |_, cx| {
+                            weak.update_in(cx, |this, window, cx| {
+                                this.toggle_convert_source(checked, window, cx);
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })
+            })
+        };
+        let convert_browse = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .tooltip("选择转换输出目录")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.browse_convert_output(cx))
+                            .ok();
+                    })
+            })
+        };
+        let convert_browse_disabled = cx.new(|_| {
+            GradientButton::new()
+                .label("浏览")
+                .tooltip("已勾选「输出到源目录」，取消勾选后可浏览")
+                .disabled(true)
+        });
+        let convert_open = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("打开")
+                    .tooltip("在资源管理器里打开输出目录")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.open_convert_output(cx))
+                            .ok();
+                    })
+            })
+        };
+        let convert_start = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .primary()
+                    .label("开始")
+                    .tooltip("按当前预设与本行字幕开始转换")
+                    .on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.start_convert(window, cx))
+                            .ok();
+                    })
+            })
+        };
+        let convert_abort = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("中止")
+                    .tooltip("停止当前的转换任务")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.abort_convert(cx)).ok();
+                    })
+            })
+        };
+        let convert_table = cx.new(|cx| {
+            TableState::new(ConvertTable::new(weak.clone()), window, cx)
+                .row_selectable(true)
+                .col_selectable(false)
+                .col_resizable(true)
+                .col_movable(false)
+        });
+
         // —— 设置页新增控件 ——
         let downloads_dir = text_field(
             cx,
@@ -909,6 +1044,11 @@ impl AppView {
             this.sync_whisper_selects(cx);
         }));
 
+        // 转换页的预设下拉菜单独立一份状态：预设一变就重置具体参数。
+        subscriptions.push(cx.observe(&convert_selects, |this, _, cx| {
+            this.sync_convert_preset(cx);
+        }));
+
         // 列宽变化由表格事件回传；存进共享数组，刷新重建列定义时原样写回。
         {
             let widths = column_widths.clone();
@@ -969,6 +1109,31 @@ impl AppView {
             download_detail: SharedString::default(),
             download_summary: SharedString::default(),
             whisper_service: Arc::new(WhisperService::new()),
+            convert_selects,
+            convert_buttons,
+            convert_preset: 0,
+            convert_crf,
+            convert_audio_bitrate,
+            convert_output,
+            convert_output_kept: String::new(),
+            convert_source_mode: false,
+            convert_to_source,
+            convert_browse,
+            convert_browse_disabled,
+            convert_open,
+            convert_start,
+            convert_abort,
+            convert_table,
+            convert_sections: SectionScroll::default(),
+            convert_echo: SharedString::default(),
+            convert_echo_revision: 0,
+            convert_row_revision: 0,
+            convert_echo_handle: ScrollHandle::new(),
+            convert_pending: 0,
+            convert_running: false,
+            convert_job_counter: 0,
+            convert_active_job: None,
+            convert_cancel: None,
             downloads_dir,
             downloads_dir_browse,
             config_dir_field,
@@ -1312,9 +1477,11 @@ impl AppView {
 
     fn status_bar(&self, cx: &App) -> AnyElement {
         let palette = self.palette;
-        // 状态栏的条数跟着当前页走：下载页报记录数，其它页报分析结果数。
+        // 状态栏的条数跟着当前页走：下载页报记录数，转换页报待转换文件数，
+        // 其它页报分析结果数。
         let count = match self.page {
             Page::Download => self.download_table.read(cx).delegate().rows().len(),
+            Page::Convert => self.convert_table.read(cx).delegate().len(),
             _ => self.table.read(cx).delegate().len(),
         };
         div()
@@ -1350,7 +1517,7 @@ impl Render for AppView {
             Page::Info => self.info_page(window, cx),
             Page::Settings => self.settings_page(window, cx),
             Page::Download => self.download_page(window, cx),
-            Page::Convert => self.placeholder_page("转换"),
+            Page::Convert => self.convert_page(window, cx),
         };
 
         v_flex()

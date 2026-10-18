@@ -12,6 +12,7 @@
 mod ai;
 mod app;
 mod config;
+mod convert;
 mod download;
 mod logger;
 mod pages;
