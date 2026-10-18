@@ -16,6 +16,7 @@ mod convert;
 mod download;
 mod logger;
 mod pages;
+mod pin;
 mod platform;
 mod probe;
 mod theme;

@@ -1,4 +1,4 @@
-//! 窗口层接线：系统主题色、DWM 标题栏深浅与 Mica 系统背景材质。
+//! 窗口层接线：窗口置顶、系统主题色、DWM 标题栏深浅与 Mica 系统背景材质。
 //!
 //! 这里只碰窗口与系统信息，不知道宿主界面长什么样，所以留在应用外壳而不进样式库。
 //! 非 Windows 目标全部退化为 no-op，保证跨平台仍能编译。
@@ -88,6 +88,48 @@ pub fn set_titlebar_dark(window: &Window, dark: bool) -> bool {
     #[cfg(not(windows))]
     {
         let _ = (window, dark);
+        false
+    }
+}
+
+/// 置顶 / 取消置顶窗口，返回系统是否照做。
+///
+/// 用 `SetWindowPos` 直接换 Z 序里的位置，不动尺寸与位置，也不抢焦点 (置顶按钮点完
+/// 焦点仍留在窗口里)；`HWND_TOPMOST` 之后即使点到别的窗口，本窗口也仍在最上层。
+pub fn set_always_on_top(window: &Window, always_on_top: bool) -> bool {
+    #[cfg(windows)]
+    {
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        /// Z 序插入点：一直保持在最上层。
+        const HWND_TOPMOST: isize = -1;
+        /// Z 序插入点：回到普通窗口那一层。
+        const HWND_NOTOPMOST: isize = -2;
+
+        let Some(hwnd) = hwnd_of(window) else {
+            return false;
+        };
+        let insert_after = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        unsafe {
+            ffi::SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            ) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, always_on_top);
         false
     }
 }
@@ -191,6 +233,19 @@ mod ffi {
             attribute: u32,
             value: *const c_void,
             size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
         ) -> i32;
     }
 

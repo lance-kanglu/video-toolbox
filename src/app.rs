@@ -9,6 +9,7 @@ use crate::download::{self, DownloadAction, JobControl, Phase};
 use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
 use crate::pages::download::DownloadsTable;
+use crate::pin::PinToggle;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
 use crate::theme::{self, Palette};
@@ -17,7 +18,7 @@ use crate::whisper::WhisperService;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, ThemeMode, v_flex};
+use gpui_kit::component::{ActiveTheme as _, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
@@ -498,6 +499,8 @@ pub(crate) struct AppView {
     pub(crate) mode_override: bool,
     nav: Entity<GradientSegmented>,
     mode_switch: Entity<GradientSegmented>,
+    /// 顶栏右侧的置顶开关：按钮自己记住置顶态，外壳只负责改窗口层级并回报状态栏。
+    pin: Entity<PinToggle>,
     /// 信息页表格下方的操作按钮：左侧批量操作，右侧撤销。
     pub(crate) copy_all: Entity<GradientButton>,
     pub(crate) clear_all: Entity<GradientButton>,
@@ -630,6 +633,8 @@ impl AppView {
     ) -> Self {
         let weak = cx.entity().downgrade();
         let page = Page::from_env().unwrap_or(Page::Info);
+        // 截图核对用：跳过点击那一步，但走的还是按钮同一个窗口层调用。
+        let pinned = crate::pin::startup_pinned(window);
 
         let bin_dir = config.bin_dir();
         let ffmpeg = ToolField::new(
@@ -700,6 +705,28 @@ impl AppView {
                         weak.update(cx, |this, cx| this.select_mode(index, window, cx))
                             .ok();
                     })
+            })
+        };
+
+        // 顶栏的置顶开关：按下后改窗口层级，状态栏回报结果。
+        let pin = {
+            let weak = weak.clone();
+            cx.new(move |cx| {
+                PinToggle::new(
+                    pinned,
+                    move |pinned, window, cx| {
+                        let applied = crate::platform::set_always_on_top(window, pinned);
+                        let message = match (applied, pinned) {
+                            (false, _) => "窗口置顶失败：系统未接受请求",
+                            (true, true) => "窗口已置顶",
+                            (true, false) => "已取消置顶",
+                        };
+                        weak.update(cx, |this, cx| this.set_status(message, cx))
+                            .ok();
+                        applied
+                    },
+                    cx,
+                )
             })
         };
 
@@ -1174,6 +1201,7 @@ impl AppView {
             mode_override: forced,
             nav,
             mode_switch,
+            pin,
             copy_all,
             clear_all,
             undo,
@@ -1586,7 +1614,15 @@ impl AppView {
             .border_b_1()
             .border_color(palette.border)
             .child(self.nav.clone())
-            .child(self.mode_switch.clone())
+            .child(
+                // 置顶开关紧贴「浅色 | 深色」的左侧：两枚按钮同尺寸，互换时位置不动。
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.pin.clone())
+                    .child(self.mode_switch.clone()),
+            )
             .into_any_element()
     }
 
