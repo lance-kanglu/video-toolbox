@@ -58,9 +58,9 @@ impl Tool {
     pub fn placeholder(self) -> &'static str {
         match self {
             Tool::Ffmpeg => "未检测到 FFmpeg，下载时会自动获取",
-            Tool::Ffprobe => "未检测到 FFprobe，请点击「自动」或「浏览」",
-            Tool::Mediainfo => "未检测到 MediaInfo，请点击「自动」或「浏览」",
-            Tool::Whisper => "未检测到 Whisper-Server，请点击「自动」或「浏览」",
+            Tool::Ffprobe => "未检测到 FFprobe",
+            Tool::Mediainfo => "未检测到 MediaInfo",
+            Tool::Whisper => "未检测到 Whisper-Server",
             Tool::Ytdlp => "未检测到 yt-dlp，下载时会自动获取",
             Tool::Deno => "未检测到 Deno，下载的 YouTube 功能将不完整",
         }
