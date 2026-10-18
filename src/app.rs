@@ -1308,12 +1308,6 @@ impl AppView {
             Page::Download => self.download_table.read(cx).delegate().rows().len(),
             _ => self.table.read(cx).delegate().len(),
         };
-        let tools = format!(
-            "FFprobe {} · MediaInfo {} · Whisper {}",
-            availability(self.ffprobe.resolved.is_some()),
-            availability(self.mediainfo.resolved.is_some()),
-            availability(self.whisper.resolved.is_some())
-        );
         div()
             .h(px(STATUS_BAR_HEIGHT))
             .w_full()
@@ -1323,7 +1317,7 @@ impl AppView {
             .justify_between()
             .px(px(16.))
             .text_xs()
-            .text_color(palette.muted)
+            .text_color(palette.status_text)
             .border_t_1()
             .border_color(palette.border)
             .child(div().truncate().child(self.status.clone()))
@@ -1331,7 +1325,7 @@ impl AppView {
                 div()
                     .flex_shrink_0()
                     .ml(px(12.))
-                    .child(format!("共 {count} 条 · {tools}")),
+                    .child(format!("共 {count} 条")),
             )
             .into_any_element()
     }
@@ -1379,6 +1373,3 @@ pub(crate) fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn availability(available: bool) -> &'static str {
-    if available { "就绪" } else { "未找到" }
-}

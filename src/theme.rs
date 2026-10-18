@@ -57,6 +57,8 @@ pub struct Palette {
     pub accent: Hsla,
     /// 与 accent 搭配的强调前景色：导航选中项与悬停态都用它。
     pub accent_foreground: Hsla,
+    /// 状态栏正文：浅色固定 #333333 (比弱前景色更清楚)，深色沿用弱前景色。
+    pub status_text: Hsla,
     pub radius: Pixels,
 }
 
@@ -71,6 +73,11 @@ impl Palette {
             muted_bg: theme.muted,
             accent: theme.accent,
             accent_foreground: theme.accent_foreground,
+            status_text: if theme.mode.is_dark() {
+                theme.muted_foreground
+            } else {
+                rgb(0x333333).into()
+            },
             radius: theme.radius,
         }
     }
