@@ -1432,6 +1432,24 @@ mod tests {
         state.lock().unwrap().result.take().expect("任务结果")
     }
 
+    /// 端到端测试的请求：工具一律自动检测，cookies 由调用方决定。
+    fn e2e_request(dir: &std::path::Path, task: super::JobTask) -> super::JobRequest {
+        super::JobRequest {
+            task,
+            downloads_dir: dir.join("downloads"),
+            bin_dir: dir.join("bin"),
+            ffmpeg: None,
+            ytdlp: None,
+            node: crate::tools::detect(crate::tools::Tool::Node),
+            // 需要转写的用例才用得上；不需要时给一个占位路径。
+            whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
+                .unwrap_or_else(|| std::path::PathBuf::from("unused.exe")),
+            whisper: crate::config::WhisperConfig::default(),
+            ai: crate::config::AiConfig::default(),
+            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
+        }
+    }
+
     /// 真联网的端到端检查：自己装 yt-dlp/ffmpeg，抓一个视频的音频，最后落一条记录。
     ///
     /// 默认忽略；要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`，再执行
@@ -1457,23 +1475,14 @@ mod tests {
             .ok()
             .map(std::path::PathBuf::from);
         let dir = std::env::temp_dir().join("video-toolbox-e2e");
-        let request = super::JobRequest {
-            task: super::JobTask::Download {
+        let request = e2e_request(
+            &dir,
+            super::JobTask::Download {
                 url,
                 cookies,
                 action,
             },
-            downloads_dir: dir.join("downloads"),
-            bin_dir: dir.join("bin"),
-            ffmpeg: None,
-            ytdlp: None,
-            node: crate::tools::detect(crate::tools::Tool::Node),
-            whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
-                .unwrap_or_else(|| std::path::PathBuf::from("unused.exe")),
-            whisper: crate::config::WhisperConfig::default(),
-            ai: crate::config::AiConfig::default(),
-            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
-        };
+        );
         let outcome = run_job(request);
         assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
         let record = outcome.record.expect("下载记录");
@@ -1499,21 +1508,14 @@ mod tests {
         let mut record = super::DownloadRecord::new(&url);
         record.title = "重新下载测试".to_string();
         record.folder = folder.clone();
+        record.cookies = std::env::var("VIDEO_TOOLBOX_TEST_COOKIES").ok();
 
-        let request = super::JobRequest {
-            task: super::JobTask::RedownloadAudio {
+        let request = e2e_request(
+            &dir,
+            super::JobTask::RedownloadAudio {
                 record: record.clone(),
             },
-            downloads_dir: dir.join("downloads"),
-            bin_dir: dir.join("bin"),
-            ffmpeg: None,
-            ytdlp: None,
-            node: crate::tools::detect(crate::tools::Tool::Node),
-            whisper_exe: std::path::PathBuf::from("unused.exe"),
-            whisper: crate::config::WhisperConfig::default(),
-            ai: crate::config::AiConfig::default(),
-            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
-        };
+        );
 
         let outcome = run_job(request);
         assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
@@ -1525,6 +1527,41 @@ mod tests {
             audio.starts_with(&folder),
             "音频应写回记录的目录：{}",
             audio.display()
+        );
+    }
+
+    /// 真联网检查「重新下载视频」：只补视频，写回记录原来的目录，id 不变。
+    ///
+    /// 跑法同上，把过滤词换成 `a_real_redownload`。
+    #[test]
+    #[ignore = "需要联网，且要设置 VIDEO_TOOLBOX_TEST_URL"]
+    fn a_real_redownload_writes_the_video_back() {
+        let url = std::env::var("VIDEO_TOOLBOX_TEST_URL").expect("设置 VIDEO_TOOLBOX_TEST_URL");
+        let dir = std::env::temp_dir().join("video-toolbox-e2e-redownload-video");
+        let folder = dir.join("record");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut record = super::DownloadRecord::new(&url);
+        record.title = "重新下载视频测试".to_string();
+        record.folder = folder.clone();
+        record.cookies = std::env::var("VIDEO_TOOLBOX_TEST_COOKIES").ok();
+
+        let request = e2e_request(
+            &dir,
+            super::JobTask::RedownloadVideo {
+                record: record.clone(),
+            },
+        );
+
+        let outcome = run_job(request);
+        assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
+        let updated = outcome.record.expect("更新后的记录");
+        assert_eq!(updated.id, record.id, "记录 id 不能变");
+        let video = updated.video.expect("视频路径");
+        assert!(video.is_file(), "视频不存在：{}", video.display());
+        assert!(
+            video.starts_with(&folder),
+            "视频应写回记录的目录：{}",
+            video.display()
         );
     }
 }
