@@ -33,3 +33,6 @@ opt-level = 2
 # 只给联网的端到端测试用：打开 yt-dlp 的 tracing 输出排查下载失败。
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+winresource = "0.1"
