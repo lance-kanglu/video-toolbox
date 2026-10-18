@@ -885,9 +885,11 @@ impl AppView {
                     })
             })
         };
+        // 标签是 text_sm，但复选框方框 16px；实测 200% 缩放下 1px 上抬会让文字偏高，
+        // 0.25px 时墨迹中心与方框中心基本重合。
         let checkbox_nudge = TextNudge {
-            label: px(1.),
-            small: px(1.),
+            label: px(0.25),
+            small: px(0.25),
         };
         let convert_to_source = {
             let weak = weak.clone();
