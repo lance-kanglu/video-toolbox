@@ -28,8 +28,6 @@ const NAV: Nav = Nav::new(
 );
 /// 输入表格的固定高度。
 const TABLE_HEIGHT: f32 = 300.;
-/// 命令回显框的固定高度。
-const ECHO_HEIGHT: f32 = 260.;
 /// 表格里每行字幕下拉菜单的宽度；列宽 160 扣掉左右各 8px 内边距后正好放得下。
 const SUBTITLE_SELECT_WIDTH: f32 = 140.;
 /// 轮询共享状态的间隔。
@@ -127,7 +125,14 @@ impl TableDelegate for ConvertTable {
                 .child(row.file_name.clone())
                 .into_any_element(),
             // 字幕下拉菜单是逐行独立实体：每行的选项来自各自视频的内封字幕。
-            1 => row.subtitle_select.clone().into_any_element(),
+            // 外面套一层整高、纵向居中的容器，避免控件贴着单元格上缘。
+            1 => div()
+                .h_full()
+                .w_full()
+                .flex()
+                .items_center()
+                .child(row.subtitle_select.clone())
+                .into_any_element(),
             _ => {
                 let state = row
                     .state
@@ -165,16 +170,31 @@ impl TableDelegate for ConvertTable {
         let path = row.path.clone();
         let view = self.view.clone();
         let danger = cx.theme().danger;
+        let running = self
+            .view
+            .upgrade()
+            .map(|view| view.read(cx).convert_running)
+            .unwrap_or(false);
         menu.item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
             cx.reveal_path(&path);
         }))
         .separator()
         .item(
-            PopupMenuItem::element(move |_, _| div().text_color(danger).child("移除条目"))
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.remove_convert_row(row_ix, cx))
-                        .ok();
-                }),
+            PopupMenuItem::element(move |_, cx| {
+                // 菜单项的文字色写在自定义元素上，禁用时得自己换成弱前景色，
+                // 否则外层菜单行的禁用色会被这里的 danger 覆盖。
+                let color = if running {
+                    cx.theme().muted_foreground
+                } else {
+                    danger
+                };
+                div().text_color(color).child("移除条目")
+            })
+            .disabled(running)
+            .on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| this.remove_convert_row(row_ix, cx))
+                    .ok();
+            }),
         )
     }
 
@@ -423,6 +443,8 @@ impl AppView {
     }
 
     /// 第四节：命令回显。圆角框与总结预览同一套外壳，但内容是纯文本的等宽字体。
+    ///
+    /// 高度不固定：有多少回显就长多高，整页由右栏滚动容器负责滚动。
     fn convert_echo_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let empty = self.convert_echo.is_empty();
@@ -430,7 +452,6 @@ impl AppView {
             .child(
                 div()
                     .w_full()
-                    .h(px(ECHO_HEIGHT))
                     .mt(px(6.))
                     .rounded(palette.radius)
                     .border_1()
@@ -438,11 +459,8 @@ impl AppView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .id("convert-echo")
-                            .size_full()
+                            .w_full()
                             .p(px(12.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.convert_echo_handle)
                             .font_family(mono)
                             .text_xs()
                             .text_color(if empty { palette.muted } else { palette.text })
@@ -918,7 +936,6 @@ impl AppView {
         self.convert_echo = SharedString::default();
         self.convert_echo_revision = 0;
         self.convert_row_revision = 0;
-        self.convert_echo_handle.scroll_to_bottom();
         let total = jobs.len();
         self.set_status(format!("开始转换 {total} 个文件…"), cx);
 
@@ -960,7 +977,6 @@ impl AppView {
         if echo_revision != self.convert_echo_revision {
             self.convert_echo_revision = echo_revision;
             self.convert_echo = echo.into();
-            self.convert_echo_handle.scroll_to_bottom();
             // 回显区不在表格里，必须让外壳自己重绘，否则要等到任务结束才看得到新内容。
             cx.notify();
         }

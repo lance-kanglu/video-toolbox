@@ -467,12 +467,10 @@ impl TableDelegate for EntriesTable {
         // 删除是不可逆操作：用主题的语义色 (danger) 标出来，菜单项本身不带图标。
         let danger = cx.theme().danger;
 
-        menu.item(
-            PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
-                // 定位到这一行的源文件：资源管理器打开它所在的目录并选中它。
-                cx.reveal_path(&path);
-            }),
-        )
+        menu.item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
+            // 定位到这一行的源文件：资源管理器打开它所在的目录并选中它。
+            cx.reveal_path(&path);
+        }))
         .item(
             PopupMenuItem::new("复制信息标签").on_click(move |_, _, cx| {
                 view.update(cx, |this, cx| this.copy_entry(row_ix, cx)).ok();
@@ -571,7 +569,6 @@ pub(crate) struct AppView {
     pub(crate) convert_echo_revision: u64,
     /// 各行的 `revision` 之和：变了才重绘表格，避免空闲时每 100 毫秒白刷一次。
     pub(crate) convert_row_revision: u64,
-    pub(crate) convert_echo_handle: ScrollHandle,
     /// 正在探测字幕的视频数。
     pub(crate) convert_pending: usize,
     pub(crate) convert_running: bool,
@@ -753,13 +750,7 @@ impl AppView {
             "例如 https://www.bilibili.com/video/BV...",
             false,
         );
-        let download_cookies = text_field(
-            cx,
-            window,
-            "",
-            "可留空",
-            false,
-        );
+        let download_cookies = text_field(cx, window, "", "可留空", false);
         let download_cookies_browse = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -803,8 +794,7 @@ impl AppView {
                     .label("终止")
                     .tooltip("停止当前的下载、转写或总结任务")
                     .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.terminate_download(cx))
-                            .ok();
+                        weak.update(cx, |this, cx| this.terminate_download(cx)).ok();
                     })
             })
         };
@@ -1128,7 +1118,6 @@ impl AppView {
             convert_echo: SharedString::default(),
             convert_echo_revision: 0,
             convert_row_revision: 0,
-            convert_echo_handle: ScrollHandle::new(),
             convert_pending: 0,
             convert_running: false,
             convert_job_counter: 0,
@@ -1376,7 +1365,11 @@ impl AppView {
         }
         self.config.save();
 
-        let resolved = self.tool_field(tool).resolved.as_ref().map(|path| display_path(path));
+        let resolved = self
+            .tool_field(tool)
+            .resolved
+            .as_ref()
+            .map(|path| display_path(path));
         let message = match resolved {
             Some(path) => format!("{} 路径：{path}", tool.label()),
             None => format!("未找到 {}，请手动指定可执行文件", tool.label()),
@@ -1386,7 +1379,10 @@ impl AppView {
 
     fn auto_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         let detected = tools::detect(tool);
-        let text = detected.as_ref().map(|path| display_path(path)).unwrap_or_default();
+        let text = detected
+            .as_ref()
+            .map(|path| display_path(path))
+            .unwrap_or_default();
         {
             let field = self.tool_field_mut(tool);
             field.resolved = detected.clone();
@@ -1548,4 +1544,3 @@ pub(crate) fn display_name(path: &Path) -> String {
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string())
 }
-
