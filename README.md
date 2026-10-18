@@ -2,7 +2,7 @@
 
 视频工具箱：把视频文件拖进窗口即可读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率；也可以填一个 B 站 / YouTube 链接，走 **yt-dlp 下载 → Whisper 本地转写 → AI 模型总结** 这条链路，并把每次下载的四个文件统一管理起来；还可以把视频转成 MP4，**ffmpeg 压制 → 内封字幕烧录**，逐文件显示进度、速度与剩余时间。
 
-> 当前版本：**v1.3.1** (版本号以 `Cargo.toml` 为准)
+> 当前版本：**v1.3.2** (版本号以 `Cargo.toml` 为准)
 
 ## 部署流程
 
@@ -71,7 +71,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 ### 窗口与主题
 
 - 启动窗口 1024 × 640，最小 600 × 400，启动时水平垂直居中；
-- 窗口标题是「视频工具箱 v1.3.1」：程序名后跟一个空格与版本号 (取 `Cargo.toml` 的 `version`，末位为 0 则省略)；
+- 窗口标题是「视频工具箱 v1.3.2」：程序名后跟一个空格与版本号 (取 `Cargo.toml` 的 `version`，末位为 0 则省略)；
 - 启动时读取系统浅 / 深色并跟随；顶栏右侧「浅色 | 深色」可手动切换，手动选过之后本次运行不再跟随系统；
 - 顶栏页面导航组右侧是折叠开关：`panel-left-dashed` 按下后收起「下载 / 转换 / 设置」三页的左侧导航栏，图标换成 `panel-left`；再按一次恢复。信息页没有左侧导航，开关在那里禁用；右栏的等分控件宽度会跟着重排；
 - 顶栏「浅色 | 深色」左侧是置顶开关：按下后窗口保持在其他窗口之上，按钮原位换成 `pin-off` 图标；再按一次取消置顶，换回 `pin` 图标。状态栏回报「窗口已置顶 / 已取消置顶」，系统没接受请求时按钮保持原状；
@@ -162,7 +162,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 | `config.json` | 外部工具路径、下载目录、Whisper 参数与 AI 模型设置 |
 | `downloads.json` | 下载记录 (标题、时间与四个文件的路径) |
 | `bin\` | 自动下载的 `yt-dlp.exe` 与 `ffmpeg.exe` |
-| `logs\video-toolbox.log` | 运行日志：启动环境、每个工具解析到的路径、任务的阶段与失败原因；超过 2 MB 轮转成 `video-toolbox.1.log` |
+| `logs\video-toolbox.log` | 运行日志：启动环境、每个工具解析到的路径、任务的阶段与失败原因，以及每条媒体流的格式号与 CDN 主机；超过 2 MB 轮转成 `video-toolbox.1.log` |
 
 启动参数 `--config-dir <目录>` 可以把这一次运行的配置换到别处，调试与截图核对时用它避免污染真实配置；当前生效的配置目录会只读显示在「设置 → 保存」的第一行，点「打开」即可打开它：
 
@@ -216,7 +216,7 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 ## 常见问题
 
 - **首次下载前要等一会儿**：`yt-dlp.exe` 与缺失的 `ffmpeg.exe` 会从 GitHub 自动下载到配置目录的 `bin\`，状态栏会显示「首次使用，正在下载 yt-dlp…」。
-- **B 站下载 403**：视频与音频流都带着 yt-dlp 给出的 `Referer` 等请求头去抓；如果仍然 403，多半是链接需要登录态，填上 `cookies.txt` 再试。
+- **B 站下载 403**：B 站的媒体流由程序自带的下载器带上 `Referer: https://www.bilibili.com/` 直取；`yt-dlp` 给出的请求头里本来有 Referer，但 `yt-dlp` crate 的 `HttpHeaders` 没有这个字段，会把它丢掉，旧版本就是这样在源站上稳定 403 的。现在仍然 403 时多半是该清晰度需要登录态，填上 `cookies.txt` 再试。
 - **YouTube 提示需要登录**：在浏览器里导出 Netscape 格式的 `cookies.txt`，填到「cookies.txt 路径」。
 - **YouTube 只给 360p**：YouTube 的 SABR 实验下，部分视频只提供音视频合流的低清格式 (实测 `DgsOLovpJ-w` 只剩 360p 的 18)，程序会退回保存这份合流文件，画质没有更高可选。
 - **转写结果是空的**：Whisper-Server 默认开启 VAD，纯音乐或没有人声的音频会被过滤成空文本，此时不会生成总结。
@@ -225,10 +225,15 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 - **转换报 `Unknown encoder 'libsvtav1'`**：当前 FFmpeg 构建没带 SVT-AV1 编码器；换 H.264 / H.265 预设，或换一个带 `libx264` / `libx265` / `libsvtav1` 的 FFmpeg 构建。
 - **选了字幕却没有烧进画面**：只有 SRT / ASS 这类文本字幕能烧录，PGS 等图形字幕会在该行标记失败并写进命令回显；另外确认选中的是想要的字幕轨。
 - **转换输出被跳过**：目标 MP4 已存在时该行标记「已存在，跳过」；删掉旧输出或换一个输出目录再试。
-- **想查某次失败的原因**：配置目录下的 `logs\video-toolbox.log` 记了启动时的工具解析结果、任务的每个阶段与完整报错，先翻最后几十行。
+- **想查某次失败的原因**：配置目录下的 `logs\video-toolbox.log` 记了启动时的工具解析结果、任务的每个阶段、每条流的格式号与 CDN 主机和完整报错，先翻最后几十行。
 - **许可证**：`yt-dlp` crate 是 GPL-3.0-only，分发本程序的二进制前先确认这一点。
 
 ## 更新说明
+
+### v1.3.2
+
+- 修复 B 站视频下载偶发 `Unexpected HTTP status 403`：媒体流改由程序自带的下载器带上 `Referer: https://www.bilibili.com/` 直取，不再指望「碰巧分到不校验防盗链的边缘节点」；m3u8 / mpd 清单与其它站点仍走 `yt-dlp` crate；
+- 下载日志补充每条流的格式号、CDN 主机与实际使用的下载器，403 时额外提示是防盗链还是会员登录态的问题。
 
 ### v1.3.1
 
