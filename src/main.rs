@@ -67,7 +67,7 @@ fn main() {
                     window_min_size: Some(size(px(600.), px(400.))),
                     window_background: background,
                     titlebar: Some(TitlebarOptions {
-                        title: Some("视频工具箱".into()),
+                        title: Some(platform::window_title().into()),
                         ..Default::default()
                     }),
                     ..Default::default()

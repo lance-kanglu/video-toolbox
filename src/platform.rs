@@ -1,4 +1,4 @@
-//! 窗口层接线：窗口置顶、系统主题色、DWM 标题栏深浅与 Mica 系统背景材质。
+//! 窗口层接线：窗口标题、窗口置顶、系统主题色、DWM 标题栏深浅与 Mica 系统背景材质。
 //!
 //! 这里只碰窗口与系统信息，不知道宿主界面长什么样，所以留在应用外壳而不进样式库。
 //! 非 Windows 目标全部退化为 no-op，保证跨平台仍能编译。
@@ -152,6 +152,22 @@ impl TitlebarAppearance {
             self.applied = Some((dark, system));
         }
     }
+}
+
+// -------------------------------------------------------------- 窗口标题
+
+/// 窗口标题：程序名 + 一个英文空格 + 版本号。
+///
+/// 版本取 `Cargo.toml` 的 `version` (编译期由 `env!` 注入 `CARGO_PKG_VERSION`)，展示时
+/// 末位为 0 则省略 (1.1.0 → v1.1)，与 README 的版本写法一致。
+pub fn window_title() -> String {
+    format!("视频工具箱 v{}", display_version(env!("CARGO_PKG_VERSION")))
+}
+
+/// 版本号的展示写法：末位是 0 就省掉那一位 (1.1.0 → 1.1、1.0.0 → 1.0)，不是 0 则整段
+/// 保留 (1.1.1 → 1.1.1)。输入按 Cargo 的三段式 `major.minor.patch` 来。
+fn display_version(version: &str) -> &str {
+    version.strip_suffix(".0").unwrap_or(version)
 }
 
 /// 读取系统主题色 (0xRRGGBB)。
@@ -334,7 +350,7 @@ fn windows_build() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::abgr_to_rgb;
+    use super::{abgr_to_rgb, display_version, window_title};
 
     #[test]
     fn abgr_channels_map_to_rgb() {
@@ -342,5 +358,25 @@ mod tests {
         assert_eq!(abgr_to_rgb(0x00D47800), 0x0078_D4);
         assert_eq!(abgr_to_rgb(0xFF00B9FF), 0x00FF_B900);
         assert_eq!(abgr_to_rgb(0xFFC06700), 0x0000_67C0);
+    }
+
+    #[test]
+    fn display_version_drops_a_trailing_zero() {
+        assert_eq!(display_version("1.1.0"), "1.1");
+        assert_eq!(display_version("1.1.1"), "1.1.1", "末位不是 0 就整段保留");
+        assert_eq!(display_version("1.0.0"), "1.0", "只省最后一位的 0，不连省两位");
+    }
+
+    /// 标题是「程序名 + 一个英文空格 + 版本号」。程序名不带空格，所以从**最后一个**
+    /// 空格切：切出来那一段必须正好是版本号。
+    #[test]
+    fn window_title_is_name_a_space_and_the_display_version() {
+        let title = window_title();
+        let (name, version) = title.rsplit_once(' ').expect("标题要有程序名与版本号两段");
+        assert_eq!(name, "视频工具箱");
+        assert_eq!(
+            version,
+            format!("v{}", display_version(env!("CARGO_PKG_VERSION"))),
+        );
     }
 }
