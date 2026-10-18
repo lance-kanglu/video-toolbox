@@ -134,6 +134,8 @@ pub struct Config {
     pub deno: Option<String>,
     /// 下载根目录；`None` 表示用 [`Self::downloads_dir`] 的默认值。
     pub downloads_dir: Option<String>,
+    /// 转换输出的默认根目录；`None` 表示与下载保存目录的默认值一致。
+    pub convert_dir: Option<String>,
     pub whisper: WhisperConfig,
     pub ai: AiConfig,
 }
@@ -170,6 +172,16 @@ impl Config {
             .unwrap_or_else(|| default_downloads_dir(&self.dir))
     }
 
+    /// 转换输出的默认目录：用户指定优先，否则与下载保存目录的默认值一致。
+    pub fn convert_dir(&self) -> PathBuf {
+        self.convert_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_downloads_dir(&self.dir))
+    }
+
     /// 下载记录的持久化文件。
     pub fn downloads_index(&self) -> PathBuf {
         self.dir.join("downloads.json")
@@ -190,6 +202,7 @@ impl Config {
             ytdlp: self.ytdlp.clone(),
             deno: self.deno.clone(),
             downloads_dir: self.downloads_dir.clone(),
+            convert_dir: self.convert_dir.clone(),
             whisper: self.whisper.clone(),
             ai: self.ai.clone(),
         };
@@ -214,6 +227,7 @@ impl Config {
         self.ytdlp = file.ytdlp;
         self.deno = file.deno;
         self.downloads_dir = file.downloads_dir;
+        self.convert_dir = file.convert_dir;
         self.whisper = file.whisper;
         self.ai = file.ai;
     }
@@ -230,6 +244,7 @@ impl Default for Config {
             ytdlp: None,
             deno: None,
             downloads_dir: None,
+            convert_dir: None,
             whisper: WhisperConfig::default(),
             ai: AiConfig::default(),
         }
@@ -247,6 +262,7 @@ struct ConfigFile {
     ytdlp: Option<String>,
     deno: Option<String>,
     downloads_dir: Option<String>,
+    convert_dir: Option<String>,
     whisper: WhisperConfig,
     ai: AiConfig,
 }
@@ -258,14 +274,17 @@ impl ConfigFile {
             return Self::default();
         };
         let mut file = Self::default();
-        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffmpeg")) {
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffmpeg"))
+        {
             file.ffmpeg = normalize_optional(text);
         }
-        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffprobe"))
+        if let Ok(Some(text)) =
+            serde_json::from_value::<Option<String>>(value_of(&value, "ffprobe"))
         {
             file.ffprobe = normalize_optional(text);
         }
-        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "mediainfo"))
+        if let Ok(Some(text)) =
+            serde_json::from_value::<Option<String>>(value_of(&value, "mediainfo"))
         {
             file.mediainfo = normalize_optional(text);
         }
@@ -274,7 +293,8 @@ impl ConfigFile {
         {
             file.whisper_server = normalize_optional(text);
         }
-        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ytdlp")) {
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ytdlp"))
+        {
             file.ytdlp = normalize_optional(text);
         }
         if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "deno")) {
@@ -284,6 +304,11 @@ impl ConfigFile {
             serde_json::from_value::<Option<String>>(value_of(&value, "downloads_dir"))
         {
             file.downloads_dir = normalize_optional(text);
+        }
+        if let Ok(Some(text)) =
+            serde_json::from_value::<Option<String>>(value_of(&value, "convert_dir"))
+        {
+            file.convert_dir = normalize_optional(text);
         }
         if let Ok(whisper) = serde_json::from_value(value_of(&value, "whisper")) {
             file.whisper = whisper;
@@ -434,5 +459,15 @@ mod tests {
         assert_eq!(config.downloads_dir(), PathBuf::from("D:\\videos"));
         config.downloads_dir = Some("   ".to_string());
         assert!(config.downloads_dir().ends_with("Downloads\\video-toolbox"));
+    }
+
+    #[test]
+    fn convert_dir_defaults_to_the_same_place_as_downloads() {
+        let mut config = Config::default();
+        assert_eq!(config.convert_dir(), config.downloads_dir());
+        config.convert_dir = Some("E:\\renders".to_string());
+        assert_eq!(config.convert_dir(), PathBuf::from("E:\\renders"));
+        config.convert_dir = Some("   ".to_string());
+        assert_eq!(config.convert_dir(), config.downloads_dir());
     }
 }

@@ -22,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
     ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState,
-    GradientSegmented, GradientSelectState, ThemeProgress,
+    GradientSegmented, GradientSelectState, TextNudge, ThemeProgress,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -556,10 +556,15 @@ pub(crate) struct AppView {
     pub(crate) convert_crf: Entity<DoubleBorderInput>,
     pub(crate) convert_audio_bitrate: Entity<DoubleBorderInput>,
     pub(crate) convert_output: Entity<DoubleBorderInput>,
+    /// 设置页的「转换保存目录」：转换输出目录的默认值。
+    pub(crate) convert_dir: Entity<DoubleBorderInput>,
+    pub(crate) convert_dir_browse: Entity<GradientButton>,
     /// 勾选「输出到源目录」之前输入框里的路径，取消勾选时恢复。
     pub(crate) convert_output_kept: String,
     pub(crate) convert_source_mode: bool,
     pub(crate) convert_to_source: Entity<ChoiceCheckbox>,
+    /// 转换进行中替换用的禁用版「输出到源目录」复选框。
+    pub(crate) convert_to_source_disabled: Entity<ChoiceCheckbox>,
     pub(crate) convert_browse: Entity<GradientButton>,
     /// 勾上「输出到源目录」时替换用的禁用版「浏览」按钮。
     pub(crate) convert_browse_disabled: Entity<GradientButton>,
@@ -583,6 +588,8 @@ pub(crate) struct AppView {
     /// 正在探测字幕的视频数。
     pub(crate) convert_pending: usize,
     pub(crate) convert_running: bool,
+    /// 暂停已点击：按钮立即禁用，等当前文件跑完再真正停下。
+    pub(crate) convert_pausing: bool,
     pub(crate) convert_job_counter: u64,
     pub(crate) convert_active_job: Option<u64>,
     pub(crate) convert_cancel: Option<Arc<AtomicBool>>,
@@ -857,13 +864,37 @@ impl AppView {
         let crf_default = convert::preset(0).crf_default.to_string();
         let convert_crf = text_field(cx, window, &crf_default, "例如 30", false);
         let convert_audio_bitrate = text_field(cx, window, "128k", "例如 128k", false);
-        let output_default = config.downloads_dir().display().to_string();
+        let output_default = config.convert_dir().display().to_string();
         let convert_output = text_field(cx, window, &output_default, "选择输出目录", false);
+        let convert_dir = text_field(
+            cx,
+            window,
+            &config.convert_dir().display().to_string(),
+            "默认与下载保存目录相同",
+            false,
+        );
+        let convert_dir_browse = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .tooltip("选择转换保存目录")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.browse_convert_dir(cx))
+                            .ok();
+                    })
+            })
+        };
+        let checkbox_nudge = TextNudge {
+            label: px(1.),
+            small: px(1.),
+        };
         let convert_to_source = {
             let weak = weak.clone();
             cx.new(|cx| {
                 ChoiceCheckbox::new(cx)
                     .label("输出到源目录")
+                    .text_nudge(checkbox_nudge)
                     .on_change(move |checked, cx| {
                         let weak = weak.clone();
                         cx.spawn(async move |_, cx| {
@@ -876,6 +907,12 @@ impl AppView {
                     })
             })
         };
+        let convert_to_source_disabled = cx.new(|cx| {
+            ChoiceCheckbox::new(cx)
+                .label("输出到源目录")
+                .text_nudge(checkbox_nudge)
+                .disabled(true)
+        });
         let convert_browse = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -1084,6 +1121,19 @@ impl AppView {
                 },
             ));
         }
+        {
+            let input = field_input(&convert_dir, cx);
+            subscriptions.push(cx.subscribe(
+                &input,
+                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let text = state.read(cx).value().to_string();
+                    this.on_convert_dir_edited(text, cx);
+                },
+            ));
+        }
 
         // 设置页的 Whisper 下拉菜单直接写共享状态实体，变化后再回写配置。
         subscriptions.push(cx.observe(&download_selects, |this, _, cx| {
@@ -1163,9 +1213,12 @@ impl AppView {
             convert_crf,
             convert_audio_bitrate,
             convert_output,
+            convert_dir,
+            convert_dir_browse,
             convert_output_kept: String::new(),
             convert_source_mode: false,
             convert_to_source,
+            convert_to_source_disabled,
             convert_browse,
             convert_browse_disabled,
             convert_open,
@@ -1182,6 +1235,7 @@ impl AppView {
             convert_row_revision: 0,
             convert_pending: 0,
             convert_running: false,
+            convert_pausing: false,
             convert_job_counter: 0,
             convert_active_job: None,
             convert_cancel: None,

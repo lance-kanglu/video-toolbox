@@ -13,6 +13,7 @@ use crate::theme::Palette;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{GradientSelect, fill_color, gradient_select, track_color};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,44 @@ const TABLE_HEIGHT: f32 = 300.;
 const SUBTITLE_SELECT_WIDTH: f32 = 140.;
 /// 轮询共享状态的间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 字幕下拉菜单的选项：有软字幕时在最后追加「关闭」。
+///
+/// 选「关闭」时下标正好等于字幕数量，`subtitles.get(index)` 取不到，
+/// 转换时就不会传 `-vf subtitles=...`。
+fn subtitle_options(subtitles: &[SubtitleTrack]) -> Vec<SharedString> {
+    let mut options: Vec<SharedString> = subtitles
+        .iter()
+        .map(|track| SharedString::from(track.label.clone()))
+        .collect();
+    if !options.is_empty() {
+        options.push(SharedString::from("关闭"));
+    }
+    options
+}
+
+/// 新建一枚字幕下拉菜单；`selected` 是旧控件的选中项，越界时回到第一条。
+fn new_subtitle_select(
+    cx: &mut Context<AppView>,
+    subtitles: &[SubtitleTrack],
+    selected: Option<usize>,
+    disabled: bool,
+) -> Entity<GradientSelect> {
+    let options = subtitle_options(subtitles);
+    let has_subtitles = !subtitles.is_empty();
+    let selected = selected.filter(|index| *index < options.len()).unwrap_or(0);
+    cx.new(move |_| {
+        let select = GradientSelect::new(px(SUBTITLE_SELECT_WIDTH), options)
+            .with_size(Size::Small)
+            .placeholder("无字幕")
+            .disabled(disabled || !has_subtitles);
+        if has_subtitles {
+            select.selected(selected)
+        } else {
+            select
+        }
+    })
+}
 
 /// 表格里的一行：源文件、内封字幕与两处共享状态。
 ///
@@ -292,27 +331,32 @@ impl AppView {
 
     /// 第一节：拖放区与输入表格。
     fn convert_input_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            "输入视频",
-            "请将视频拖动到下方等待转换，右击执行更多操作",
-            palette,
-        )
-        .child(
-            div()
-                .id("convert-table-drop")
-                .w_full()
-                .h(px(TABLE_HEIGHT))
-                .mt(px(6.))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.handle_convert_drop(paths, window, cx);
-                }))
-                .child(
-                    DataTable::new(&self.convert_table)
-                        .stripe(true)
-                        .bordered(true),
-                ),
-        )
-        .into_any_element()
+        let desc = if self.convert_running {
+            "正在转换，暂时无法添加新视频，右击仍可执行一些操作"
+        } else {
+            "请将视频拖动到下方等待转换，右击执行更多操作"
+        };
+        section("输入视频", desc, palette)
+            .child(
+                div()
+                    .id("convert-table-drop")
+                    .w_full()
+                    .h(px(TABLE_HEIGHT))
+                    .mt(px(6.))
+                    // 转换期间干脆不接 drop，让系统的「不可放置」光标也体现出来；
+                    // handle_convert_drop 里还有一道运行状态兜底。
+                    .when(!self.convert_running, |this| {
+                        this.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                            this.handle_convert_drop(paths, window, cx);
+                        }))
+                    })
+                    .child(
+                        DataTable::new(&self.convert_table)
+                            .stripe(true)
+                            .bordered(true),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 第二节：预设与具体参数；宽度三等分，与设置页同一套算法。
@@ -404,18 +448,19 @@ impl AppView {
 
     /// 第三节：输出目录、开始 / 暂停 / 中止。
     fn convert_output_section(&self, palette: Palette) -> AnyElement {
-        let browse = if self.convert_source_mode {
+        let running = self.convert_running;
+        let browse = if self.convert_source_mode || running {
             self.convert_browse_disabled.clone()
         } else {
             self.convert_browse.clone()
         };
-        let running = self.convert_running;
         let start = if running {
             self.convert_start_disabled.clone()
         } else {
             self.convert_start.clone()
         };
-        let pause = if running {
+        // 点过「暂停」后按钮立即禁用，不等当前文件跑完。
+        let pause = if running && !self.convert_pausing {
             self.convert_pause.clone()
         } else {
             self.convert_pause_disabled.clone()
@@ -424,6 +469,11 @@ impl AppView {
             self.convert_abort.clone()
         } else {
             self.convert_abort_disabled.clone()
+        };
+        let to_source = if running {
+            self.convert_to_source_disabled.clone()
+        } else {
+            self.convert_to_source.clone()
         };
         section("输出选项", "仅支持输出到文件夹", palette)
             .child(
@@ -434,7 +484,7 @@ impl AppView {
                         .w_full()
                         .items_center()
                         .gap(px(8.))
-                        .child(self.convert_to_source.clone())
+                        .child(div().text_sm().child(to_source))
                         .child(
                             div()
                                 .flex_1()
@@ -484,23 +534,20 @@ impl AppView {
                     .context_menu(move |menu, _, _| {
                         let scroll_view = weak.clone();
                         let reset_view = weak.clone();
-                        let menu = menu.item(
-                            PopupMenuItem::new("滚动到底").on_click(move |_, _, cx| {
+                        let menu =
+                            menu.item(PopupMenuItem::new("滚动到底").on_click(move |_, _, cx| {
                                 scroll_view
                                     .update(cx, |this, cx| this.scroll_convert_to_bottom(cx))
                                     .ok();
-                            }),
-                        );
+                            }));
                         if running {
                             menu
                         } else {
-                            menu.item(PopupMenuItem::new("重置回显").on_click(
-                                move |_, _, cx| {
-                                    reset_view
-                                        .update(cx, |this, cx| this.reset_convert_echo(cx))
-                                        .ok();
-                                },
-                            ))
+                            menu.item(PopupMenuItem::new("重置回显").on_click(move |_, _, cx| {
+                                reset_view
+                                    .update(cx, |this, cx| this.reset_convert_echo(cx))
+                                    .ok();
+                            }))
                         }
                     })
                     .child(
@@ -543,6 +590,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.convert_running {
+            self.set_status("正在转换，暂时无法添加新视频", cx);
+            return;
+        }
         let Some(ffprobe) = self.ffprobe.resolved.clone() else {
             self.set_status("未找到 FFprobe，请先在「设置 → 外部工具」里指定路径", cx);
             return;
@@ -611,22 +662,7 @@ impl AppView {
         }
         let state = Arc::new(Mutex::new(state));
 
-        let options: Vec<SharedString> = subtitles
-            .iter()
-            .map(|track| SharedString::from(track.label.clone()))
-            .collect();
-        let has_subtitles = !options.is_empty();
-        let select = cx.new(move |_| {
-            let select = GradientSelect::new(px(SUBTITLE_SELECT_WIDTH), options)
-                .with_size(Size::Small)
-                .placeholder("无字幕")
-                .disabled(!has_subtitles);
-            if has_subtitles {
-                select.selected(0)
-            } else {
-                select
-            }
-        });
+        let select = new_subtitle_select(cx, &subtitles, Some(0), false);
 
         self.convert_table.update(cx, |table, cx| {
             table.delegate_mut().push(ConvertRow {
@@ -757,8 +793,10 @@ impl AppView {
             return;
         }
         self.convert_source_mode = checked;
-        // 勾选状态与输入框、按钮同源：即使以后有代码路径直接改这个字段，勾选框也跟着。
+        // 勾选状态与输入框、按钮同源：即使以后有代码路径直接改这个字段，两个勾选框也跟着。
         self.convert_to_source
+            .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
+        self.convert_to_source_disabled
             .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
         if checked {
             // 先记住勾选前的路径，取消勾选时原样恢复。
@@ -952,6 +990,7 @@ impl AppView {
             if status == ConvertStatus::Done && output_ready {
                 continue;
             }
+            // 选项最后一项「关闭」的下标等于字幕数量，`get` 取不到即表示不烧字幕。
             let subtitle = row
                 .subtitle_select
                 .read(cx)
@@ -1014,7 +1053,14 @@ impl AppView {
         self.convert_cancel = Some(cancel.clone());
         self.convert_pause_signal = Some(pause.clone());
         self.convert_running = true;
+        self.convert_pausing = false;
         self.set_convert_preset_enabled(false, cx);
+        self.convert_output
+            .update(cx, |field, cx| field.set_disabled(true, cx));
+        let checked = self.convert_source_mode;
+        self.convert_to_source_disabled
+            .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
+        self.set_subtitle_selects_disabled(true, cx);
         self.convert_echo = SharedString::default();
         self.convert_echo_revision = 0;
         self.convert_row_revision = 0;
@@ -1088,10 +1134,15 @@ impl AppView {
 
         if finished {
             self.convert_running = false;
+            self.convert_pausing = false;
             self.convert_cancel = None;
             self.convert_pause_signal = None;
             self.convert_active_job = None;
             self.set_convert_preset_enabled(true, cx);
+            let output_disabled = self.convert_source_mode;
+            self.convert_output
+                .update(cx, |field, cx| field.set_disabled(output_disabled, cx));
+            self.set_subtitle_selects_disabled(false, cx);
             let (done, failed, cancelled, pending) = self.convert_counts(cx);
             let message = if paused {
                 format!("转换已暂停：完成 {done} 个，失败 {failed} 个，剩余 {pending} 个等待继续")
@@ -1133,6 +1184,10 @@ impl AppView {
             self.set_status("当前没有正在进行的转换", cx);
             return;
         }
+        if self.convert_pausing {
+            return;
+        }
+        self.convert_pausing = true;
         if let Some(pause) = &self.convert_pause_signal {
             pause.store(true, Ordering::SeqCst);
         }
@@ -1146,6 +1201,24 @@ impl AppView {
             .update(cx, |field, cx| field.set_disabled(!enabled, cx));
         self.convert_audio_bitrate
             .update(cx, |field, cx| field.set_disabled(!enabled, cx));
+    }
+
+    /// 转换期间禁用每行的字幕下拉菜单；重建控件时保留原来的选中项。
+    fn set_subtitle_selects_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        let rows = self.convert_table.read(cx).delegate().rows().to_vec();
+        let selects: Vec<Entity<GradientSelect>> = rows
+            .iter()
+            .map(|row| {
+                let selected = row.subtitle_select.read(cx).selected_index();
+                new_subtitle_select(cx, &row.subtitles, selected, disabled)
+            })
+            .collect();
+        self.convert_table.update(cx, |table, cx| {
+            for (row, select) in table.delegate_mut().rows.iter_mut().zip(selects) {
+                row.subtitle_select = select;
+            }
+            cx.notify();
+        });
     }
 
     /// 中止当前批次：后台线程在下一次检查点杀掉子进程。
@@ -1165,5 +1238,27 @@ impl AppView {
 fn set_convert_row(state: &Arc<Mutex<RowState>>, update: impl FnOnce(&mut RowState)) {
     if let Ok(mut state) = state.lock() {
         update(&mut state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_options;
+    use crate::convert::SubtitleTrack;
+
+    #[test]
+    fn subtitle_options_end_with_close_only_when_there_are_subtitles() {
+        assert!(subtitle_options(&[]).is_empty());
+
+        let tracks = vec![SubtitleTrack {
+            ordinal: 0,
+            label: "中文 (SRT)".to_string(),
+            codec: "subrip".to_string(),
+            text: true,
+        }];
+        let options = subtitle_options(&tracks);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0], "中文 (SRT)");
+        assert_eq!(options[1], "关闭");
     }
 }

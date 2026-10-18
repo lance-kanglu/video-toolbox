@@ -428,7 +428,7 @@ fn escape_filter_path(path: &str) -> String {
     format!("'{value}'")
 }
 
-/// 输出文件：默认与源文件同名、扩展名换成 `.mp4`；与源文件撞名时加 `.converted`。
+/// 输出文件：源文件名后加 `_结果`，扩展名换成 `.mp4`。
 ///
 /// `output_dir` 为 `None` 表示输出到源目录 (界面上勾了「输出到源目录」)。
 pub fn output_path(source: &Path, output_dir: Option<&Path>) -> PathBuf {
@@ -443,17 +443,7 @@ pub fn output_path(source: &Path, output_dir: Option<&Path>) -> PathBuf {
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
-    let candidate = dir.join(format!("{stem}.mp4"));
-    if same_path(&candidate, source) {
-        dir.join(format!("{stem}.converted.mp4"))
-    } else {
-        candidate
-    }
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
+    dir.join(format!("{stem}_结果.mp4"))
 }
 
 /// 起一个后台线程跑完整批任务；返回后由界面轮询 [`BatchState`] 与各行的 [`RowState`]。
@@ -1139,19 +1129,24 @@ mod tests {
     }
 
     #[test]
-    fn output_never_overwrites_the_source_file() {
+    fn output_adds_the_result_suffix() {
         let source = Path::new(r"C:\videos\a.mp4");
         assert_eq!(
             output_path(source, None),
-            Path::new(r"C:\videos\a.converted.mp4")
+            Path::new(r"C:\videos\a_结果.mp4")
         );
         assert_eq!(
             output_path(Path::new(r"C:\videos\a.mkv"), None),
-            Path::new(r"C:\videos\a.mp4")
+            Path::new(r"C:\videos\a_结果.mp4")
         );
         assert_eq!(
             output_path(Path::new(r"C:\videos\a.mkv"), Some(Path::new(r"D:\out"))),
-            Path::new(r"D:\out\a.mp4")
+            Path::new(r"D:\out\a_结果.mp4")
+        );
+        // 源文件本身就以「_结果」结尾时继续加，仍然不会覆盖源文件。
+        assert_eq!(
+            output_path(Path::new(r"C:\videos\a_结果.mp4"), None),
+            Path::new(r"C:\videos\a_结果_结果.mp4")
         );
     }
 
@@ -1262,6 +1257,14 @@ mod tests {
                 .map(|meta| meta.len() > 0)
                 .unwrap_or(false),
             "输出文件不存在或为空：{}",
+            output.display()
+        );
+        assert!(
+            output
+                .file_name()
+                .map(|name| name.to_string_lossy().contains("_结果"))
+                .unwrap_or(false),
+            "输出文件名应带 _结果：{}",
             output.display()
         );
     }

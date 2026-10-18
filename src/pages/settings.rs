@@ -4,7 +4,7 @@
 //! 四节都是滚动容器的直接子元素，点导航项就按子元素下标滚到对应一节；
 //! 导航、右栏滚动容器与每一节的骨架都与下载页共用 `pages` 里的同一套构件。
 
-use crate::app::{AppView, ToolField, field_input};
+use crate::app::{AppView, ToolField, field_input, field_text};
 use crate::config::{
     WHISPER_DEVICE_KEY, WHISPER_DEVICES, WHISPER_LANGUAGE_KEY, WHISPER_LANGUAGES,
     WHISPER_MODEL_KEY, WHISPER_MODELS,
@@ -44,7 +44,7 @@ impl AppView {
                     self.tools_section(),
                     self.whisper_section(select_width, cx),
                     self.ai_section(),
-                    self.download_section(),
+                    self.save_section(),
                 ],
             ))
             .into_any_element()
@@ -126,11 +126,11 @@ impl AppView {
         .into_any_element()
     }
 
-    fn download_section(&self) -> AnyElement {
+    fn save_section(&self) -> AnyElement {
         let palette = self.palette;
         section(
             "保存",
-            "配置保存目录由启动参数控制，下载保存目录可留空",
+            "配置保存目录由启动参数控制，下载与转换保存目录可留空",
             palette,
         )
         // 配置目录由启动参数决定，只读展示；下载目录才是可改的。
@@ -166,6 +166,18 @@ impl AppView {
                             .child(self.downloads_dir.clone()),
                     )
                     .child(self.downloads_dir_browse.clone()),
+            )),
+        )
+        .child(
+            div().mt(px(8.)).child(field_column(
+                "转换保存目录",
+                palette,
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).child(self.convert_dir.clone()))
+                    .child(self.convert_dir_browse.clone()),
             )),
         )
         .into_any_element()
@@ -269,6 +281,80 @@ impl AppView {
             false => format!("下载保存目录已设为 {value}"),
         };
         self.set_status(message, cx);
+    }
+
+    pub(crate) fn on_convert_dir_edited(&mut self, text: String, cx: &mut Context<Self>) {
+        let value = text.trim();
+        let stored = if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        };
+        if self.config.convert_dir == stored {
+            return;
+        }
+        // 转换页的输出框如果还停在旧默认值上，就跟着新设置走；用户自己改过的路径保持不动。
+        let previous_default = self.config.convert_dir().display().to_string();
+        self.config.convert_dir = stored;
+        self.config.save();
+        let new_default = self.config.convert_dir().display().to_string();
+        let current = field_text(&self.convert_output, cx).trim().to_string();
+        let follow = !self.convert_running
+            && !self.convert_source_mode
+            && (current.is_empty() || current == previous_default);
+        if follow {
+            cx.spawn(async move |this, cx| {
+                this.update_in(cx, |this, window, cx| {
+                    let input = field_input(&this.convert_output, cx);
+                    input.update(cx, |state, cx| {
+                        state.set_value(new_default.clone(), window, cx);
+                    });
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let message = match value.is_empty() {
+            true => "转换保存目录已恢复默认".to_string(),
+            false => format!("转换保存目录已设为 {value}"),
+        };
+        self.set_status(message, cx);
+    }
+
+    pub(crate) fn browse_convert_dir(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("选择转换保存目录")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let text = path.display().to_string();
+                this.update_in(cx, |this, window, cx| {
+                    let previous_default = this.config.convert_dir().display().to_string();
+                    this.config.convert_dir = Some(text.clone());
+                    this.config.save();
+                    let input = field_input(&this.convert_dir, cx);
+                    input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                    if !this.convert_running && !this.convert_source_mode {
+                        let current = field_text(&this.convert_output, cx).trim().to_string();
+                        if current.is_empty() || current == previous_default {
+                            let output = field_input(&this.convert_output, cx);
+                            output.update(cx, |state, cx| {
+                                state.set_value(text.clone(), window, cx);
+                            });
+                        }
+                    }
+                    this.set_status(format!("转换保存目录已设为 {text}"), cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn browse_downloads_dir(&mut self, cx: &mut Context<Self>) {
