@@ -17,14 +17,14 @@
 | MediaInfo | ≥24.01 | 兜底分析工具；也可在设置界面手动指定 |
 | Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
 | yt-dlp | — | 首次下载时由 `yt-dlp` crate 自动装到配置目录的 `bin` 下，无需手动安装 |
-| Deno | ≥2.0 | yt-dlp 解 YouTube 签名用的 JS 运行时；设置里解析到的路径会通过 `--js-runtimes` 交给 yt-dlp |
+| Node.js | ≥22 | yt-dlp 解 YouTube 签名用的 JS 运行时；设置里解析到的路径会通过 `--js-runtimes` 交给 yt-dlp |
 | 7-Zip | ≥26.00 | 打包时压 `Setup.7z`、安装时解压；`7za.exe` 在 `Path` 上，或用完整版 7-Zip 的 `7z.exe` |
 | Gen-InstallScript3 | ≥3.2 | 生成 `Setup.ps1` 与 `Setup.cmd` 安装器，实测 v3.3 |
 | PowerShell | 5.1 | 运行 `utils\` 下的三个打包脚本与生成的安装器，Windows 10 及以上自带 |
 
 7-Zip / Gen-InstallScript3 / PowerShell 只在打包分发时需要，`cargo run` 不需要。
 
-`FFprobe` / `MediaInfo` / `Whisper-Server` 都可以在设置界面手动指定；`ffmpeg` 与 `yt-dlp` 缺哪个由 `yt-dlp` crate 自己补。`Deno` 没装也不会挡住下载链路，只是 YouTube 的部分格式会取不到。
+`FFprobe` / `MediaInfo` / `Whisper-Server` 都可以在设置界面手动指定；`ffmpeg` 与 `yt-dlp` 缺哪个由 `yt-dlp` crate 自己补。`Node.js` 没装也不会挡住下载链路，只是 YouTube 的部分格式会取不到。
 
 ### 具体步骤
 
@@ -102,7 +102,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 
    | 文件 | 说明 |
    | --- | --- |
-   | `video.mp4` | 合成后的完整视频；仅在选了「完整下载」时存在 |
+   | `video.mp4` | 完整视频；仅在选了「完整下载」时存在。有单独的流时由 ffmpeg 合成，只剩合流格式时就是原样的合流文件 |
    | `audio.<ext>` | 纯音频流，保留原容器扩展名 (常见为 `m4a`) |
    | `transcript.txt` | Whisper 转写出的纯文本 |
    | `summary.md` | AI 生成的 Markdown 总结 |
@@ -115,7 +115,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
    - 缺少转写时出现「重新转写」，缺少总结时出现「重新总结」(转写也缺就先补转写)；四个补做入口与下载共用同一个进度条与「终止」；
    - 「删除记录」只删记录，磁盘上的文件保留，它与上面的项之间有一条分隔线。
 
-> **注意：** 视频与音频是分别下载后再用 ffmpeg 合流的，所以「仅完整下载」也会临时下载音频流；合成完成后中间文件会被删掉。
+> **注意：** 有单独的流时，视频与音频分别下载后再用 ffmpeg 合流，所以「仅完整下载」也会临时下载音频流；合成完成后中间文件会被删掉。YouTube 只剩音视频合流格式时直接保存合流文件，音频从它里面抽出来。
 
 > **提示：** 下载管理表格是固定高度，总结预览随内容长高，整页可以上下滚动；下载记录的 `downloads.json` 放在配置目录里，重启后仍然在。
 
@@ -146,7 +146,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 ### 设置界面
 
 - 左侧导航顶部是 `text_base()` 的「设置导航」标题，底色浅色取主题灰、深色固定 `#232323`；导航项 32px 高、`px_3` 圆角，选中铺 `accent` 底 + `accent_foreground` 文字 + MEDIUM 字重，未选中是 `muted_foreground`、悬停时同样铺 `accent`；点导航项会把右栏滚到对应一节；
-- **外部工具**：FFmpeg / FFprobe / MediaInfo / Whisper-Server / yt-dlp / Deno 六个路径，顺序即解析优先级的一半。优先从环境变量读取，其次按 PATH 搜索，再次用配置目录 `bin` 下由程序托管的那一份；都没有时 FFmpeg 与 yt-dlp 会在第一次下载任务里由 `yt-dlp` crate 在后台自动下载。「浏览」手动选择可执行文件，「自动」重新检测；手动指定的路径写入配置文件，字段为 `null` 表示重新跟随自动检测；Deno 与其它工具一样可以「浏览」指定，解析到的路径在取元数据时以 `--js-runtimes=deno:<路径>` 交给 yt-dlp，输入框空白时提示「未检测到 Deno，下载的 YouTube 功能将不完整」；
+- **外部工具**：FFmpeg / FFprobe / MediaInfo / Whisper-Server / yt-dlp / Node.js 六个路径，顺序即解析优先级的一半。优先从环境变量读取，其次按 PATH 搜索，再次用配置目录 `bin` 下由程序托管的那一份；都没有时 FFmpeg 与 yt-dlp 会在第一次下载任务里由 `yt-dlp` crate 在后台自动下载。「浏览」手动选择可执行文件，「自动」重新检测；手动指定的路径写入配置文件，字段为 `null` 表示重新跟随自动检测；Node.js 与其它工具一样可以「浏览」指定，解析到的路径在取元数据时以 `--no-js-runtimes --js-runtimes=node:<路径>` 交给 yt-dlp (先清空 yt-dlp 默认启用的 deno，否则装了 deno 的机器会一直选 deno)，输入框空白时提示「未检测到 Node.js，YouTube 的部分格式将取不到」；
 - **Whisper 参数**：模型 (`tiny` / `base` / `small` / `medium` / `large-v3` / `distil-large-v3`)、语言 (`auto` / `zh` / `en` / `ja`)、设备 (`auto` / `cpu` / `cuda`)，三个下拉菜单三等分一行。服务由程序按需拉起：参数变化或服务没响应时重启，端口上已有别人启动的 Whisper 服务则直接复用；本程序启动的服务在窗口关闭时一并结束；
 - **AI 模型**：API 地址、API Key (默认打码，点眼睛显示)、模型名与提示词。总结请求只发各服务商都认的 `model` / `messages` / `temperature` / `stream`，超时 180 秒，429 与 5xx 自动重试；
 - **保存**：最上面是只读的配置保存目录 (由 `--config-dir` 或默认位置决定)，右侧「打开」直接在资源管理器里打开它；下面分别是可改的下载保存目录与转换保存目录，留空则用默认的 `%USERPROFILE%\Downloads\video-toolbox` (两者默认值相同)。转换保存目录决定转换界面在不勾选「输出到源目录」时的默认输出位置。
@@ -179,7 +179,7 @@ cargo run -- --config-dir D:\temp\video-toolbox
 | `MEDIAINFO` / `MEDIAINFO_PATH` | mediainfo 可执行文件本身或它所在的目录 |
 | `WHISPER_SERVER` / `WHISPER_SERVER_PATH` | Whisper-Server 可执行文件本身或它所在的目录 |
 | `YT_DLP` / `YT_DLP_PATH` / `YTDLP` | yt-dlp 可执行文件本身或它所在的目录 |
-| `DENO` / `DENO_PATH` | deno 可执行文件本身或它所在的目录 |
+| `NODE` / `NODE_HOME` | node 可执行文件本身或它所在的目录 |
 | `VIDEO_TOOLBOX_THEME` | `light` / `dark`，强制启动主题，等同手动选过 |
 | `VIDEO_TOOLBOX_PAGE` | `info` / `download` / `convert` / `settings`，指定启动页面 |
 | `VIDEO_TOOLBOX_PINNED` | `1` / `0`，启动时直接置顶或明确取消置顶，供截图核对 |
@@ -196,10 +196,11 @@ python utils/window_capture.py --launch-exe "target/debug/video-toolbox.exe" \
 
 Mica 材质画在窗口背后，`PrintWindow` 抓不到；要核材质得用屏幕 `BitBlt`。
 
-下载链路有一条真联网的端到端测试，默认忽略，要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`：
+下载链路有一条真联网的端到端测试，默认忽略，要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`；YouTube 这类需要登录态的站点再给一个 `VIDEO_TOOLBOX_TEST_COOKIES`：
 
 ```bash
-VIDEO_TOOLBOX_TEST_URL="https://www.bilibili.com/video/BV1GJ411x7h7" \
+VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=DgsOLovpJ-w" \
+VIDEO_TOOLBOX_TEST_COOKIES="C:\Users\User\Downloads\www.youtube.com_cookies.txt" \
 VIDEO_TOOLBOX_TEST_ACTION=audio \
 cargo test -- --ignored a_real_download
 ```
@@ -217,6 +218,7 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 - **首次下载前要等一会儿**：`yt-dlp.exe` 与缺失的 `ffmpeg.exe` 会从 GitHub 自动下载到配置目录的 `bin\`，状态栏会显示「首次使用，正在下载 yt-dlp…」。
 - **B 站下载 403**：视频与音频流都带着 yt-dlp 给出的 `Referer` 等请求头去抓；如果仍然 403，多半是链接需要登录态，填上 `cookies.txt` 再试。
 - **YouTube 提示需要登录**：在浏览器里导出 Netscape 格式的 `cookies.txt`，填到「cookies.txt 路径」。
+- **YouTube 只给 360p**：YouTube 的 SABR 实验下，部分视频只提供音视频合流的低清格式 (实测 `DgsOLovpJ-w` 只剩 360p 的 18)，程序会退回保存这份合流文件，画质没有更高可选。
 - **转写结果是空的**：Whisper-Server 默认开启 VAD，纯音乐或没有人声的音频会被过滤成空文本，此时不会生成总结。
 - **Whisper 启动失败 (退出码 1)**：多半是端口被占用，或选的模型本地没有缓存又处于离线环境；换端口或先用 `Whisper-Server.exe --model <名称>` 单独启动一次让它下载权重。
 - **下载很慢或中途失败**：部分 CDN 会中途断开连接，程序会把同一路流重试两次；仍然失败时状态栏会给出具体原因。
