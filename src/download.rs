@@ -1301,7 +1301,8 @@ mod tests {
     /// 真联网的端到端检查：自己装 yt-dlp/ffmpeg，抓一个视频的音频，最后落一条记录。
     ///
     /// 默认忽略；要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`，再执行
-    /// `cargo test -- --ignored a_real`。产物留在临时目录里便于核对。
+    /// `cargo test -- --ignored a_real`。YouTube 这类需要登录的站点再给一个
+    /// `VIDEO_TOOLBOX_TEST_COOKIES` (cookies.txt 的路径)。产物留在临时目录里便于核对。
     #[test]
     #[ignore = "需要联网，且要设置 VIDEO_TOOLBOX_TEST_URL"]
     fn a_real_download_produces_a_record() {
@@ -1317,11 +1318,15 @@ mod tests {
             Ok("summary") => super::DownloadAction::AudioWithSummary,
             _ => super::DownloadAction::AudioOnly,
         };
+        // cookies 可选：不带 cookies 时 YouTube 现在多半直接拒绝取元数据。
+        let cookies = std::env::var("VIDEO_TOOLBOX_TEST_COOKIES")
+            .ok()
+            .map(std::path::PathBuf::from);
         let dir = std::env::temp_dir().join("video-toolbox-e2e");
         let request = super::JobRequest {
             task: super::JobTask::Download {
                 url,
-                cookies: None,
+                cookies,
                 action,
             },
             downloads_dir: dir.join("downloads"),
