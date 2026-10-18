@@ -124,10 +124,17 @@ impl ToolField {
 
         let browse = {
             let weak = weak.clone();
+            let browsable = tool.browsable();
+            let tooltip = if browsable {
+                "选择可执行文件"
+            } else {
+                "Deno 只跟随环境变量与 PATH，不能手动指定"
+            };
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择可执行文件")
+                    .tooltip(tooltip)
+                    .disabled(!browsable)
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_tool(tool, cx)).ok();
                     })
@@ -500,6 +507,7 @@ pub(crate) struct AppView {
     pub(crate) mediainfo: ToolField,
     pub(crate) whisper: ToolField,
     pub(crate) ytdlp: ToolField,
+    pub(crate) deno: ToolField,
 
     // —— 下载页 ——
     pub(crate) download_url: Entity<DoubleBorderInput>,
@@ -535,6 +543,9 @@ pub(crate) struct AppView {
     // —— 设置页新增控件 ——
     pub(crate) downloads_dir: Entity<DoubleBorderInput>,
     pub(crate) downloads_dir_browse: Entity<GradientButton>,
+    /// 配置目录：只读展示 (禁用输入框) + 「打开」，不参与编辑。
+    pub(crate) config_dir_field: Entity<DoubleBorderInput>,
+    pub(crate) config_dir_open: Entity<GradientButton>,
     pub(crate) ai_base_url: Entity<DoubleBorderInput>,
     pub(crate) ai_key: Entity<DoubleBorderInput>,
     pub(crate) ai_model: Entity<DoubleBorderInput>,
@@ -600,6 +611,14 @@ impl AppView {
         let ytdlp = ToolField::new(
             Tool::Ytdlp,
             config.ytdlp.as_deref(),
+            weak.clone(),
+            &bin_dir,
+            window,
+            cx,
+        );
+        let deno = ToolField::new(
+            Tool::Deno,
+            config.deno.as_deref(),
             weak.clone(),
             &bin_dir,
             window,
@@ -786,6 +805,20 @@ impl AppView {
                     })
             })
         };
+        // 配置目录只读展示：路径由启动参数决定，输入框禁用，「打开」直接开这一层。
+        let config_dir_field = text_field(cx, window, &display_path(&config.dir), "", false);
+        config_dir_field.update(cx, |field, cx| field.set_disabled(true, cx));
+        let config_dir_open = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("打开")
+                    .tooltip("在资源管理器里打开配置目录")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.open_config_dir(cx)).ok();
+                    })
+            })
+        };
         let ai_base_url = text_field(
             cx,
             window,
@@ -810,6 +843,7 @@ impl AppView {
             (Tool::Mediainfo, mediainfo.input(cx)),
             (Tool::Whisper, whisper.input(cx)),
             (Tool::Ytdlp, ytdlp.input(cx)),
+            (Tool::Deno, deno.input(cx)),
         ] {
             subscriptions.push(cx.subscribe(
                 &input,
@@ -911,6 +945,7 @@ impl AppView {
             mediainfo,
             whisper,
             ytdlp,
+            deno,
             download_url,
             download_cookies,
             download_cookies_browse,
@@ -934,6 +969,8 @@ impl AppView {
             whisper_service: Arc::new(WhisperService::new()),
             downloads_dir,
             downloads_dir_browse,
+            config_dir_field,
+            config_dir_open,
             ai_base_url,
             ai_key,
             ai_model,
@@ -1120,6 +1157,7 @@ impl AppView {
             Tool::Mediainfo => &self.mediainfo,
             Tool::Whisper => &self.whisper,
             Tool::Ytdlp => &self.ytdlp,
+            Tool::Deno => &self.deno,
         }
     }
 
@@ -1130,6 +1168,7 @@ impl AppView {
             Tool::Mediainfo => &mut self.mediainfo,
             Tool::Whisper => &mut self.whisper,
             Tool::Ytdlp => &mut self.ytdlp,
+            Tool::Deno => &mut self.deno,
         }
     }
 
@@ -1166,6 +1205,7 @@ impl AppView {
             Tool::Mediainfo => self.config.mediainfo = stored,
             Tool::Whisper => self.config.whisper_server = stored,
             Tool::Ytdlp => self.config.ytdlp = stored,
+            Tool::Deno => self.config.deno = stored,
         }
         self.config.save();
 
@@ -1190,13 +1230,14 @@ impl AppView {
             Tool::Mediainfo => self.config.mediainfo = None,
             Tool::Whisper => self.config.whisper_server = None,
             Tool::Ytdlp => self.config.ytdlp = None,
+            Tool::Deno => self.config.deno = None,
         }
         self.config.save();
         self.write_tool_text(tool, text, window, cx);
 
         let message = match &detected {
             Some(path) => format!("已重新检测 {}：{}", tool.label(), display_path(path)),
-            None => format!("未找到 {}，请点击「浏览」手动指定", tool.label()),
+            None => format!("未找到 {}，{}", tool.label(), tool.missing_hint()),
         };
         self.set_status(message, cx);
     }
@@ -1243,6 +1284,7 @@ impl AppView {
             Tool::Mediainfo => self.config.mediainfo = Some(text.clone()),
             Tool::Whisper => self.config.whisper_server = Some(text.clone()),
             Tool::Ytdlp => self.config.ytdlp = Some(text.clone()),
+            Tool::Deno => self.config.deno = Some(text.clone()),
         }
         self.config.save();
         self.write_tool_text(tool, text.clone(), window, cx);

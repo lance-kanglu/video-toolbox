@@ -130,6 +130,8 @@ pub struct Config {
     pub mediainfo: Option<String>,
     pub whisper_server: Option<String>,
     pub ytdlp: Option<String>,
+    /// yt-dlp 解 YouTube 用的 JS 运行时；只能自动检测，`None` 表示没填。
+    pub deno: Option<String>,
     /// 下载根目录；`None` 表示用 [`Self::downloads_dir`] 的默认值。
     pub downloads_dir: Option<String>,
     pub whisper: WhisperConfig,
@@ -186,6 +188,7 @@ impl Config {
             mediainfo: self.mediainfo.clone(),
             whisper_server: self.whisper_server.clone(),
             ytdlp: self.ytdlp.clone(),
+            deno: self.deno.clone(),
             downloads_dir: self.downloads_dir.clone(),
             whisper: self.whisper.clone(),
             ai: self.ai.clone(),
@@ -204,6 +207,7 @@ impl Config {
         self.mediainfo = file.mediainfo;
         self.whisper_server = file.whisper_server;
         self.ytdlp = file.ytdlp;
+        self.deno = file.deno;
         self.downloads_dir = file.downloads_dir;
         self.whisper = file.whisper;
         self.ai = file.ai;
@@ -219,6 +223,7 @@ impl Default for Config {
             mediainfo: None,
             whisper_server: None,
             ytdlp: None,
+            deno: None,
             downloads_dir: None,
             whisper: WhisperConfig::default(),
             ai: AiConfig::default(),
@@ -235,6 +240,7 @@ struct ConfigFile {
     mediainfo: Option<String>,
     whisper_server: Option<String>,
     ytdlp: Option<String>,
+    deno: Option<String>,
     downloads_dir: Option<String>,
     whisper: WhisperConfig,
     ai: AiConfig,
@@ -265,6 +271,9 @@ impl ConfigFile {
         }
         if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ytdlp")) {
             file.ytdlp = normalize_optional(text);
+        }
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "deno")) {
+            file.deno = normalize_optional(text);
         }
         if let Ok(Some(text)) =
             serde_json::from_value::<Option<String>>(value_of(&value, "downloads_dir"))

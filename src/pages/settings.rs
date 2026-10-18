@@ -62,6 +62,7 @@ impl AppView {
         .child(div().mt(px(8.)).child(tool_field(&self.mediainfo, palette)))
         .child(div().mt(px(8.)).child(tool_field(&self.whisper, palette)))
         .child(div().mt(px(8.)).child(tool_field(&self.ytdlp, palette)))
+        .child(div().mt(px(8.)).child(tool_field(&self.deno, palette)))
         .into_any_element()
     }
 
@@ -129,11 +130,29 @@ impl AppView {
         let palette = self.palette;
         section(
             "保存",
-            "视频、音频、转写与总结按视频标题分目录存放，留空则保存到用户下载文件夹下的默认目录",
+            "配置文件落在上面的目录里；下载内容按视频标题分目录存放，留空则保存到用户下载文件夹下的默认目录",
             palette,
         )
+        // 配置目录由启动参数决定，只读展示；下载目录才是可改的。
         .child(
             div().mt(px(12.)).child(field_column(
+                "配置保存目录",
+                palette,
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.config_dir_field.clone()),
+                    )
+                    .child(self.config_dir_open.clone()),
+            )),
+        )
+        .child(
+            div().mt(px(8.)).child(field_column(
                 "下载保存目录",
                 palette,
                 h_flex()
@@ -150,6 +169,19 @@ impl AppView {
             )),
         )
         .into_any_element()
+    }
+
+    /// 「打开」：在资源管理器里打开配置目录。
+    ///
+    /// 目录只在保存配置时才会创建，所以先补一次 `create_dir_all` 再打开。
+    pub(crate) fn open_config_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = self.config.dir.clone();
+        if std::fs::create_dir_all(&dir).is_err() || !dir.is_dir() {
+            self.set_status(format!("无法打开配置目录 {}", dir.display()), cx);
+            return;
+        }
+        cx.open_with_system(&dir);
+        self.set_status(format!("已打开配置目录 {}", dir.display()), cx);
     }
 
     /// 三个下拉菜单的变化都落在共享状态实体上，这里把它回写成配置。
