@@ -406,22 +406,27 @@ async fn redownload(
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
     check(control)?;
 
-    let downloader = Downloader::builder(
-        Libraries::new(ytdlp.clone(), ffmpeg.clone()),
-        &request.downloads_dir,
-    )
-    .with_timeout(Duration::from_secs(900))
-    .build()
-    .await
-    .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
-
-    set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
     // cookies 只在文件还在时才带：老记录里的路径可能早被删了。
     let cookies = record
         .cookies
         .as_deref()
         .map(Path::new)
         .filter(|path| path.is_file());
+
+    let mut builder = Downloader::builder(
+        Libraries::new(ytdlp.clone(), ffmpeg.clone()),
+        &request.downloads_dir,
+    )
+    .with_timeout(Duration::from_secs(900));
+    if let Some(cookies) = cookies {
+        builder = builder.with_cookies(cookies);
+    }
+    let downloader = builder
+        .build()
+        .await
+        .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
+
+    set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
     let video = fetch_video(&ytdlp, &record.url, cookies, request.node.as_deref()).await?;
     check(control)?;
 
