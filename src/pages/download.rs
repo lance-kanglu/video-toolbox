@@ -255,7 +255,7 @@ impl TableDelegate for DownloadsTable {
 
         // 删除项单独隔开，避免和上面的普通操作挨在一起被误点。
         menu.separator().item(
-            PopupMenuItem::element(move |_, _| div().text_color(danger).child("移除记录"))
+            PopupMenuItem::element(move |_, _| div().text_color(danger).child("删除记录"))
                 .on_click(move |_, _, cx| {
                     view.update(cx, |this, cx| this.remove_download(row_ix, cx))
                         .ok();
@@ -792,7 +792,7 @@ impl AppView {
             .cloned()
     }
 
-    /// 只移除记录，磁盘上的文件原样保留。
+    /// 只删除记录，磁盘上的文件原样保留。
     pub(crate) fn remove_download(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let removed = self.download_table.update(cx, |table, cx| {
             let removed = table.delegate_mut().remove(row_ix);
@@ -802,7 +802,7 @@ impl AppView {
         });
         if let Some(record) = removed {
             self.save_downloads(cx);
-            self.set_status(format!("已移除记录 {}", record.title), cx);
+            self.set_status(format!("已删除记录 {}", record.title), cx);
         }
     }
 
