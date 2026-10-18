@@ -106,6 +106,10 @@ pub struct DownloadRecord {
     pub id: u64,
     pub title: String,
     pub url: String,
+    /// 当初下载用的 cookies.txt；重新下载视频 / 音频时照旧带上。
+    /// 老记录里没有这一项，缺省即「不带」。
+    #[serde(default)]
+    pub cookies: Option<String>,
     pub folder: PathBuf,
     /// 形如 `2025-10-17 20:31`。
     pub downloaded_at: String,
@@ -124,6 +128,7 @@ impl DownloadRecord {
                 .unwrap_or(0),
             title: String::new(),
             url: url.to_string(),
+            cookies: None,
             folder: PathBuf::new(),
             downloaded_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             video: None,
@@ -139,7 +144,7 @@ impl DownloadRecord {
     }
 }
 
-/// 任务类型：一次完整下载，或对已有记录补做转写 / 总结。
+/// 任务类型：一次完整下载，或对已有记录补做某一步。
 #[derive(Clone)]
 pub enum JobTask {
     Download {
@@ -151,6 +156,17 @@ pub enum JobTask {
     Retranscribe { record: DownloadRecord },
     /// 只重跑总结；转写也缺失时先补转写。
     Resummarize { record: DownloadRecord },
+    /// 只重新下载视频，写回记录原来的目录；音频流只当合成输入，用完就删。
+    RedownloadVideo { record: DownloadRecord },
+    /// 只重新下载音频，写回记录原来的目录。
+    RedownloadAudio { record: DownloadRecord },
+}
+
+/// 重新下载的两种目标。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RedownloadKind {
+    Video,
+    Audio,
 }
 
 /// 一次任务的请求：界面在下手时把所有参数拍成一份，之后不再读界面状态。
@@ -223,6 +239,8 @@ impl From<String> for RunError {
 
 /// 起一个后台线程跑完整任务；返回后由界面轮询 [`JobState`]。
 pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<JobControl>) {
+    let label = describe_task(&request.task);
+    crate::logger::info(format!("任务开始：{label}"));
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -246,6 +264,13 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
                 cancelled: false,
             },
         };
+        if result.cancelled {
+            crate::logger::warn(format!("任务已终止：{label}"));
+        } else if let Some(error) = &result.error {
+            crate::logger::error(format!("任务失败：{label} · {error}"));
+        } else {
+            crate::logger::info(format!("任务完成：{label}"));
+        }
         if let Ok(mut guard) = state.lock() {
             if result.cancelled {
                 guard.phase = Phase::Idle;
@@ -260,6 +285,21 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
     });
 }
 
+/// 日志里给任务起的一个能检索的名字。
+fn describe_task(task: &JobTask) -> String {
+    match task {
+        JobTask::Download { url, action, .. } => format!("下载 ({action:?}) {url}"),
+        JobTask::Retranscribe { record } => format!("重新转写 {}", record.title),
+        JobTask::Resummarize { record } => format!("重新总结 {}", record.title),
+        JobTask::RedownloadVideo { record } => {
+            format!("重新下载视频 {} ({})", record.title, record.url)
+        }
+        JobTask::RedownloadAudio { record } => {
+            format!("重新下载音频 {} ({})", record.title, record.url)
+        }
+    }
+}
+
 async fn execute(
     request: JobRequest,
     state: &Arc<Mutex<JobState>>,
@@ -267,7 +307,10 @@ async fn execute(
 ) -> JobOutcome {
     let mut record = match &request.task {
         JobTask::Download { url, .. } => DownloadRecord::new(url),
-        JobTask::Retranscribe { record } | JobTask::Resummarize { record } => record.clone(),
+        JobTask::Retranscribe { record }
+        | JobTask::Resummarize { record }
+        | JobTask::RedownloadVideo { record }
+        | JobTask::RedownloadAudio { record } => record.clone(),
     };
 
     let result = run(&request, state, control, &mut record).await;
@@ -340,7 +383,105 @@ async fn run(
             write_summary(&folder, record, &content).await?;
             Ok(Some(content))
         }
+        JobTask::RedownloadVideo { .. } => {
+            redownload(request, RedownloadKind::Video, state, control, record).await?;
+            Ok(None)
+        }
+        JobTask::RedownloadAudio { .. } => {
+            redownload(request, RedownloadKind::Audio, state, control, record).await?;
+            Ok(None)
+        }
     }
+}
+
+/// 补下缺失的视频 / 音频：复用记录里的目录与 cookies，只覆盖对应的那一个文件。
+async fn redownload(
+    request: &JobRequest,
+    kind: RedownloadKind,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+    record: &mut DownloadRecord,
+) -> Result<(), RunError> {
+    set_phase(state, Phase::Preparing, 0.5, "正在准备 yt-dlp 与 ffmpeg…");
+    let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
+    check(control)?;
+
+    let downloader = Downloader::builder(Libraries::new(ytdlp.clone(), ffmpeg), &request.downloads_dir)
+        .with_timeout(Duration::from_secs(900))
+        .build()
+        .await
+        .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
+
+    set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
+    // cookies 只在文件还在时才带：老记录里的路径可能早被删了。
+    let cookies = record
+        .cookies
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_file());
+    let video = fetch_video(&ytdlp, &record.url, cookies, request.deno.as_deref()).await?;
+    check(control)?;
+
+    let folder = record.folder.clone();
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|error| format!("无法创建目录 {}：{error}", folder.display()))?;
+
+    match kind {
+        RedownloadKind::Video => {
+            set_phase(state, Phase::Downloading, 2.0, "正在下载视频…");
+            let format = video
+                .select_video_format(VideoQuality::Best, VideoCodecPreference::Any)
+                .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
+            // 中间流单独起名，不能盖掉记录里已有的 video.mp4 与 audio.*。
+            let stream = folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
+            download_stream(&downloader, format, &stream, control).await?;
+
+            let audio_format = video
+                .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
+                .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
+            let audio_stream = folder.join(format!(
+                "audio_stream.{}",
+                audio_format.download_info.ext.as_str()
+            ));
+            download_stream(&downloader, audio_format, &audio_stream, control).await?;
+            check(control)?;
+
+            set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
+            let output = folder.join("video.mp4");
+            let merged = downloader
+                .combine_audio_and_video_to_path(&audio_stream, &stream, &output)
+                .await
+                .map_err(|error| format!("合成视频失败：{}", describe(&error)))?;
+            if !merged.is_file() {
+                return Err(RunError::Failed(format!(
+                    "合成后的视频不存在：{}",
+                    merged.display()
+                )));
+            }
+            let _ = tokio::fs::remove_file(&stream).await;
+            let _ = tokio::fs::remove_file(&audio_stream).await;
+            record.video = Some(merged);
+        }
+        RedownloadKind::Audio => {
+            set_phase(state, Phase::Downloading, 2.0, "正在下载音频…");
+            let format = video
+                .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
+                .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
+            let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
+            download_stream(&downloader, format, &path, control).await?;
+            // 换了容器扩展名时把旧的音频删掉，别在同一目录留下两份。
+            if let Some(old) = record.audio.take()
+                && old != path
+            {
+                let _ = tokio::fs::remove_file(&old).await;
+            }
+            record.audio = Some(path);
+        }
+    }
+
+    set_phase(state, Phase::Finished, 100.0, "完成");
+    Ok(())
 }
 
 fn audio_of(record: &DownloadRecord) -> Result<PathBuf, RunError> {
@@ -361,6 +502,8 @@ async fn run_download(
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
+    // 记下这次用的 cookies：以后补下视频 / 音频时不必再问用户。
+    record.cookies = cookies.map(|path| path.display().to_string());
     set_phase(state, Phase::Preparing, 0.5, "正在准备 yt-dlp 与 ffmpeg…");
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
     check(control)?;
@@ -951,10 +1094,15 @@ fn resolve_ffmpeg(bin_dir: &Path) -> Option<PathBuf> {
 }
 
 fn set_phase(state: &Arc<Mutex<JobState>>, phase: Phase, progress: f32, detail: impl Into<String>) {
+    let detail = detail.into();
     if let Ok(mut guard) = state.lock() {
+        // 阶段变化记一条：界面上的文案可能刷得很快，日志里只要骨架。
+        if guard.phase != phase {
+            crate::logger::info(format!("阶段 {:?} → {:?}：{detail}", guard.phase, phase));
+        }
         guard.phase = phase;
         guard.progress = progress;
-        guard.detail = detail.into();
+        guard.detail = detail;
     }
 }
 
@@ -1079,6 +1227,24 @@ mod tests {
     }
 
     #[test]
+    fn old_records_without_cookies_still_load() {
+        let text = r#"[{
+            "id": 1,
+            "title": "旧记录",
+            "url": "https://example.com/v",
+            "folder": "D:/x",
+            "downloaded_at": "2025-10-17 20:31",
+            "video": null,
+            "audio": null,
+            "transcript": null,
+            "summary": null
+        }]"#;
+        let records: Vec<super::DownloadRecord> = serde_json::from_str(text).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].cookies.is_none());
+    }
+
+    #[test]
     fn records_round_trip_through_disk() {
         let dir = std::env::temp_dir().join(format!(
             "video-toolbox-test-{}",
@@ -1105,10 +1271,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 跑一次任务并等它结束，超时就 panic。
+    fn run_job(request: super::JobRequest) -> super::JobOutcome {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(super::JobState::default()));
+        let control = std::sync::Arc::new(super::JobControl::new());
+        super::spawn_job(request, state.clone(), control);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if state.lock().unwrap().result.is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "任务超时");
+        }
+        state.lock().unwrap().result.take().expect("任务结果")
+    }
+
     /// 真联网的端到端检查：自己装 yt-dlp/ffmpeg，抓一个视频的音频，最后落一条记录。
     ///
     /// 默认忽略；要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`，再执行
-    /// `cargo test -- --ignored a_real_download`。产物留在临时目录里便于核对。
+    /// `cargo test -- --ignored a_real`。产物留在临时目录里便于核对。
     #[test]
     #[ignore = "需要联网，且要设置 VIDEO_TOOLBOX_TEST_URL"]
     fn a_real_download_produces_a_record() {
@@ -1142,21 +1325,7 @@ mod tests {
             ai: crate::config::AiConfig::default(),
             whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
         };
-        let state = std::sync::Arc::new(std::sync::Mutex::new(super::JobState::default()));
-        let control = std::sync::Arc::new(super::JobControl::new());
-        super::spawn_job(request, state.clone(), control);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            if state.lock().unwrap().result.is_some() {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "下载超时");
-        }
-
-        let mut guard = state.lock().unwrap();
-        let outcome = guard.result.take().expect("任务结果");
+        let outcome = run_job(request);
         assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
         let record = outcome.record.expect("下载记录");
         if action.wants_video() {
@@ -1166,5 +1335,47 @@ mod tests {
             let audio = record.audio.expect("音频路径");
             assert!(audio.is_file(), "音频不存在：{}", audio.display());
         }
+    }
+
+    /// 真联网检查「重新下载音频」：只补音频，写回记录原来的目录，id 不变。
+    ///
+    /// 跑法同上，把过滤词换成 `a_real`。
+    #[test]
+    #[ignore = "需要联网，且要设置 VIDEO_TOOLBOX_TEST_URL"]
+    fn a_real_redownload_writes_the_audio_back() {
+        let url = std::env::var("VIDEO_TOOLBOX_TEST_URL").expect("设置 VIDEO_TOOLBOX_TEST_URL");
+        let dir = std::env::temp_dir().join("video-toolbox-e2e-redownload");
+        let folder = dir.join("record");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut record = super::DownloadRecord::new(&url);
+        record.title = "重新下载测试".to_string();
+        record.folder = folder.clone();
+
+        let request = super::JobRequest {
+            task: super::JobTask::RedownloadAudio {
+                record: record.clone(),
+            },
+            downloads_dir: dir.join("downloads"),
+            bin_dir: dir.join("bin"),
+            ffmpeg: None,
+            ytdlp: None,
+            deno: crate::tools::detect(crate::tools::Tool::Deno),
+            whisper_exe: std::path::PathBuf::from("unused.exe"),
+            whisper: crate::config::WhisperConfig::default(),
+            ai: crate::config::AiConfig::default(),
+            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
+        };
+
+        let outcome = run_job(request);
+        assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
+        let updated = outcome.record.expect("更新后的记录");
+        assert_eq!(updated.id, record.id, "记录 id 不能变");
+        let audio = updated.audio.expect("音频路径");
+        assert!(audio.is_file(), "音频不存在：{}", audio.display());
+        assert!(
+            audio.starts_with(&folder),
+            "音频应写回记录的目录：{}",
+            audio.display()
+        );
     }
 }

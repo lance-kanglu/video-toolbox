@@ -14,7 +14,7 @@ use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Size;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::gradient_select;
@@ -99,6 +99,44 @@ fn state_text(path: &Option<PathBuf>) -> String {
 
 fn exists(path: &Option<PathBuf>) -> bool {
     path.as_ref().is_some_and(|path| path.is_file())
+}
+
+/// 右键菜单里「补做某一步」的动作：磁盘上缺哪个文件才出现哪个。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RecordFix {
+    RedownloadVideo,
+    RedownloadAudio,
+    Retranscribe,
+    Resummarize,
+}
+
+impl RecordFix {
+    fn label(self) -> &'static str {
+        match self {
+            RecordFix::RedownloadVideo => "重新下载视频",
+            RecordFix::RedownloadAudio => "重新下载音频",
+            RecordFix::Retranscribe => "重新转写",
+            RecordFix::Resummarize => "重新总结",
+        }
+    }
+}
+
+/// 这条记录现在还能补哪些步骤，顺序与菜单一致。
+fn record_fixes(record: &DownloadRecord) -> Vec<RecordFix> {
+    let mut fixes = Vec::new();
+    if !exists(&record.video) {
+        fixes.push(RecordFix::RedownloadVideo);
+    }
+    if !exists(&record.audio) {
+        fixes.push(RecordFix::RedownloadAudio);
+    }
+    if !exists(&record.transcript) {
+        fixes.push(RecordFix::Retranscribe);
+    }
+    if !exists(&record.summary) {
+        fixes.push(RecordFix::Resummarize);
+    }
+    fixes
 }
 
 impl TableDelegate for DownloadsTable {
@@ -206,18 +244,11 @@ impl TableDelegate for DownloadsTable {
                     .ok();
             }));
         }
-        // 缺什么补什么：转写缺失可以重跑转写，总结缺失可以重跑总结。
-        if !exists(&record.transcript) {
+        // 缺什么补什么：视频、音频、转写、总结各有一个补做入口。
+        for fix in record_fixes(&record) {
             let view = view.clone();
-            menu = menu.item(PopupMenuItem::new("重新转写").on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.retranscribe(row_ix, cx))
-                    .ok();
-            }));
-        }
-        if !exists(&record.summary) {
-            let view = view.clone();
-            menu = menu.item(PopupMenuItem::new("重新总结").on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.resummarize(row_ix, cx))
+            menu = menu.item(PopupMenuItem::new(fix.label()).on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| this.apply_record_fix(row_ix, fix, cx))
                     .ok();
             }));
         }
@@ -378,15 +409,15 @@ impl AppView {
             .border_color(palette.border)
             .overflow_hidden()
             .when(empty, |this| {
+                // 空态与数据表格的口径一致：居中的大号图标，颜色压到六成。
                 this.h(px(SUMMARY_MIN_HEIGHT))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.muted)
-                            .child("尚未生成总结"),
+                        Icon::new(IconName::FileText)
+                            .size_12()
+                            .text_color(palette.muted.opacity(0.6)),
                     )
             })
             .when(!empty, |this| this.child(summary_text_view(markdown, cx)))
@@ -435,6 +466,8 @@ impl AppView {
             JobTask::Download { action, .. } => action.wants_transcript(),
             JobTask::Retranscribe { .. } => true,
             JobTask::Resummarize { record } => !exists(&record.transcript),
+            // 补下视频 / 音频只走下载与合流，不碰 Whisper。
+            JobTask::RedownloadVideo { .. } | JobTask::RedownloadAudio { .. } => false,
         };
         let whisper_exe = if needs_whisper {
             let Some(path) = self.whisper.resolved.clone() else {
@@ -693,6 +726,34 @@ impl AppView {
         self.start_job(JobTask::Resummarize { record }, "总结", cx);
     }
 
+    /// 右键菜单的「补做」入口统一在这里分发。
+    fn apply_record_fix(&mut self, row_ix: usize, fix: RecordFix, cx: &mut Context<Self>) {
+        match fix {
+            RecordFix::RedownloadVideo => self.redownload_video(row_ix, cx),
+            RecordFix::RedownloadAudio => self.redownload_audio(row_ix, cx),
+            RecordFix::Retranscribe => self.retranscribe(row_ix, cx),
+            RecordFix::Resummarize => self.resummarize(row_ix, cx),
+        }
+    }
+
+    /// 只补下视频：写回记录原来的目录，音频流只当合成输入。
+    pub(crate) fn redownload_video(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let record = self.record_at(row_ix, cx);
+        let Some(record) = record else {
+            return;
+        };
+        self.start_job(JobTask::RedownloadVideo { record }, "下载视频", cx);
+    }
+
+    /// 只补下音频：写回记录原来的目录。
+    pub(crate) fn redownload_audio(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let record = self.record_at(row_ix, cx);
+        let Some(record) = record else {
+            return;
+        };
+        self.start_job(JobTask::RedownloadAudio { record }, "下载音频", cx);
+    }
+
     fn record_at(&self, row_ix: usize, cx: &App) -> Option<DownloadRecord> {
         self.download_table
             .read(cx)
@@ -747,7 +808,36 @@ fn summary_text_view(markdown: String, cx: &mut Context<AppView>) -> AnyElement 
 
 #[cfg(test)]
 mod tests {
-    use super::summary_body;
+    use super::{DownloadRecord, RecordFix, record_fixes, summary_body};
+
+    #[test]
+    fn only_missing_files_get_a_fix_item() {
+        let dir = std::env::temp_dir().join("video-toolbox-record-fixes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mp4");
+        std::fs::write(&video, b"").unwrap();
+
+        let record = DownloadRecord {
+            id: 1,
+            title: "示例".to_string(),
+            url: "https://example.com/v".to_string(),
+            cookies: None,
+            folder: dir.clone(),
+            downloaded_at: "2026-10-18 09:00".to_string(),
+            video: Some(video),
+            audio: None,
+            transcript: None,
+            summary: None,
+        };
+        assert_eq!(
+            record_fixes(&record),
+            vec![
+                RecordFix::RedownloadAudio,
+                RecordFix::Retranscribe,
+                RecordFix::Resummarize
+            ]
+        );
+    }
 
     #[test]
     fn the_first_line_is_dropped_before_rendering() {
