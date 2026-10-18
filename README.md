@@ -199,8 +199,8 @@ Mica 材质画在窗口背后，`PrintWindow` 抓不到；要核材质得用屏�
 下载链路有一条真联网的端到端测试，默认忽略，要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`；YouTube 这类需要登录态的站点再给一个 `VIDEO_TOOLBOX_TEST_COOKIES`：
 
 ```bash
-VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=DgsOLovpJ-w" \
-VIDEO_TOOLBOX_TEST_COOKIES="C:\Users\User\Downloads\www.youtube.com_cookies.txt" \
+VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" \
+VIDEO_TOOLBOX_TEST_COOKIES="D:/temp/cookies.txt" \
 VIDEO_TOOLBOX_TEST_ACTION=audio \
 cargo test -- --ignored a_real_download
 ```
