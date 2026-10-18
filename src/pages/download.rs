@@ -268,8 +268,10 @@ impl AppView {
     pub(crate) fn download_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let busy = self.download_phase.is_busy();
+        // 顶栏的折叠开关收起左侧导航时，右栏按整宽分配等分控件。
+        let collapsed = self.nav_collapsed(cx);
         // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
-        let column_width = equal_column_width(window, 3, 8.);
+        let column_width = equal_column_width(window, !collapsed, 3, 8.);
 
         let action = gradient_select(
             &self.download_buttons,
@@ -283,26 +285,27 @@ impl AppView {
             cx,
         );
 
-        h_flex()
-            .size_full()
-            .child(page_nav(
+        let mut page = h_flex().size_full();
+        if !collapsed {
+            page = page.child(page_nav(
                 &NAV,
                 self.download_sections.selected,
                 palette,
                 self.mode.is_dark(),
                 cx,
                 |this, index, cx| this.download_sections.select(index, cx),
-            ))
-            .child(page_body(
-                "download-page",
-                &self.download_sections,
-                [
-                    self.form_section(palette, action),
-                    self.summary_section(palette, cx),
-                    self.manage_section(palette),
-                ],
-            ))
-            .into_any_element()
+            ));
+        }
+        page.child(page_body(
+            "download-page",
+            &self.download_sections,
+            [
+                self.form_section(palette, action),
+                self.summary_section(palette, cx),
+                self.manage_section(palette),
+            ],
+        ))
+        .into_any_element()
     }
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。

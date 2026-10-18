@@ -81,15 +81,21 @@ pub(crate) fn field_column(
         .into_any_element()
 }
 
-/// 右栏可用宽度：视口扣掉导航与左右内边距。
-pub(crate) fn content_width(window: &Window) -> Pixels {
-    window.viewport_size().width - px(NAV_WIDTH) - px(CONTENT_PAD_LEFT) - px(CONTENT_PAD_RIGHT)
+/// 右栏可用宽度：视口扣掉导航与左右内边距；导航收起时按 0 宽算。
+pub(crate) fn content_width(window: &Window, nav_visible: bool) -> Pixels {
+    let nav = if nav_visible { px(NAV_WIDTH) } else { px(0.) };
+    window.viewport_size().width - nav - px(CONTENT_PAD_LEFT) - px(CONTENT_PAD_RIGHT)
 }
 
 /// 一行 `count` 个等分控件的宽度：可用宽度扣掉 `count - 1` 道 gap 再平分。
-pub(crate) fn equal_column_width(window: &Window, count: usize, gap: f32) -> Pixels {
+pub(crate) fn equal_column_width(
+    window: &Window,
+    nav_visible: bool,
+    count: usize,
+    gap: f32,
+) -> Pixels {
     let gaps = px(gap * count.saturating_sub(1) as f32);
-    ((content_width(window) - gaps) / count.max(1) as f32).max(px(MIN_COLUMN_WIDTH))
+    ((content_width(window, nav_visible) - gaps) / count.max(1) as f32).max(px(MIN_COLUMN_WIDTH))
 }
 
 /// 带导航页面的右栏状态：滚动位置与当前选中节。

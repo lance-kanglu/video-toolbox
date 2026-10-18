@@ -6,10 +6,10 @@
 use crate::config::{Config, WHISPER_DEVICE_KEY, WHISPER_LANGUAGE_KEY, WHISPER_MODEL_KEY};
 use crate::convert;
 use crate::download::{self, DownloadAction, JobControl, Phase};
+use crate::icon_toggle::{IconToggle, startup_pinned};
 use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
 use crate::pages::download::DownloadsTable;
-use crate::pin::PinToggle;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
 use crate::theme::{self, Palette};
@@ -500,7 +500,9 @@ pub(crate) struct AppView {
     nav: Entity<GradientSegmented>,
     mode_switch: Entity<GradientSegmented>,
     /// 顶栏右侧的置顶开关：按钮自己记住置顶态，外壳只负责改窗口层级并回报状态栏。
-    pin: Entity<PinToggle>,
+    pin: Entity<IconToggle>,
+    /// 顶栏左侧的导航栏折叠开关：`on` 表示「下载 / 转换 / 设置」三页的左侧导航已收起。
+    nav_toggle: Entity<IconToggle>,
     /// 信息页表格下方的操作按钮：左侧批量操作，右侧撤销。
     pub(crate) copy_all: Entity<GradientButton>,
     pub(crate) clear_all: Entity<GradientButton>,
@@ -634,7 +636,7 @@ impl AppView {
         let weak = cx.entity().downgrade();
         let page = Page::from_env().unwrap_or(Page::Info);
         // 截图核对用：跳过点击那一步，但走的还是按钮同一个窗口层调用。
-        let pinned = crate::pin::startup_pinned(window);
+        let pinned = startup_pinned(window);
 
         let bin_dir = config.bin_dir();
         let ffmpeg = ToolField::new(
@@ -711,22 +713,38 @@ impl AppView {
         // 顶栏的置顶开关：按下后改窗口层级，状态栏回报结果。
         let pin = {
             let weak = weak.clone();
+            cx.new(move |_| {
+                IconToggle::pin(pinned, move |pinned, window, cx| {
+                    let applied = crate::platform::set_always_on_top(window, pinned);
+                    let message = match (applied, pinned) {
+                        (false, _) => "窗口置顶失败：系统未接受请求",
+                        (true, true) => "窗口已置顶",
+                        (true, false) => "已取消置顶",
+                    };
+                    weak.update(cx, |this, cx| this.set_status(message, cx))
+                        .ok();
+                    applied
+                })
+            })
+        };
+
+        // 顶栏的导航栏折叠开关：只改三页的左侧导航，信息页没有导航，所以那里禁用。
+        let nav_toggle = {
+            let weak = weak.clone();
+            let disabled = page == Page::Info;
             cx.new(move |cx| {
-                PinToggle::new(
-                    pinned,
-                    move |pinned, window, cx| {
-                        let applied = crate::platform::set_always_on_top(window, pinned);
-                        let message = match (applied, pinned) {
-                            (false, _) => "窗口置顶失败：系统未接受请求",
-                            (true, true) => "窗口已置顶",
-                            (true, false) => "已取消置顶",
-                        };
-                        weak.update(cx, |this, cx| this.set_status(message, cx))
-                            .ok();
-                        applied
-                    },
-                    cx,
-                )
+                let mut toggle = IconToggle::nav(false, move |collapsed, _window, cx| {
+                    let message = if collapsed {
+                        "已隐藏左侧导航栏"
+                    } else {
+                        "已恢复左侧导航栏"
+                    };
+                    weak.update(cx, |this, cx| this.set_status(message, cx))
+                        .ok();
+                    true
+                });
+                toggle.set_disabled(disabled, cx);
+                toggle
             })
         };
 
@@ -1202,6 +1220,7 @@ impl AppView {
             nav,
             mode_switch,
             pin,
+            nav_toggle,
             copy_all,
             clear_all,
             undo,
@@ -1289,7 +1308,16 @@ impl AppView {
 
     pub(crate) fn select_page(&mut self, index: usize, cx: &mut Context<Self>) {
         self.page = Page::from_index(index);
+        // 信息页没有左侧导航，折叠开关在那里禁用。
+        let disabled = self.page == Page::Info;
+        self.nav_toggle
+            .update(cx, |toggle, cx| toggle.set_disabled(disabled, cx));
         cx.notify();
+    }
+
+    /// 「下载 / 转换 / 设置」三页的左侧导航栏是否被顶栏开关收起。
+    pub(crate) fn nav_collapsed(&self, cx: &App) -> bool {
+        self.nav_toggle.read(cx).is_on()
     }
 
     fn select_mode(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1613,7 +1641,15 @@ impl AppView {
             .px(px(16.))
             .border_b_1()
             .border_color(palette.border)
-            .child(self.nav.clone())
+            .child(
+                // 导航栏折叠开关紧贴页面导航组的右侧；两组之间与右侧按钮组同样留 8px。
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.nav.clone())
+                    .child(self.nav_toggle.clone()),
+            )
             .child(
                 // 置顶开关紧贴「浅色 | 深色」的左侧：两枚按钮同尺寸，互换时位置不动。
                 h_flex()

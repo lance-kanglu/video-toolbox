@@ -284,27 +284,29 @@ fn text_cell(text: &str) -> AnyElement {
 impl AppView {
     pub(crate) fn convert_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        h_flex()
-            .size_full()
-            .child(page_nav(
+        let collapsed = self.nav_collapsed(cx);
+        let mut page = h_flex().size_full();
+        if !collapsed {
+            page = page.child(page_nav(
                 &NAV,
                 self.convert_sections.selected,
                 palette,
                 self.mode.is_dark(),
                 cx,
                 |this, index, cx| this.convert_sections.select(index, cx),
-            ))
-            .child(page_body(
-                "convert-page",
-                &self.convert_sections,
-                [
-                    self.convert_input_section(palette, cx),
-                    self.convert_preset_section(palette, window, cx),
-                    self.convert_output_section(palette),
-                    self.convert_echo_section(palette, cx),
-                ],
-            ))
-            .into_any_element()
+            ));
+        }
+        page.child(page_body(
+            "convert-page",
+            &self.convert_sections,
+            [
+                self.convert_input_section(palette, cx),
+                self.convert_preset_section(palette, window, cx),
+                self.convert_output_section(palette),
+                self.convert_echo_section(palette, cx),
+            ],
+        ))
+        .into_any_element()
     }
 
     /// 第一节：拖放区与输入表格。
@@ -344,7 +346,7 @@ impl AppView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let column_width = equal_column_width(window, 3, 12.);
+        let column_width = equal_column_width(window, !self.nav_collapsed(cx), 3, 12.);
         let disabled = self.convert_running;
         let spec = convert::preset(self.convert_preset);
         let preset = gradient_select(

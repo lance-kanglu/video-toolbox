@@ -24,30 +24,32 @@ const NAV: Nav = Nav::new(
 
 impl AppView {
     pub(crate) fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.nav_collapsed(cx);
         // 三个下拉菜单三等分一行：两道 12px 间隙由等分算法扣掉。
-        let select_width = equal_column_width(window, 3, 12.);
+        let select_width = equal_column_width(window, !collapsed, 3, 12.);
 
-        h_flex()
-            .size_full()
-            .child(page_nav(
+        let mut page = h_flex().size_full();
+        if !collapsed {
+            page = page.child(page_nav(
                 &NAV,
                 self.settings_sections.selected,
                 self.palette,
                 self.mode.is_dark(),
                 cx,
                 |this, index, cx| this.settings_sections.select(index, cx),
-            ))
-            .child(page_body(
-                "settings-body",
-                &self.settings_sections,
-                [
-                    self.tools_section(),
-                    self.whisper_section(select_width, cx),
-                    self.ai_section(),
-                    self.save_section(),
-                ],
-            ))
-            .into_any_element()
+            ));
+        }
+        page.child(page_body(
+            "settings-body",
+            &self.settings_sections,
+            [
+                self.tools_section(),
+                self.whisper_section(select_width, cx),
+                self.ai_section(),
+                self.save_section(),
+            ],
+        ))
+        .into_any_element()
     }
 
     fn tools_section(&self) -> AnyElement {
