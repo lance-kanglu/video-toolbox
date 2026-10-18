@@ -131,25 +131,47 @@ pub(crate) fn page_body(
         .into_any_element()
 }
 
+/// 带导航页面的左栏描述：导航项的 id 前缀、导航标题与各条目文案。
+///
+/// 条目文案与右栏每一节的标题同一套说法，下标一一对应。
+pub(crate) struct Nav {
+    pub(crate) id: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) sections: &'static [&'static str],
+}
+
+impl Nav {
+    pub(crate) const fn new(
+        id: &'static str,
+        title: &'static str,
+        sections: &'static [&'static str],
+    ) -> Self {
+        Self {
+            id,
+            title,
+            sections,
+        }
+    }
+}
+
 /// 带导航页面的左栏：标题 + 若干条目，条目下标与右栏每一节一一对应。
 pub(crate) fn page_nav(
-    id_name: &'static str,
-    title: &'static str,
-    sections: &'static [&'static str],
+    nav: &Nav,
     selected: usize,
     palette: Palette,
     dark: bool,
     cx: &mut Context<AppView>,
     on_select: impl Fn(&mut AppView, usize, &mut Context<AppView>) + Clone + 'static,
 ) -> AnyElement {
-    let entries = sections
+    let entries = nav
+        .sections
         .iter()
         .copied()
         .enumerate()
         .map(|(index, label)| {
             let on_select = on_select.clone();
             nav_entry(
-                id_name,
+                nav.id,
                 index,
                 label,
                 palette,
@@ -159,7 +181,7 @@ pub(crate) fn page_nav(
             )
         })
         .collect::<Vec<_>>();
-    side_nav(title, palette, dark, entries)
+    side_nav(nav.title, palette, dark, entries)
 }
 
 /// 左侧导航外壳：标题 + 若干条目，浅色取主题灰、深色固定 `#232323`。

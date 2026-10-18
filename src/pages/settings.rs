@@ -9,13 +9,18 @@ use crate::config::{
     WHISPER_DEVICE_KEY, WHISPER_DEVICES, WHISPER_LANGUAGE_KEY, WHISPER_LANGUAGES,
     WHISPER_MODEL_KEY, WHISPER_MODELS,
 };
-use crate::pages::{equal_column_width, field_column, page_body, page_nav, section};
+use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
 use gpui_kit::component::{Size, h_flex, v_flex};
 use gpui_kit::*;
 use gpui_kit_skeuomorph::gradient_select;
 
-const SECTIONS: [&str; 4] = ["外部工具", "Whisper 参数", "AI 模型", "保存"];
+/// 导航条目与右栏四节一一对应，文案是同一套说法。
+const NAV: Nav = Nav::new(
+    "settings-nav",
+    "设置导航",
+    &["外部工具", "Whisper 参数", "AI 模型", "保存"],
+);
 
 impl AppView {
     pub(crate) fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -25,9 +30,7 @@ impl AppView {
         h_flex()
             .size_full()
             .child(page_nav(
-                "settings-nav",
-                "设置导航",
-                &SECTIONS,
+                &NAV,
                 self.settings_sections.selected,
                 self.palette,
                 self.mode.is_dark(),

@@ -8,7 +8,7 @@ use crate::app::{AppView, field_input, field_text};
 use crate::download::{
     self, DownloadAction, DownloadRecord, JobControl, JobOutcome, JobRequest, JobState, JobTask, Phase,
 };
-use crate::pages::{equal_column_width, field_column, page_body, page_nav, section};
+use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Size;
@@ -22,8 +22,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 导航栏里的三节，与右侧标题一一对应。
-const SECTIONS: [&str; 3] = ["下载视频", "总结预览", "下载管理"];
+/// 导航条目与右栏三节一一对应，文案是同一套说法。
+const NAV: Nav = Nav::new(
+    "download-nav",
+    "下载导航",
+    &["下载视频", "总结预览", "下载管理"],
+);
 /// 总结预览的最小高度：与内容为空时的高度一致，内容变多就跟着长高。
 const SUMMARY_MIN_HEIGHT: f32 = 200.;
 /// 下载管理表格的固定高度。
@@ -250,9 +254,7 @@ impl AppView {
         h_flex()
             .size_full()
             .child(page_nav(
-                "download-nav",
-                "下载导航",
-                &SECTIONS,
+                &NAV,
                 self.download_sections.selected,
                 palette,
                 self.mode.is_dark(),
