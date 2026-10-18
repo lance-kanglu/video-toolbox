@@ -13,6 +13,7 @@ mod ai;
 mod app;
 mod config;
 mod download;
+mod logger;
 mod pages;
 mod platform;
 mod probe;
@@ -24,6 +25,13 @@ use gpui_kit::*;
 
 fn main() {
     let config = config::Config::load();
+    // 日志跟着配置目录走，启动的第一条要能在后面的排障里对得上。
+    logger::init(&config.dir);
+    logger::info(format!(
+        "启动 v{} · 配置目录 {}",
+        env!("CARGO_PKG_VERSION"),
+        config.dir.display()
+    ));
     // 系统够格才按非不透明创建；挂不上会由 apply_mica 还原成不透明。
     let background = if platform::mica_supported() {
         WindowBackgroundAppearance::MicaBackdrop
@@ -40,6 +48,14 @@ fn main() {
             gpui_kit::component::set_locale("zh-CN");
 
             let startup = theme::StartupTheme::resolve(cx);
+            logger::info(format!(
+                "主题 {:?} · 系统主题色 {}",
+                startup.mode,
+                startup
+                    .primary
+                    .map(|hex| format!("#{hex:06X}"))
+                    .unwrap_or_else(|| "未取到".to_string())
+            ));
 
             gpui_kit::open_window(
                 WindowOptions {

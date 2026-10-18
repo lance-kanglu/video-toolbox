@@ -76,8 +76,22 @@ pub fn bundled_path(bin_dir: &Path, tool: Tool) -> PathBuf {
     bin_dir.join(name)
 }
 
-/// 自动检测：先看专用环境变量，再按 PATH 搜索。
+/// 自动检测：先看专用环境变量，再按 PATH 搜索。检测结果顺手记进日志。
 pub fn detect(tool: Tool) -> Option<PathBuf> {
+    let found = detect_quietly(tool);
+    // 工具链问题的第一现场：日志里留一行「谁检测到了什么」。
+    crate::logger::info(format!(
+        "检测 {}：{}",
+        tool.label(),
+        found
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "未找到".to_string())
+    ));
+    found
+}
+
+fn detect_quietly(tool: Tool) -> Option<PathBuf> {
     for name in tool.env_vars() {
         if let Some(raw) = std::env::var_os(name)
             && let Some(path) = resolve_env_candidate(tool, &raw)

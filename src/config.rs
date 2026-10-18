@@ -194,10 +194,15 @@ impl Config {
             ai: self.ai.clone(),
         };
         let Ok(text) = serde_json::to_string_pretty(&file) else {
+            crate::logger::error("配置序列化失败，本次修改没有落盘");
             return;
         };
-        if std::fs::create_dir_all(&self.dir).is_ok() {
-            let _ = std::fs::write(self.path(), text);
+        if let Err(error) = std::fs::create_dir_all(&self.dir) {
+            crate::logger::error(format!("无法创建配置目录 {}：{error}", self.dir.display()));
+            return;
+        }
+        if let Err(error) = std::fs::write(self.path(), text) {
+            crate::logger::error(format!("写入 {} 失败：{error}", self.path().display()));
         }
     }
 

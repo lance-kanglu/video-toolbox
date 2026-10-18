@@ -37,6 +37,12 @@ pub fn summarize(config: &AiConfig, transcript: &str) -> Result<String, String> 
         "stream": false,
     });
 
+    crate::logger::info(format!(
+        "请求总结：{} · 模型 {} · 转写 {} 字",
+        config.chat_endpoint(),
+        config.model,
+        transcript.chars().count()
+    ));
     let text = post_chat(config, &body, SUMMARY_TIMEOUT)?;
     let content = extract_content(&text)?.trim().to_string();
     if content.is_empty() {
@@ -70,6 +76,7 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
+                crate::logger::warn(format!("请求 {url} 失败 (第 {} 次)：{error}", attempt + 1));
                 last_error = Some(format!("请求 {url} 失败：{error}"));
                 continue;
             }
@@ -87,8 +94,13 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         let detail = extract_error_message(&text).unwrap_or_else(|| truncate(&text, 300));
         let message = describe_status(status, &detail);
         if status != 429 && status < 500 {
+            crate::logger::error(format!("总结接口返回 {status}：{message}"));
             return Err(message);
         }
+        crate::logger::warn(format!(
+            "总结接口返回 {status} (第 {} 次)，稍后重试",
+            attempt + 1
+        ));
         last_error = Some(message);
     }
 

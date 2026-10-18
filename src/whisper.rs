@@ -83,7 +83,9 @@ impl WhisperService {
             .read_to_string()
             .map_err(|error| format!("读取转写结果失败：{error}"))?;
         if !(200..300).contains(&status) {
-            return Err(describe_failure(status, &text));
+            let message = describe_failure(status, &text);
+            crate::logger::error(format!("Whisper 转写失败 (HTTP {status})：{message}"));
+            return Err(message);
         }
 
         let value: Value = serde_json::from_str(&text)
@@ -136,6 +138,10 @@ impl WhisperService {
 
         // 端口上已经有一份别人启动的服务 (例如用户自己开的)，直接复用。
         if health(config.port) {
+            crate::logger::info(format!(
+                "复用端口 {} 上已有的 Whisper 服务",
+                config.port
+            ));
             *guard = Some(ServerHandle {
                 key,
                 child: None,
@@ -167,6 +173,13 @@ impl WhisperService {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
+        crate::logger::info(format!(
+            "启动 Whisper-Server：模型 {} · 设备 {} · 端口 {} · {}",
+            config.model,
+            config.device,
+            config.port,
+            exe.display()
+        ));
         let mut child = command
             .spawn()
             .map_err(|error| format!("无法启动 Whisper-Server：{error}"))?;
@@ -179,6 +192,10 @@ impl WhisperService {
                 .map_err(|error| format!("无法检查 Whisper 服务状态：{error}"))?
             {
                 let code = status.code().unwrap_or(-1);
+                crate::logger::error(format!(
+                    "Whisper 服务启动失败，退出码 {code} (端口 {} · 模型 {})",
+                    config.port, config.model
+                ));
                 return Err(format!(
                     "Whisper 服务启动失败 (退出码 {code})，请检查端口 {} 是否被占用、模型 {} 是否存在",
                     config.port, config.model
@@ -190,6 +207,11 @@ impl WhisperService {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                crate::logger::error(format!(
+                    "Whisper 服务启动超时 ({} 秒 · 模型 {})",
+                    START_TIMEOUT.as_secs(),
+                    config.model
+                ));
                 return Err(format!(
                     "Whisper 服务启动超时 ({} 秒)，首次使用模型 {} 需要先下载权重",
                     START_TIMEOUT.as_secs(),
@@ -199,6 +221,7 @@ impl WhisperService {
             std::thread::sleep(Duration::from_millis(400));
         }
 
+        crate::logger::info(format!("Whisper 服务就绪 (端口 {})", config.port));
         *guard = Some(ServerHandle {
             key,
             child: Some(child),
@@ -249,6 +272,7 @@ impl ServerHandle {
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
+            crate::logger::info("关闭本进程启动的 Whisper 服务");
             let _ = child.kill();
             let _ = child.wait();
         }
