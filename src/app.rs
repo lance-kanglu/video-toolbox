@@ -189,6 +189,27 @@ fn text_field(
     placeholder: &'static str,
     masked: bool,
 ) -> Entity<DoubleBorderInput> {
+    text_field_inner(cx, window, value, placeholder, masked, false)
+}
+
+/// 右侧带「小叉」清空按钮的单行输入框：有内容时出现，点一下就清空并保持焦点。
+fn cleanable_text_field(
+    cx: &mut Context<AppView>,
+    window: &mut Window,
+    value: &str,
+    placeholder: &'static str,
+) -> Entity<DoubleBorderInput> {
+    text_field_inner(cx, window, value, placeholder, false, true)
+}
+
+fn text_field_inner(
+    cx: &mut Context<AppView>,
+    window: &mut Window,
+    value: &str,
+    placeholder: &'static str,
+    masked: bool,
+    cleanable: bool,
+) -> Entity<DoubleBorderInput> {
     let state = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder(placeholder)
@@ -199,12 +220,14 @@ fn text_field(
         state.update(cx, |state, cx| state.set_value(value, window, cx));
     }
     cx.new(|cx| {
-        let field = DoubleBorderInput::new(state.clone(), window, cx);
-        if masked {
-            field.map_input(|input| input.mask_toggle())
-        } else {
-            field
-        }
+        DoubleBorderInput::new(state.clone(), window, cx).map_input(move |input| {
+            let input = if masked { input.mask_toggle() } else { input };
+            if cleanable {
+                input.cleanable(true)
+            } else {
+                input
+            }
+        })
     })
 }
 
@@ -808,12 +831,11 @@ impl AppView {
             state
         });
         let download_buttons = cx.new(|_| GradientButtonState::new());
-        let download_url = text_field(
+        let download_url = cleanable_text_field(
             cx,
             window,
             "",
             "例如 https://www.bilibili.com/video/BV...",
-            false,
         );
         let download_cookies = text_field(cx, window, "", "可留空", false);
         let download_cookies_browse = {
