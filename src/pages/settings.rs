@@ -64,7 +64,7 @@ impl AppView {
         .child(div().mt(px(8.)).child(tool_field(&self.mediainfo, palette)))
         .child(div().mt(px(8.)).child(tool_field(&self.whisper, palette)))
         .child(div().mt(px(8.)).child(tool_field(&self.ytdlp, palette)))
-        .child(div().mt(px(8.)).child(tool_field(&self.deno, palette)))
+        .child(div().mt(px(8.)).child(tool_field(&self.node, palette)))
         .into_any_element()
     }
 

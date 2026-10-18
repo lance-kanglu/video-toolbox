@@ -515,7 +515,7 @@ pub(crate) struct AppView {
     pub(crate) mediainfo: ToolField,
     pub(crate) whisper: ToolField,
     pub(crate) ytdlp: ToolField,
-    pub(crate) deno: ToolField,
+    pub(crate) node: ToolField,
 
     // —— 下载页 ——
     pub(crate) download_url: Entity<DoubleBorderInput>,
@@ -679,9 +679,9 @@ impl AppView {
             window,
             cx,
         );
-        let deno = ToolField::new(
-            Tool::Deno,
-            config.deno.as_deref(),
+        let node = ToolField::new(
+            Tool::Node,
+            config.node.as_deref(),
             weak.clone(),
             &bin_dir,
             window,
@@ -1110,7 +1110,7 @@ impl AppView {
             (Tool::Mediainfo, mediainfo.input(cx)),
             (Tool::Whisper, whisper.input(cx)),
             (Tool::Ytdlp, ytdlp.input(cx)),
-            (Tool::Deno, deno.input(cx)),
+            (Tool::Node, node.input(cx)),
         ] {
             subscriptions.push(cx.subscribe(
                 &input,
@@ -1232,7 +1232,7 @@ impl AppView {
             mediainfo,
             whisper,
             ytdlp,
-            deno,
+            node,
             download_url,
             download_cookies,
             download_cookies_browse,
@@ -1488,7 +1488,7 @@ impl AppView {
             Tool::Mediainfo => &self.mediainfo,
             Tool::Whisper => &self.whisper,
             Tool::Ytdlp => &self.ytdlp,
-            Tool::Deno => &self.deno,
+            Tool::Node => &self.node,
         }
     }
 
@@ -1499,7 +1499,7 @@ impl AppView {
             Tool::Mediainfo => &mut self.mediainfo,
             Tool::Whisper => &mut self.whisper,
             Tool::Ytdlp => &mut self.ytdlp,
-            Tool::Deno => &mut self.deno,
+            Tool::Node => &mut self.node,
         }
     }
 
@@ -1536,7 +1536,7 @@ impl AppView {
             Tool::Mediainfo => self.config.mediainfo = stored,
             Tool::Whisper => self.config.whisper_server = stored,
             Tool::Ytdlp => self.config.ytdlp = stored,
-            Tool::Deno => self.config.deno = stored,
+            Tool::Node => self.config.node = stored,
         }
         self.config.save();
 
@@ -1568,7 +1568,7 @@ impl AppView {
             Tool::Mediainfo => self.config.mediainfo = None,
             Tool::Whisper => self.config.whisper_server = None,
             Tool::Ytdlp => self.config.ytdlp = None,
-            Tool::Deno => self.config.deno = None,
+            Tool::Node => self.config.node = None,
         }
         self.config.save();
         self.write_tool_text(tool, text, window, cx);
@@ -1622,7 +1622,7 @@ impl AppView {
             Tool::Mediainfo => self.config.mediainfo = Some(text.clone()),
             Tool::Whisper => self.config.whisper_server = Some(text.clone()),
             Tool::Ytdlp => self.config.ytdlp = Some(text.clone()),
-            Tool::Deno => self.config.deno = Some(text.clone()),
+            Tool::Node => self.config.node = Some(text.clone()),
         }
         self.config.save();
         self.write_tool_text(tool, text.clone(), window, cx);

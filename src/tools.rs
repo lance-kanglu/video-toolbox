@@ -17,7 +17,7 @@ pub enum Tool {
     /// 下载元数据与抓流；yt-dlp crate 缺它时会自己下载。
     Ytdlp,
     /// yt-dlp 解 YouTube 签名时用的 JS 运行时；解析出来的路径会随 `--js-runtimes` 交给它。
-    Deno,
+    Node,
 }
 
 impl Tool {
@@ -28,7 +28,7 @@ impl Tool {
             Tool::Mediainfo => "MediaInfo",
             Tool::Whisper => "Whisper-Server",
             Tool::Ytdlp => "yt-dlp",
-            Tool::Deno => "Deno",
+            Tool::Node => "Node.js",
         }
     }
 
@@ -39,7 +39,7 @@ impl Tool {
             Tool::Mediainfo => "mediainfo",
             Tool::Whisper => "Whisper-Server",
             Tool::Ytdlp => "yt-dlp",
-            Tool::Deno => "deno",
+            Tool::Node => "node",
         }
     }
 
@@ -51,7 +51,7 @@ impl Tool {
             Tool::Mediainfo => &["MEDIAINFO", "MEDIAINFO_PATH"],
             Tool::Whisper => &["WHISPER_SERVER", "WHISPER_SERVER_PATH"],
             Tool::Ytdlp => &["YT_DLP", "YT_DLP_PATH", "YTDLP"],
-            Tool::Deno => &["DENO", "DENO_PATH"],
+            Tool::Node => &["NODE", "NODE_HOME"],
         }
     }
 
@@ -62,7 +62,7 @@ impl Tool {
             Tool::Mediainfo => "未检测到 MediaInfo",
             Tool::Whisper => "未检测到 Whisper-Server",
             Tool::Ytdlp => "未检测到 yt-dlp，下载时会自动获取",
-            Tool::Deno => "未检测到 Deno，下载的 YouTube 功能将不完整",
+            Tool::Node => "未检测到 Node.js，YouTube 的部分格式将取不到",
         }
     }
 }

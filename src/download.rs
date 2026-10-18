@@ -177,8 +177,8 @@ pub struct JobRequest {
     /// 设置里解析出来的 FFmpeg / yt-dlp；两个都为 `None` 时才去下载。
     pub ffmpeg: Option<PathBuf>,
     pub ytdlp: Option<PathBuf>,
-    /// 设置里解析出来的 Deno；有就通过 `--js-runtimes` 交给 yt-dlp。
-    pub deno: Option<PathBuf>,
+    /// 设置里解析出来的 Node.js；有就通过 `--js-runtimes` 交给 yt-dlp。
+    pub node: Option<PathBuf>,
     pub whisper_exe: PathBuf,
     pub whisper: WhisperConfig,
     pub ai: AiConfig,
@@ -419,7 +419,7 @@ async fn redownload(
         .as_deref()
         .map(Path::new)
         .filter(|path| path.is_file());
-    let video = fetch_video(&ytdlp, &record.url, cookies, request.deno.as_deref()).await?;
+    let video = fetch_video(&ytdlp, &record.url, cookies, request.node.as_deref()).await?;
     check(control)?;
 
     let folder = record.folder.clone();
@@ -550,7 +550,7 @@ async fn download_with(
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
     set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
-    let video = fetch_video(ytdlp, url, cookies, request.deno.as_deref()).await?;
+    let video = fetch_video(ytdlp, url, cookies, request.node.as_deref()).await?;
     check(control)?;
 
     record.title = clean_title(&video.title, &video.id);
@@ -825,15 +825,23 @@ async fn download_stream(
     Err(RunError::Failed(format!("下载失败：{last_error}")))
 }
 
-/// Deno 路径转成 yt-dlp 的 `--js-runtimes=deno:<路径>` 参数。
+/// Node.js 路径转成 yt-dlp 的 JS 运行时参数。
+///
+/// `--no-js-runtimes` 必须排在 `--js-runtimes` 前面：yt-dlp 默认启用 deno，而 deno 的
+/// 优先级高于 node，不清空默认值的话，机器上一旦装了 deno，用户指定的 Node.js 就永远
+/// 轮不到 (实测 `--js-runtimes=node:<路径>` 单独传时 verbose 里仍是 `deno-x.y.z`)。
 ///
 /// 只挂在 [`fetch_video`] 上：取元数据这一步要过 YouTube 的 JS 挑战，而实际下载走的
-/// 是 HTTP 直取，crate 的 `Downloader` 不会再起 yt-dlp。路径不存在就返回 `None`：
-/// 宁可不传，让 yt-dlp 按自己的 PATH 找。
-fn js_runtimes_arg(deno: Option<&Path>) -> Option<String> {
-    let deno = deno?;
-    deno.is_file()
-        .then(|| format!("--js-runtimes=deno:{}", deno.display()))
+/// 是 HTTP 直取，crate 的 `Downloader` 不会再起 yt-dlp。路径不存在就返回空：宁可不传，
+/// 让 yt-dlp 按自己的默认行为找运行时。
+fn js_runtime_args(node: Option<&Path>) -> Vec<String> {
+    let Some(node) = node.filter(|path| path.is_file()) else {
+        return Vec::new();
+    };
+    vec![
+        "--no-js-runtimes".to_string(),
+        format!("--js-runtimes=node:{}", node.display()),
+    ]
 }
 
 /// 自己跑一次 `yt-dlp --dump-single-json` 取元数据，再反序列化成 crate 的 [`Video`]。
@@ -845,7 +853,7 @@ async fn fetch_video(
     ytdlp: &Path,
     url: &str,
     cookies: Option<&Path>,
-    deno: Option<&Path>,
+    node: Option<&Path>,
 ) -> Result<yt_dlp::model::Video, String> {
     use std::process::Stdio;
 
@@ -854,9 +862,7 @@ async fn fetch_video(
     if let Some(cookies) = cookies {
         command.arg(format!("--cookies={}", cookies.display()));
     }
-    if let Some(arg) = js_runtimes_arg(deno) {
-        command.arg(arg);
-    }
+    command.args(js_runtime_args(node));
     command
         .arg(url)
         .stdin(Stdio::null())
@@ -1185,19 +1191,23 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadAction, clean_title, js_runtimes_arg, load_records, save_records};
+    use super::{DownloadAction, clean_title, js_runtime_args, load_records, save_records};
 
     #[test]
-    fn js_runtimes_is_only_passed_for_an_existing_deno() {
-        let dir = std::env::temp_dir().join("video-toolbox-js-runtimes");
+    fn js_runtime_is_only_passed_for_an_existing_node() {
+        let dir = std::env::temp_dir().join("video-toolbox-js-runtime");
         std::fs::create_dir_all(&dir).unwrap();
-        let deno = dir.join("deno.exe");
-        std::fs::write(&deno, b"").unwrap();
+        let node = dir.join("node.exe");
+        std::fs::write(&node, b"").unwrap();
 
-        let expected = format!("--js-runtimes=deno:{}", deno.display());
-        assert_eq!(js_runtimes_arg(Some(&deno)), Some(expected));
-        assert_eq!(js_runtimes_arg(Some(&dir.join("missing.exe"))), None);
-        assert_eq!(js_runtimes_arg(None), None);
+        // 顺序不能换：先清空 yt-dlp 默认启用的 deno，再挂上 node。
+        let expected = vec![
+            "--no-js-runtimes".to_string(),
+            format!("--js-runtimes=node:{}", node.display()),
+        ];
+        assert_eq!(js_runtime_args(Some(&node)), expected);
+        assert!(js_runtime_args(Some(&dir.join("missing.exe"))).is_empty());
+        assert!(js_runtime_args(None).is_empty());
     }
 
     #[test]
@@ -1318,7 +1328,7 @@ mod tests {
             bin_dir: dir.join("bin"),
             ffmpeg: None,
             ytdlp: None,
-            deno: crate::tools::detect(crate::tools::Tool::Deno),
+            node: crate::tools::detect(crate::tools::Tool::Node),
             whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
                 .unwrap_or_else(|| std::path::PathBuf::from("unused.exe")),
             whisper: crate::config::WhisperConfig::default(),
@@ -1359,7 +1369,7 @@ mod tests {
             bin_dir: dir.join("bin"),
             ffmpeg: None,
             ytdlp: None,
-            deno: crate::tools::detect(crate::tools::Tool::Deno),
+            node: crate::tools::detect(crate::tools::Tool::Node),
             whisper_exe: std::path::PathBuf::from("unused.exe"),
             whisper: crate::config::WhisperConfig::default(),
             ai: crate::config::AiConfig::default(),

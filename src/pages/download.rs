@@ -531,7 +531,7 @@ impl AppView {
             bin_dir: self.config.bin_dir(),
             ffmpeg: self.ffmpeg.resolved.clone(),
             ytdlp: self.ytdlp.resolved.clone(),
-            deno: self.deno.resolved.clone(),
+            node: self.node.resolved.clone(),
             whisper_exe,
             whisper: self.config.whisper.clone(),
             ai: self.config.ai.clone(),

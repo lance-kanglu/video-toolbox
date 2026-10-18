@@ -130,8 +130,8 @@ pub struct Config {
     pub mediainfo: Option<String>,
     pub whisper_server: Option<String>,
     pub ytdlp: Option<String>,
-    /// yt-dlp 解 YouTube 用的 JS 运行时；只能自动检测，`None` 表示没填。
-    pub deno: Option<String>,
+    /// yt-dlp 解 YouTube 用的 JS 运行时 (Node.js)；`None` 表示跟随自动检测。
+    pub node: Option<String>,
     /// 下载根目录；`None` 表示用 [`Self::downloads_dir`] 的默认值。
     pub downloads_dir: Option<String>,
     /// 转换输出的默认根目录；`None` 表示与下载保存目录的默认值一致。
@@ -200,7 +200,7 @@ impl Config {
             mediainfo: self.mediainfo.clone(),
             whisper_server: self.whisper_server.clone(),
             ytdlp: self.ytdlp.clone(),
-            deno: self.deno.clone(),
+            node: self.node.clone(),
             downloads_dir: self.downloads_dir.clone(),
             convert_dir: self.convert_dir.clone(),
             whisper: self.whisper.clone(),
@@ -225,7 +225,7 @@ impl Config {
         self.mediainfo = file.mediainfo;
         self.whisper_server = file.whisper_server;
         self.ytdlp = file.ytdlp;
-        self.deno = file.deno;
+        self.node = file.node;
         self.downloads_dir = file.downloads_dir;
         self.convert_dir = file.convert_dir;
         self.whisper = file.whisper;
@@ -242,7 +242,7 @@ impl Default for Config {
             mediainfo: None,
             whisper_server: None,
             ytdlp: None,
-            deno: None,
+            node: None,
             downloads_dir: None,
             convert_dir: None,
             whisper: WhisperConfig::default(),
@@ -260,7 +260,7 @@ struct ConfigFile {
     mediainfo: Option<String>,
     whisper_server: Option<String>,
     ytdlp: Option<String>,
-    deno: Option<String>,
+    node: Option<String>,
     downloads_dir: Option<String>,
     convert_dir: Option<String>,
     whisper: WhisperConfig,
@@ -297,8 +297,8 @@ impl ConfigFile {
         {
             file.ytdlp = normalize_optional(text);
         }
-        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "deno")) {
-            file.deno = normalize_optional(text);
+        if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "node")) {
+            file.node = normalize_optional(text);
         }
         if let Ok(Some(text)) =
             serde_json::from_value::<Option<String>>(value_of(&value, "downloads_dir"))
