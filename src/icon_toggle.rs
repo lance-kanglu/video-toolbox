@@ -55,14 +55,14 @@ impl IconToggle {
         )
     }
 
-    /// 左侧导航栏折叠开关：图标 `square` / `panel-left`。
+    /// 左侧导航栏折叠开关：图标 `panel-left-dashed` / `panel-left`。
     pub fn nav(
         collapsed: bool,
         on_toggle: impl Fn(bool, &mut Window, &mut App) -> bool + 'static,
     ) -> Self {
         Self::new(
             collapsed,
-            (IconName::Square, IconName::PanelLeft),
+            (IconName::PanelLeftDashed, IconName::PanelLeft),
             ("隐藏左侧导航栏", "显示左侧导航栏"),
             on_toggle,
         )
