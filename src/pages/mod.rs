@@ -26,6 +26,8 @@ pub(crate) const CONTENT_PAD_RIGHT: f32 = 16.;
 /// 内容区上下内边距：两页一致，右栏第一节标题与导航标题的上缘同高。
 pub(crate) const CONTENT_PAD_Y: f32 = 16.;
 
+/// 相邻两节之间的留白：两页共用同一口径，由 `page_body` 统一施加。
+pub(crate) const SECTION_GAP: f32 = 20.;
 /// 一节内部：标题、说明与各个内容块之间的留白。
 pub(crate) const SECTION_ITEM_GAP: f32 = 6.;
 /// 等分一行的控件最窄宽度。
@@ -112,7 +114,6 @@ impl SectionScroll {
 pub(crate) fn page_body(
     id: &'static str,
     sections: &SectionScroll,
-    gap: f32,
     children: impl IntoIterator<Item = AnyElement>,
 ) -> AnyElement {
     v_flex()
@@ -125,7 +126,7 @@ pub(crate) fn page_body(
         .pl(px(CONTENT_PAD_LEFT))
         .pr(px(CONTENT_PAD_RIGHT))
         .py(px(CONTENT_PAD_Y))
-        .gap(px(gap))
+        .gap(px(SECTION_GAP))
         .children(children)
         .into_any_element()
 }

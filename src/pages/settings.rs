@@ -15,9 +15,6 @@ use gpui_kit::component::{Size, h_flex, v_flex};
 use gpui_kit::*;
 use gpui_kit_skeuomorph::gradient_select;
 
-/// 相邻两节之间的留白。
-const SECTION_GAP: f32 = 24.;
-
 const SECTIONS: [&str; 4] = ["外部工具", "Whisper 参数", "AI 模型", "保存"];
 
 impl AppView {
@@ -40,7 +37,6 @@ impl AppView {
             .child(page_body(
                 "settings-body",
                 &self.settings_sections,
-                SECTION_GAP,
                 [
                     self.tools_section(),
                     self.whisper_section(select_width, cx),

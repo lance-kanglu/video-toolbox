@@ -24,8 +24,6 @@ use std::time::Duration;
 
 /// 导航栏里的三节，与右侧标题一一对应。
 const SECTIONS: [&str; 3] = ["下载视频", "总结预览", "下载管理"];
-/// 相邻两节之间的留白。
-const SECTION_GAP: f32 = 6.;
 /// 总结预览的最小高度：与内容为空时的高度一致，内容变多就跟着长高。
 const SUMMARY_MIN_HEIGHT: f32 = 200.;
 /// 下载管理表格的固定高度。
@@ -264,7 +262,6 @@ impl AppView {
             .child(page_body(
                 "download-page",
                 &self.download_sections,
-                SECTION_GAP,
                 [
                     self.form_section(palette, action),
                     self.summary_section(palette, cx),
