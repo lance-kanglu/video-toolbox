@@ -455,19 +455,28 @@ impl TableDelegate for EntriesTable {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        if self.entries.get(row_ix).is_none() {
+        let Some(entry) = self.entries.get(row_ix) else {
             return menu;
-        }
+        };
+        let path = entry.path.clone();
         let view = self.view.clone();
         let view_for_delete = self.view.clone();
         // 删除是不可逆操作：用主题的语义色 (danger) 标出来，菜单项本身不带图标。
         let danger = cx.theme().danger;
 
         menu.item(
+            PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
+                // 定位到这一行的源文件：资源管理器打开它所在的目录并选中它。
+                cx.reveal_path(&path);
+            }),
+        )
+        .item(
             PopupMenuItem::new("复制信息标签").on_click(move |_, _, cx| {
                 view.update(cx, |this, cx| this.copy_entry(row_ix, cx)).ok();
             }),
         )
+        // 删除项单独隔开，避免和上面的普通操作挨在一起被误点。
+        .separator()
         .item(
             PopupMenuItem::element(move |_, _| div().text_color(danger).child("删除条目"))
                 .on_click(move |_, _, cx| {

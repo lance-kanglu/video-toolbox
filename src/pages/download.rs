@@ -12,7 +12,7 @@ use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, s
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Size;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -231,7 +231,7 @@ impl TableDelegate for DownloadsTable {
         let danger = cx.theme().danger;
         let folder = record.folder.clone();
         let mut menu = menu.item(
-            PopupMenuItem::new("打开文件夹").on_click(move |_, _, cx| {
+            PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
                 cx.reveal_path(&folder);
             }),
         );
@@ -253,7 +253,8 @@ impl TableDelegate for DownloadsTable {
             }));
         }
 
-        menu.item(
+        // 删除项单独隔开，避免和上面的普通操作挨在一起被误点。
+        menu.separator().item(
             PopupMenuItem::element(move |_, _| div().text_color(danger).child("移除记录"))
                 .on_click(move |_, _, cx| {
                     view.update(cx, |this, cx| this.remove_download(row_ix, cx))
@@ -420,8 +421,36 @@ impl AppView {
                             .text_color(palette.muted.opacity(0.6)),
                     )
             })
-            .when(!empty, |this| this.child(summary_text_view(markdown, cx)))
+            .when(!empty, |this| {
+                // 有内容时才挂右键菜单：空态没有可重置的东西。
+                let view = cx.entity().downgrade();
+                this.child(
+                    div()
+                        .id("summary-preview")
+                        .w_full()
+                        .context_menu(move |menu, _, _| {
+                            // 菜单每次重绘都重建，闭包要能反复调用，所以在这里再克隆一次。
+                            let view = view.clone();
+                            menu.item(PopupMenuItem::new("重置预览").on_click(
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| this.reset_summary_preview(cx))
+                                        .ok();
+                                },
+                            ))
+                        })
+                        .child(summary_text_view(markdown, cx)),
+                )
+            })
             .into_any_element()
+    }
+
+    /// 「重置预览」：把预览区恢复成空态，磁盘上的 `summary.md` 不动。
+    pub(crate) fn reset_summary_preview(&mut self, cx: &mut Context<Self>) {
+        if self.download_summary.is_empty() {
+            return;
+        }
+        self.download_summary = SharedString::default();
+        self.set_status("已重置总结预览", cx);
     }
 
     /// 按当前表单起一次下载。

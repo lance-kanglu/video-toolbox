@@ -21,6 +21,8 @@ pub struct Tools {
 /// 一行详情：界面直接显示这些字符串，信息标签也在这里算好。
 #[derive(Clone, Debug)]
 pub struct MediaEntry {
+    /// 来源文件的完整路径：右键「打开目录」要用它定位。
+    pub path: PathBuf,
     pub file_name: String,
     pub container: String,
     pub video_codec: String,
@@ -331,6 +333,7 @@ fn build_entry(path: &Path, info: MediaInfo) -> Result<MediaEntry, String> {
         .unwrap_or_else(|| "—".to_string());
 
     Ok(MediaEntry {
+        path: path.to_path_buf(),
         file_name,
         container: if info.container.is_empty() {
             "—".to_string()
@@ -618,6 +621,8 @@ mod tests {
         assert_eq!(built.resolution, "1920×1080 10bit");
         assert_eq!(built.audio_meta, "48 kHz · 640 kb/s");
         assert_eq!(built.file_name, "a.mkv");
+        // 右键「打开目录」要靠这个完整路径定位到源文件。
+        assert_eq!(built.path, std::path::Path::new(r"C:\videos\a.mkv"));
     }
 
     #[test]
