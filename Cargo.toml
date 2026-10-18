@@ -2,7 +2,7 @@
 name = "video-toolbox"
 version = "0.1.0"
 edition = "2024"
-description = "视频工具箱：拖入视频即可分析容器、编码与音轨信息"
+description = "视频工具箱：拖入视频即可分析、转换，填链接即可下载、转写与总结"
 
 [dependencies]
 # 下载记录的时间戳。

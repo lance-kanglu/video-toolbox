@@ -18,7 +18,10 @@ fn main() {
     resource
         .set_icon("icon.ico")
         // 资源管理器「属性 → 详细信息」里那几行：默认取 Cargo.toml，这里换成中文的。
-        .set("FileDescription", "视频工具箱：拖入视频即可分析，填链接即可下载、转写与总结")
+        .set(
+            "FileDescription",
+            "视频工具箱：拖入视频即可分析、转换，填链接即可下载、转写与总结",
+        )
         .set("ProductName", "视频工具箱")
         .set("OriginalFilename", "video-toolbox.exe");
     resource.compile().unwrap_or_else(|error| {
