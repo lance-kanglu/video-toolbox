@@ -10,7 +10,7 @@ use crate::convert::{
 };
 use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, h_flex, v_flex};
 use gpui_kit::*;
@@ -207,10 +207,8 @@ impl TableDelegate for ConvertTable {
             .size_full()
             .items_center()
             .justify_center()
-            .gap(px(8.))
             .text_color(cx.theme().muted_foreground.opacity(0.6))
             .child(Icon::new(IconName::Inbox).size_12())
-            .child(div().text_sm().child("请将视频拖动到这里"))
     }
 }
 
@@ -325,6 +323,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let column_width = equal_column_width(window, 3, 12.);
+        let disabled = self.convert_running;
         let spec = convert::preset(self.convert_preset);
         let preset = gradient_select(
             &self.convert_buttons,
@@ -334,7 +333,7 @@ impl AppView {
             "选择预设",
             column_width,
             Size::Medium,
-            false,
+            disabled,
             cx,
         );
         let speed = gradient_select(
@@ -345,7 +344,7 @@ impl AppView {
             "选择编码速度",
             column_width,
             Size::Medium,
-            false,
+            disabled,
             cx,
         );
         let pix_fmt = gradient_select(
@@ -356,7 +355,7 @@ impl AppView {
             "选择像素格式",
             column_width,
             Size::Medium,
-            false,
+            disabled,
             cx,
         );
         let audio = gradient_select(
@@ -367,7 +366,7 @@ impl AppView {
             "选择音频处理",
             column_width,
             Size::Medium,
-            false,
+            disabled,
             cx,
         );
 
@@ -403,12 +402,28 @@ impl AppView {
         .into_any_element()
     }
 
-    /// 第三节：输出目录、开始与中止。
+    /// 第三节：输出目录、开始 / 暂停 / 中止。
     fn convert_output_section(&self, palette: Palette) -> AnyElement {
         let browse = if self.convert_source_mode {
             self.convert_browse_disabled.clone()
         } else {
             self.convert_browse.clone()
+        };
+        let running = self.convert_running;
+        let start = if running {
+            self.convert_start_disabled.clone()
+        } else {
+            self.convert_start.clone()
+        };
+        let pause = if running {
+            self.convert_pause.clone()
+        } else {
+            self.convert_pause_disabled.clone()
+        };
+        let abort = if running {
+            self.convert_abort.clone()
+        } else {
+            self.convert_abort_disabled.clone()
         };
         section("输出选项", "仅支持输出到文件夹", palette)
             .child(
@@ -436,8 +451,14 @@ impl AppView {
                     .items_center()
                     .justify_between()
                     .mt(px(12.))
-                    .child(self.convert_start.clone())
-                    .child(self.convert_abort.clone()),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(start)
+                            .child(pause),
+                    )
+                    .child(abort),
             )
             .into_any_element()
     }
@@ -448,15 +469,40 @@ impl AppView {
     fn convert_echo_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let empty = self.convert_echo.is_empty();
+        let running = self.convert_running;
+        let weak = cx.entity().downgrade();
         section("命令回显", "实时显示外部程序运行情况", palette)
             .child(
                 div()
+                    .id("convert-echo")
                     .w_full()
                     .mt(px(6.))
                     .rounded(palette.radius)
                     .border_1()
                     .border_color(palette.border)
                     .overflow_hidden()
+                    .context_menu(move |menu, _, _| {
+                        let scroll_view = weak.clone();
+                        let reset_view = weak.clone();
+                        let menu = menu.item(
+                            PopupMenuItem::new("滚动到底").on_click(move |_, _, cx| {
+                                scroll_view
+                                    .update(cx, |this, cx| this.scroll_convert_to_bottom(cx))
+                                    .ok();
+                            }),
+                        );
+                        if running {
+                            menu
+                        } else {
+                            menu.item(PopupMenuItem::new("重置回显").on_click(
+                                move |_, _, cx| {
+                                    reset_view
+                                        .update(cx, |this, cx| this.reset_convert_echo(cx))
+                                        .ok();
+                                },
+                            ))
+                        }
+                    })
                     .child(
                         div()
                             .w_full()
@@ -472,6 +518,22 @@ impl AppView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 「滚动到底」：把整个右栏滚动容器的位置移到最底部。
+    pub(crate) fn scroll_convert_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.convert_sections.handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 「重置回显」：把回显内容恢复成初始的空态；转换进行中不允许。
+    pub(crate) fn reset_convert_echo(&mut self, cx: &mut Context<Self>) {
+        if self.convert_running {
+            return;
+        }
+        self.convert_echo = SharedString::default();
+        self.convert_echo_revision = 0;
+        self.set_status("已重置命令回显", cx);
     }
 
     /// 拖入视频：每个文件一个后台探测任务，回到前台再建表格行。
@@ -636,6 +698,10 @@ impl AppView {
     /// 观察者回调没有 `Window`，所以 CRF 输入框的写入放到一次 `update_in` 里；
     /// 速度与像素格式是共享下拉菜单状态，直接改即可。
     pub(crate) fn sync_convert_preset(&mut self, cx: &mut Context<Self>) {
+        // 转换期间预设控件是禁用的，状态不应再被改动；这里兜底防一次意外重置。
+        if self.convert_running {
+            return;
+        }
         let selected = self
             .convert_selects
             .read(cx)
@@ -873,6 +939,19 @@ impl AppView {
         let mut jobs = Vec::new();
         for row in rows {
             let output = convert::output_path(&row.path, output_dir.as_deref());
+            let output_ready = output
+                .metadata()
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false);
+            let status = row
+                .state
+                .lock()
+                .map(|state| state.status)
+                .unwrap_or_default();
+            // 暂停后再次点「开始」：已经完成的文件不要退回等待，也不要重跑。
+            if status == ConvertStatus::Done && output_ready {
+                continue;
+            }
             let subtitle = row
                 .subtitle_select
                 .read(cx)
@@ -887,7 +966,7 @@ impl AppView {
                 });
                 continue;
             }
-            if output.exists() {
+            if output_ready {
                 set_convert_row(&row.state, |state| {
                     state.status = ConvertStatus::Skipped;
                     state.error.clear();
@@ -928,29 +1007,39 @@ impl AppView {
 
         let state = Arc::new(Mutex::new(BatchState::default()));
         let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
         self.convert_job_counter += 1;
         let job_id = self.convert_job_counter;
         self.convert_active_job = Some(job_id);
         self.convert_cancel = Some(cancel.clone());
+        self.convert_pause_signal = Some(pause.clone());
         self.convert_running = true;
+        self.set_convert_preset_enabled(false, cx);
         self.convert_echo = SharedString::default();
         self.convert_echo_revision = 0;
         self.convert_row_revision = 0;
         let total = jobs.len();
         self.set_status(format!("开始转换 {total} 个文件…"), cx);
 
-        convert::spawn_batch(ffmpeg, params, jobs, state.clone(), cancel);
+        convert::spawn_batch(ffmpeg, params, jobs, state.clone(), cancel, pause);
 
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let snapshot = {
                     let Ok(guard) = state.lock() else { break };
-                    (guard.finished, guard.echo.clone(), guard.echo_revision)
+                    (
+                        guard.finished,
+                        guard.paused,
+                        guard.echo.clone(),
+                        guard.echo_revision,
+                    )
                 };
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        this.apply_convert_snapshot(job_id, snapshot.0, snapshot.1, snapshot.2, cx)
+                        this.apply_convert_snapshot(
+                            job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
+                        )
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -966,6 +1055,7 @@ impl AppView {
         &mut self,
         job_id: u64,
         finished: bool,
+        paused: bool,
         echo: String,
         echo_revision: u64,
         cx: &mut Context<Self>,
@@ -999,9 +1089,13 @@ impl AppView {
         if finished {
             self.convert_running = false;
             self.convert_cancel = None;
+            self.convert_pause_signal = None;
             self.convert_active_job = None;
-            let (done, failed, cancelled) = self.convert_counts(cx);
-            let message = if cancelled > 0 {
+            self.set_convert_preset_enabled(true, cx);
+            let (done, failed, cancelled, pending) = self.convert_counts(cx);
+            let message = if paused {
+                format!("转换已暂停：完成 {done} 个，失败 {failed} 个，剩余 {pending} 个等待继续")
+            } else if cancelled > 0 {
                 format!("转换已中止：完成 {done} 个，失败 {failed} 个，中止 {cancelled} 个")
             } else {
                 format!("转换完成：成功 {done} 个，失败 {failed} 个")
@@ -1012,11 +1106,12 @@ impl AppView {
         true
     }
 
-    /// 统计表格里各种终态的数量。
-    fn convert_counts(&self, cx: &App) -> (usize, usize, usize) {
+    /// 统计表格里各种状态的数量。
+    fn convert_counts(&self, cx: &App) -> (usize, usize, usize, usize) {
         let mut done = 0;
         let mut failed = 0;
         let mut cancelled = 0;
+        let mut pending = 0;
         for row in self.convert_table.read(cx).delegate().rows() {
             let Ok(state) = row.state.lock() else {
                 continue;
@@ -1025,10 +1120,32 @@ impl AppView {
                 ConvertStatus::Done => done += 1,
                 ConvertStatus::Failed => failed += 1,
                 ConvertStatus::Cancelled => cancelled += 1,
-                _ => {}
+                ConvertStatus::Pending => pending += 1,
+                ConvertStatus::Running | ConvertStatus::Skipped => {}
             }
         }
-        (done, failed, cancelled)
+        (done, failed, cancelled, pending)
+    }
+
+    /// 暂停：当前文件继续跑完，后台线程在下一个文件边界处停下。
+    pub(crate) fn pause_convert(&mut self, cx: &mut Context<Self>) {
+        if !self.convert_running {
+            self.set_status("当前没有正在进行的转换", cx);
+            return;
+        }
+        if let Some(pause) = &self.convert_pause_signal {
+            pause.store(true, Ordering::SeqCst);
+        }
+        self.set_status("正在完成当前文件，之后暂停…", cx);
+    }
+
+    /// 转换期间禁用预设区，结束后恢复；下拉菜单在渲染时按状态禁用，
+    /// 两个输入框由这里切换禁用态。
+    fn set_convert_preset_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.convert_crf
+            .update(cx, |field, cx| field.set_disabled(!enabled, cx));
+        self.convert_audio_bitrate
+            .update(cx, |field, cx| field.set_disabled(!enabled, cx));
     }
 
     /// 中止当前批次：后台线程在下一次检查点杀掉子进程。

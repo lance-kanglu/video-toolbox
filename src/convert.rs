@@ -248,6 +248,8 @@ impl RowState {
 pub struct BatchState {
     pub echo: String,
     pub echo_revision: u64,
+    /// 用户点了「暂停」：当前文件跑完后停下，剩余文件保持等待。
+    pub paused: bool,
     pub finished: bool,
 }
 
@@ -461,15 +463,18 @@ pub fn spawn_batch(
     jobs: Vec<ConvertJob>,
     state: Arc<Mutex<BatchState>>,
     cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
 ) {
-    crate::logger::info(format!("转换开始：{} 个文件", jobs.len()));
+    let total = jobs.len();
+    crate::logger::info(format!("转换开始：{total} 个文件"));
     std::thread::spawn(move || {
-        push_echo(&state, format!("开始批量转换，共 {} 个文件", jobs.len()));
+        push_echo(&state, format!("开始批量转换，共 {total} 个文件"));
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut done = 0usize;
             let mut failed = 0usize;
             let mut cancelled = 0usize;
+            let mut processed = 0usize;
             for job in jobs {
                 if cancel.load(Ordering::SeqCst) {
                     set_row(&job.row, |row| {
@@ -479,7 +484,12 @@ pub fn spawn_batch(
                         row.revision += 1;
                     });
                     cancelled += 1;
+                    processed += 1;
                     continue;
+                }
+                // 暂停只在两个文件的边界上生效：当前文件已经跑完，才轮到它。
+                if pause.load(Ordering::SeqCst) {
+                    break;
                 }
                 match run_job(&ffmpeg, &params, job, &state, &cancel) {
                     ConvertStatus::Done => done += 1,
@@ -487,37 +497,47 @@ pub fn spawn_batch(
                     ConvertStatus::Cancelled => cancelled += 1,
                     _ => {}
                 }
+                processed += 1;
+                if pause.load(Ordering::SeqCst) {
+                    break;
+                }
             }
-            (done, failed, cancelled)
+            (done, failed, cancelled, processed)
         }));
 
-        match result {
-            Ok((done, failed, cancelled)) => {
-                if cancelled > 0 {
-                    push_echo(
-                        &state,
-                        format!(
-                            "批量转换已中止：完成 {done} 个，失败 {failed} 个，中止 {cancelled} 个"
-                        ),
+        let (paused, summary) = match result {
+            Ok((done, failed, cancelled, processed)) => {
+                let paused = pause.load(Ordering::SeqCst)
+                    && !cancel.load(Ordering::SeqCst)
+                    && processed < total;
+                if paused {
+                    let remaining = total.saturating_sub(processed);
+                    let summary = format!(
+                        "批量转换已暂停：完成 {done} 个，失败 {failed} 个，剩余 {remaining} 个等待继续"
                     );
-                    crate::logger::warn(format!(
-                        "转换已中止：完成 {done} 个，失败 {failed} 个，中止 {cancelled} 个"
-                    ));
+                    crate::logger::warn(&summary);
+                    (true, summary)
+                } else if cancelled > 0 {
+                    let summary = format!(
+                        "批量转换已中止：完成 {done} 个，失败 {failed} 个，中止 {cancelled} 个"
+                    );
+                    crate::logger::warn(&summary);
+                    (false, summary)
                 } else {
-                    push_echo(
-                        &state,
-                        format!("批量转换结束：成功 {done} 个，失败 {failed} 个"),
-                    );
-                    crate::logger::info(format!("转换结束：成功 {done} 个，失败 {failed} 个"));
+                    let summary = format!("批量转换结束：成功 {done} 个，失败 {failed} 个");
+                    crate::logger::info(&summary);
+                    (false, summary)
                 }
             }
             Err(_) => {
-                push_echo(&state, "转换线程异常退出");
                 crate::logger::error("转换线程异常退出");
+                (false, "转换线程异常退出".to_string())
             }
-        }
+        };
+        push_echo(&state, summary);
 
         if let Ok(mut guard) = state.lock() {
+            guard.paused = paused;
             guard.finished = true;
         }
     });
@@ -1215,6 +1235,7 @@ mod tests {
             }],
             state.clone(),
             cancel,
+            Arc::new(AtomicBool::new(false)),
         );
 
         let deadline = Instant::now() + Duration::from_secs(180);

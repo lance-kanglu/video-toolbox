@@ -307,6 +307,17 @@ impl AppView {
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。
     fn form_section(&self, palette: Palette, action: AnyElement) -> AnyElement {
+        let busy = self.download_progress_visible;
+        let start = if busy {
+            self.download_start_disabled.clone()
+        } else {
+            self.download_start.clone()
+        };
+        let terminate = if busy {
+            self.download_terminate.clone()
+        } else {
+            self.download_terminate_disabled.clone()
+        };
         section(
             "下载视频",
             "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
@@ -351,10 +362,10 @@ impl AppView {
                     h_flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(self.download_start.clone())
+                        .child(start)
                         .child(self.download_reset.clone()),
                 )
-                .child(self.download_terminate.clone()),
+                .child(terminate),
         )
         // 进度条只在任务运行期间挂上：用 when 而不是零高度的空 div 占位，否则那个
         // 空 div 也会吃走一节内部的 6px 间距，把「总结预览」顶上多撑出一道留白。

@@ -520,8 +520,12 @@ pub(crate) struct AppView {
     pub(crate) download_selects: Entity<GradientSelectState>,
     pub(crate) download_buttons: Entity<GradientButtonState>,
     pub(crate) download_start: Entity<GradientButton>,
+    /// 任务进行中替换用的禁用版「开始」。
+    pub(crate) download_start_disabled: Entity<GradientButton>,
     pub(crate) download_reset: Entity<GradientButton>,
     pub(crate) download_terminate: Entity<GradientButton>,
+    /// 没有任务时替换用的禁用版「终止」。
+    pub(crate) download_terminate_disabled: Entity<GradientButton>,
     pub(crate) download_table: Entity<TableState<DownloadsTable>>,
     /// 下载页右栏的滚动位置与当前选中节：窗口最小 600 × 400 时几节内容会超出高度。
     pub(crate) download_sections: SectionScroll,
@@ -561,7 +565,14 @@ pub(crate) struct AppView {
     pub(crate) convert_browse_disabled: Entity<GradientButton>,
     pub(crate) convert_open: Entity<GradientButton>,
     pub(crate) convert_start: Entity<GradientButton>,
+    /// 转换进行中替换用的禁用版「开始」。
+    pub(crate) convert_start_disabled: Entity<GradientButton>,
+    pub(crate) convert_pause: Entity<GradientButton>,
+    /// 空闲时替换用的禁用版「暂停」。
+    pub(crate) convert_pause_disabled: Entity<GradientButton>,
     pub(crate) convert_abort: Entity<GradientButton>,
+    /// 空闲时替换用的禁用版「中止」。
+    pub(crate) convert_abort_disabled: Entity<GradientButton>,
     pub(crate) convert_table: Entity<TableState<ConvertTable>>,
     /// 转换页右栏的滚动位置与当前选中节。
     pub(crate) convert_sections: SectionScroll,
@@ -575,6 +586,8 @@ pub(crate) struct AppView {
     pub(crate) convert_job_counter: u64,
     pub(crate) convert_active_job: Option<u64>,
     pub(crate) convert_cancel: Option<Arc<AtomicBool>>,
+    /// 用户点了「暂停」：后台线程在下一个文件边界处停下。
+    pub(crate) convert_pause_signal: Option<Arc<AtomicBool>>,
 
     // —— 设置页新增控件 ——
     pub(crate) downloads_dir: Entity<DoubleBorderInput>,
@@ -775,6 +788,13 @@ impl AppView {
                     })
             })
         };
+        let download_start_disabled = cx.new(|_| {
+            GradientButton::new()
+                .primary()
+                .label("开始")
+                .tooltip("任务进行中，不能重复开始")
+                .disabled(true)
+        });
         let download_reset = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -798,6 +818,12 @@ impl AppView {
                     })
             })
         };
+        let download_terminate_disabled = cx.new(|_| {
+            GradientButton::new()
+                .label("终止")
+                .tooltip("当前没有进行中的任务")
+                .disabled(true)
+        });
         let download_progress = cx.new(|_| ThemeProgress::new());
         let download_table = cx.new(|cx| {
             TableState::new(DownloadsTable::new(weak.clone()), window, cx)
@@ -893,17 +919,47 @@ impl AppView {
                     })
             })
         };
+        let convert_start_disabled = cx.new(|_| {
+            GradientButton::new()
+                .primary()
+                .label("开始")
+                .tooltip("转换进行中，不能重复开始")
+                .disabled(true)
+        });
+        let convert_pause = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("暂停")
+                    .tooltip("完成当前文件后停止处理剩余文件")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.pause_convert(cx)).ok();
+                    })
+            })
+        };
+        let convert_pause_disabled = cx.new(|_| {
+            GradientButton::new()
+                .label("暂停")
+                .tooltip("当前没有进行中的转换")
+                .disabled(true)
+        });
         let convert_abort = {
             let weak = weak.clone();
             cx.new(|_| {
                 GradientButton::new()
                     .label("中止")
-                    .tooltip("停止当前的转换任务")
+                    .tooltip("立即停止当前的转换任务")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.abort_convert(cx)).ok();
                     })
             })
         };
+        let convert_abort_disabled = cx.new(|_| {
+            GradientButton::new()
+                .label("中止")
+                .tooltip("当前没有进行中的转换")
+                .disabled(true)
+        });
         let convert_table = cx.new(|cx| {
             TableState::new(ConvertTable::new(weak.clone()), window, cx)
                 .row_selectable(true)
@@ -1084,8 +1140,10 @@ impl AppView {
             download_selects,
             download_buttons,
             download_start,
+            download_start_disabled,
             download_reset,
             download_terminate,
+            download_terminate_disabled,
             download_table,
             download_sections: SectionScroll::default(),
             download_phase: Phase::Idle,
@@ -1112,7 +1170,11 @@ impl AppView {
             convert_browse_disabled,
             convert_open,
             convert_start,
+            convert_start_disabled,
+            convert_pause,
+            convert_pause_disabled,
             convert_abort,
+            convert_abort_disabled,
             convert_table,
             convert_sections: SectionScroll::default(),
             convert_echo: SharedString::default(),
@@ -1123,6 +1185,7 @@ impl AppView {
             convert_job_counter: 0,
             convert_active_job: None,
             convert_cancel: None,
+            convert_pause_signal: None,
             downloads_dir,
             downloads_dir_browse,
             config_dir_field,
