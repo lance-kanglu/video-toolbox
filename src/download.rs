@@ -406,11 +406,14 @@ async fn redownload(
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
     check(control)?;
 
-    let downloader = Downloader::builder(Libraries::new(ytdlp.clone(), ffmpeg), &request.downloads_dir)
-        .with_timeout(Duration::from_secs(900))
-        .build()
-        .await
-        .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
+    let downloader = Downloader::builder(
+        Libraries::new(ytdlp.clone(), ffmpeg.clone()),
+        &request.downloads_dir,
+    )
+    .with_timeout(Duration::from_secs(900))
+    .build()
+    .await
+    .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
 
     set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
     // cookies 只在文件还在时才带：老记录里的路径可能早被删了。
@@ -430,46 +433,79 @@ async fn redownload(
     match kind {
         RedownloadKind::Video => {
             set_phase(state, Phase::Downloading, 2.0, "正在下载视频…");
-            let format = video
-                .select_video_format(VideoQuality::Best, VideoCodecPreference::Any)
-                .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
-            // 中间流单独起名，不能盖掉记录里已有的 video.mp4 与 audio.*。
-            let stream = folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
-            download_stream(&downloader, format, &stream, control).await?;
+            match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
+                Some(format) => {
+                    // 中间流单独起名，不能盖掉记录里已有的 video.mp4 与 audio.*。
+                    let stream =
+                        folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
+                    download_stream(&downloader, format, &stream, control).await?;
 
-            let audio_format = video
-                .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
-                .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
-            let audio_stream = folder.join(format!(
-                "audio_stream.{}",
-                audio_format.download_info.ext.as_str()
-            ));
-            download_stream(&downloader, audio_format, &audio_stream, control).await?;
-            check(control)?;
+                    let audio_format = video
+                        .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
+                        .ok_or_else(|| {
+                            RunError::Failed("该视频没有可用的纯音频流".to_string())
+                        })?;
+                    let audio_stream = folder.join(format!(
+                        "audio_stream.{}",
+                        audio_format.download_info.ext.as_str()
+                    ));
+                    download_stream(&downloader, audio_format, &audio_stream, control).await?;
+                    check(control)?;
 
-            set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
-            let output = folder.join("video.mp4");
-            let merged = downloader
-                .combine_audio_and_video_to_path(&audio_stream, &stream, &output)
-                .await
-                .map_err(|error| format!("合成视频失败：{}", describe(&error)))?;
-            if !merged.is_file() {
-                return Err(RunError::Failed(format!(
-                    "合成后的视频不存在：{}",
-                    merged.display()
-                )));
+                    set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
+                    let output = folder.join("video.mp4");
+                    let merged = downloader
+                        .combine_audio_and_video_to_path(&audio_stream, &stream, &output)
+                        .await
+                        .map_err(|error| format!("合成视频失败：{}", describe(&error)))?;
+                    if !merged.is_file() {
+                        return Err(RunError::Failed(format!(
+                            "合成后的视频不存在：{}",
+                            merged.display()
+                        )));
+                    }
+                    let _ = tokio::fs::remove_file(&stream).await;
+                    let _ = tokio::fs::remove_file(&audio_stream).await;
+                    record.video = Some(merged);
+                }
+                None => {
+                    // 只剩音视频合流格式时它自带音频，下下来就是成品。
+                    let format = muxed_format(&video).ok_or_else(|| {
+                        RunError::Failed("该视频没有可用的视频流".to_string())
+                    })?;
+                    let path =
+                        folder.join(format!("video.{}", format.download_info.ext.as_str()));
+                    download_stream(&downloader, format, &path, control).await?;
+                    record.video = Some(path);
+                }
             }
-            let _ = tokio::fs::remove_file(&stream).await;
-            let _ = tokio::fs::remove_file(&audio_stream).await;
-            record.video = Some(merged);
         }
         RedownloadKind::Audio => {
             set_phase(state, Phase::Downloading, 2.0, "正在下载音频…");
-            let format = video
+            let path = match video
                 .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
-                .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
-            let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
-            download_stream(&downloader, format, &path, control).await?;
+            {
+                Some(format) => {
+                    let path =
+                        folder.join(format!("audio.{}", format.download_info.ext.as_str()));
+                    download_stream(&downloader, format, &path, control).await?;
+                    path
+                }
+                None => {
+                    set_phase(state, Phase::Downloading, 2.0, "正在下载合流文件…");
+                    let format = muxed_format(&video).ok_or_else(|| {
+                        RunError::Failed("该视频没有可用的纯音频流".to_string())
+                    })?;
+                    let temp =
+                        folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
+                    download_stream(&downloader, format, &temp, control).await?;
+                    set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
+                    let audio = folder.join("audio.m4a");
+                    extract_audio(&ffmpeg, &temp, &audio).await?;
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    audio
+                }
+            };
             // 换了容器扩展名时把旧的音频删掉，别在同一目录留下两份。
             if let Some(old) = record.audio.take()
                 && old != path
@@ -508,9 +544,12 @@ async fn run_download(
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
     check(control)?;
 
-    let mut builder = Downloader::builder(Libraries::new(ytdlp.clone(), ffmpeg), &request.downloads_dir)
-        // yt-dlp 取元数据与 ffmpeg 合流都受这个超时管；长视频给到 15 分钟。
-        .with_timeout(Duration::from_secs(900));
+    let mut builder = Downloader::builder(
+        Libraries::new(ytdlp.clone(), ffmpeg.clone()),
+        &request.downloads_dir,
+    )
+    // yt-dlp 取元数据与 ffmpeg 合流都受这个超时管；长视频给到 15 分钟。
+    .with_timeout(Duration::from_secs(900));
     if let Some(cookies) = cookies {
         builder = builder.with_cookies(cookies);
     }
@@ -528,6 +567,7 @@ async fn run_download(
         action,
         &downloader,
         &ytdlp,
+        &ffmpeg,
         state,
         control,
         record,
@@ -545,6 +585,7 @@ async fn download_with(
     action: DownloadAction,
     downloader: &Downloader,
     ytdlp: &Path,
+    ffmpeg: &Path,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
@@ -565,26 +606,60 @@ async fn download_with(
     // 各自下成独立的流文件：纯视频与纯音频分开抓，再交给 ffmpeg 合成。
     // 不用 `DownloadBuilder::execute`：它并发抓两路，B 站的 CDN 上有一路会以
     // 「error decoding response body」告终，而同样的流单独抓是稳定的。
+    // 单独的视频流 / 音频流都可能没有：YouTube 的 SABR 实验下只剩音视频合流格式。
     let mut video_stream = None;
+    let mut muxed_video = None;
     if action.wants_video() {
-        let format = video
-            .select_video_format(VideoQuality::Best, VideoCodecPreference::Any)
-            .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
-        // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
-        let path = folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
-        download_stream(downloader, format, &path, control).await?;
-        video_stream = Some(path);
+        match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
+            Some(format) => {
+                // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
+                let path =
+                    folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
+                download_stream(downloader, format, &path, control).await?;
+                video_stream = Some(path);
+            }
+            None => {
+                let format = muxed_format(&video)
+                    .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
+                let path = folder.join(format!("video.{}", format.download_info.ext.as_str()));
+                download_stream(downloader, format, &path, control).await?;
+                muxed_video = Some(path);
+            }
+        }
     }
 
     let mut audio_path = None;
     // 只要出完整视频，就一定要先有音频流才能合成。
     if action.wants_video() || action.wants_audio() {
-        let format = video
-            .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
-            .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
-        let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
-        download_stream(downloader, format, &path, control).await?;
-        audio_path = Some(path);
+        match video.select_audio_format(AudioQuality::Best, AudioCodecPreference::Any) {
+            Some(format) => {
+                let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
+                download_stream(downloader, format, &path, control).await?;
+                audio_path = Some(path);
+            }
+            None => {
+                // 合流文件里带音频，抽出来即可；纯音频任务才需要再下一份。
+                let muxed = match &muxed_video {
+                    Some(path) => path.clone(),
+                    None => {
+                        let format = muxed_format(&video).ok_or_else(|| {
+                            RunError::Failed("该视频没有可用的纯音频流".to_string())
+                        })?;
+                        let temp =
+                            folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
+                        download_stream(downloader, format, &temp, control).await?;
+                        temp
+                    }
+                };
+                set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
+                let audio = folder.join("audio.m4a");
+                extract_audio(ffmpeg, &muxed, &audio).await?;
+                if muxed_video.is_none() {
+                    let _ = tokio::fs::remove_file(&muxed).await;
+                }
+                audio_path = Some(audio);
+            }
+        }
     }
     check(control)?;
 
@@ -610,6 +685,14 @@ async fn download_with(
         if !action.wants_audio() {
             let _ = tokio::fs::remove_file(audio).await;
             audio_path = None;
+        }
+    } else if let Some(path) = muxed_video {
+        // 合流文件自带音频，直接就是成品。
+        record.video = Some(path);
+        if !action.wants_audio()
+            && let Some(audio) = audio_path.take()
+        {
+            let _ = tokio::fs::remove_file(&audio).await;
         }
     }
     record.audio = audio_path.clone();
@@ -823,6 +906,52 @@ async fn download_stream(
         }
     }
     Err(RunError::Failed(format!("下载失败：{last_error}")))
+}
+
+/// 音视频合流的格式：单独的视频流与音频流都取不到时的退路。
+///
+/// YouTube 启用 SABR 实验后，`web` / `web_embedded` 客户端只返回一个合流格式
+/// (实测只剩 360p 的 18)，而 crate 的 `select_video_format` / `select_audio_format`
+/// 只认纯视频流与纯音频流，两个都会返回 `None`。
+fn muxed_format(video: &yt_dlp::model::Video) -> Option<&yt_dlp::model::format::Format> {
+    video
+        .formats
+        .iter()
+        .filter(|format| format.format_type().is_audio_and_video())
+        .max_by_key(|format| format.video_resolution.height.unwrap_or(0))
+}
+
+/// 从合流文件里抽出音频：统一重编码成 AAC 的 `.m4a`。
+///
+/// 合流文件的音频可能是 AAC (mp4) 也可能是 Opus (webm)，直接 `-c copy` 到同一个
+/// 容器里会失败；Whisper 服务对 m4a 没有额外要求，重编码一次最稳。
+async fn extract_audio(ffmpeg: &Path, input: &Path, output: &Path) -> Result<(), String> {
+    use std::process::Stdio;
+
+    let mut command = tokio::process::Command::new(ffmpeg);
+    command
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args(["-vn", "-c:a", "aac", "-b:a", "192k"])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let result = command
+        .output()
+        .await
+        .map_err(|error| format!("无法运行 ffmpeg：{error}"))?;
+    if !result.status.success() {
+        let message = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(format!("提取音频失败：{message}"));
+    }
+    Ok(())
 }
 
 /// Node.js 路径转成 yt-dlp 的 JS 运行时参数。
