@@ -384,7 +384,7 @@ impl AppView {
     fn manage_section(&self, palette: Palette) -> AnyElement {
         section(
             "下载管理",
-            "已下载的记录可以在下面进行管理，右击执行操作",
+            "已下载的记录可以在下面进行管理，右击执行更多操作",
             palette,
         )
         .child(

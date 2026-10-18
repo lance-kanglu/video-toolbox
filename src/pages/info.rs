@@ -32,7 +32,7 @@ impl AppView {
                     .gap(px(6.))
                     .child(section_title("视频分析", palette))
                     .child(section_desc(
-                        "请将视频文件拖动到下方进行分析，可在结果上右击，执行更多操作",
+                        "请将视频文件拖动到下方进行分析，右击执行更多操作",
                         palette,
                     ))
                     .child(
