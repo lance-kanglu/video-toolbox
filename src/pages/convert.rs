@@ -15,7 +15,7 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{GradientSelect, fill_color, gradient_select, track_color};
+use gpui_kit_skeuomorph::{GradientSelect, ThemeProgress, gradient_select};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +83,8 @@ pub(crate) struct ConvertRow {
     pub duration: Option<f64>,
     pub subtitles: Vec<SubtitleTrack>,
     pub subtitle_select: Entity<GradientSelect>,
+    /// 逐行的进度条；用组件库的 ThemeProgress，小进度时的圆角由库兜底。
+    pub progress: Entity<ThemeProgress>,
     pub state: Arc<Mutex<RowState>>,
 }
 
@@ -180,7 +182,13 @@ impl TableDelegate for ConvertTable {
                     .unwrap_or_default();
                 match col_ix {
                     2 => status_cell(&state, cx),
-                    3 => progress_cell(&state, cx),
+                    3 => div()
+                        .h_full()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .child(row.progress.clone())
+                        .into_any_element(),
                     4 => text_cell(if state.speed.is_empty() {
                         "—"
                     } else {
@@ -266,36 +274,6 @@ fn status_cell(state: &RowState, cx: &App) -> AnyElement {
         .truncate()
         .text_color(color)
         .child(label)
-        .into_any_element()
-}
-
-/// 进度列：自绘一条主题色进度条，高度与 `ThemeProgress` 的常态一致。
-fn progress_cell(state: &RowState, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let track = track_color(theme.mode.is_dark(), false);
-    let fill = fill_color(theme.primary);
-    div()
-        .h_full()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .h(px(6.))
-                .rounded(px(3.))
-                .bg(track)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h_full()
-                        .w(relative((state.progress / 100.).clamp(0., 1.)))
-                        .rounded(px(3.))
-                        .bg(fill),
-                ),
-        )
         .into_any_element()
 }
 
@@ -663,6 +641,7 @@ impl AppView {
         let state = Arc::new(Mutex::new(state));
 
         let select = new_subtitle_select(cx, &subtitles, Some(0), false);
+        let progress = cx.new(|_| ThemeProgress::new());
 
         self.convert_table.update(cx, |table, cx| {
             table.delegate_mut().push(ConvertRow {
@@ -671,6 +650,7 @@ impl AppView {
                 duration,
                 subtitles,
                 subtitle_select: select,
+                progress,
                 state,
             });
             table.refresh(cx);
@@ -990,6 +970,7 @@ impl AppView {
             if status == ConvertStatus::Done && output_ready {
                 continue;
             }
+            row.progress.update(cx, |bar, cx| bar.set_value(0., cx));
             // 选项最后一项「关闭」的下标等于字幕数量，`get` 取不到即表示不烧字幕。
             let subtitle = row
                 .subtitle_select
@@ -1117,16 +1098,19 @@ impl AppView {
             cx.notify();
         }
 
-        // 行状态在共享结构里，表格重绘时自己读；只有行状态真的变了才重绘。
-        let revision = {
-            let table = self.convert_table.read(cx);
-            table
-                .delegate()
-                .rows()
-                .iter()
-                .filter_map(|row| row.state.lock().ok().map(|state| state.revision))
-                .fold(0u64, u64::wrapping_add)
-        };
+        // 行状态在共享结构里：进度写进每行的 ThemeProgress，其余文字走表格重绘。
+        let rows = self.convert_table.read(cx).delegate().rows().to_vec();
+        let mut revision = 0u64;
+        for row in &rows {
+            let (row_revision, progress) = row
+                .state
+                .lock()
+                .map(|state| (state.revision, state.progress))
+                .unwrap_or((0, 0.));
+            revision = revision.wrapping_add(row_revision);
+            row.progress
+                .update(cx, |bar, cx| bar.set_value(progress, cx));
+        }
         if revision != self.convert_row_revision {
             self.convert_row_revision = revision;
             self.convert_table.update(cx, |_, cx| cx.notify());
