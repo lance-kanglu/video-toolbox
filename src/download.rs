@@ -852,6 +852,33 @@ async fn forward_events(
     }
 }
 
+/// 从 URL 里取出主机名 (含端口)。
+///
+/// 日志与错误信息都靠它回答「是哪一台服务器拒绝的」：B 站同一个视频的流会分派到
+/// `upos-sz-mirrorcos.bilivideo.com` 这类源站或 `*.mcdn.bilivideo.cn` 这类边缘节点，
+/// 两者的防盗链策略并不一样。
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    // 去掉可能存在的 user:password@ 前缀。
+    host.rsplit('@').next().unwrap_or(host)
+}
+
+/// 一条流在日志里的称呼：说清是视频流、音频流还是音视频合流。
+fn stream_kind(format: &yt_dlp::model::format::Format) -> &'static str {
+    let kind = format.format_type();
+    if kind.is_audio() {
+        "音频流"
+    } else if kind.is_video() {
+        "视频流"
+    } else if kind.is_audio_and_video() {
+        "合流"
+    } else {
+        "媒体流"
+    }
+}
+
 /// 下载一条媒体流。
 ///
 /// 不能用 `Downloader::download_format_to_path`：它自建 Fetcher 时丢掉了
@@ -869,6 +896,11 @@ async fn download_stream(
         .url
         .clone()
         .ok_or_else(|| RunError::Failed("媒体流没有下载地址".to_string()))?;
+
+    // 格式号与主机是排障的两把钥匙：失败时先看落在源站还是边缘节点、选中的是哪条流。
+    let kind = stream_kind(format);
+    let host = host_of(&url);
+    crate::logger::info(format!("下载{kind}：格式 {} · 主机 {host}", format.format_id));
 
     // 部分 CDN 会中途断开连接，crate 把 body 解码错误当作不可重试。这里整段重来一次：
     // 先删掉半截文件，再按同一个格式重新入队。
@@ -905,12 +937,23 @@ async fn download_stream(
         check(control)?;
         match status {
             Some(DownloadStatus::Completed) => return Ok(()),
-            Some(DownloadStatus::Failed { reason }) => last_error = reason,
+            Some(DownloadStatus::Failed { reason }) => {
+                // 每一次重试都记一条：403 这类失败只有第一次的原始状态码有用。
+                crate::logger::warn(format!(
+                    "下载{kind}失败 (第 {} 次)：{reason} · 格式 {} · 主机 {host}",
+                    attempt + 1,
+                    format.format_id
+                ));
+                last_error = reason;
+            }
             Some(DownloadStatus::Canceled) => return Err(RunError::Cancelled),
             _ => last_error = "下载没有正常结束".to_string(),
         }
     }
-    Err(RunError::Failed(format!("下载失败：{last_error}")))
+    Err(RunError::Failed(format!(
+        "下载失败：{last_error} (格式 {} · 主机 {host})",
+        format.format_id
+    )))
 }
 
 /// 音视频合流的格式：单独的视频流与音频流都取不到时的退路。
@@ -1325,7 +1368,24 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadAction, clean_title, js_runtime_args, load_records, save_records};
+    use super::{DownloadAction, clean_title, host_of, js_runtime_args, load_records, save_records};
+
+    #[test]
+    fn hosts_are_pulled_out_of_stream_urls() {
+        assert_eq!(
+            host_of("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/x.m4s?e=1"),
+            "upos-sz-mirrorcos.bilivideo.com"
+        );
+        assert_eq!(
+            host_of("https://xy150x138x144x47xy.mcdn.bilivideo.cn:8082/v1/resource/x"),
+            "xy150x138x144x47xy.mcdn.bilivideo.cn:8082"
+        );
+        // user:password@ 前缀不该出现在主机名里。
+        assert_eq!(host_of("https://user:pass@host.example/v"), "host.example");
+        assert_eq!(host_of("http://a.b/"), "a.b");
+        // 没有 scheme 时按原样取，别把它整段当路径吃掉。
+        assert_eq!(host_of("no-scheme.example/path"), "no-scheme.example");
+    }
 
     #[test]
     fn js_runtime_is_only_passed_for_an_existing_node() {
