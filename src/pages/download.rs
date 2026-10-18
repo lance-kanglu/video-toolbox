@@ -2,18 +2,19 @@
 //!
 //! 「执行操作」下拉菜单用样式库的自由函数版本，因为它的宽度要在渲染时按窗口宽度算，
 //! 才能与左右两个输入框三等分同一行；设置页的 Whisper 三个下拉菜单同理。
+//! 导航、右栏滚动容器与每一节的骨架都与设置页共用 `pages` 里的同一套构件。
 
 use crate::app::{AppView, field_input, field_text};
 use crate::download::{
     self, DownloadAction, DownloadRecord, JobControl, JobOutcome, JobRequest, JobState, JobTask, Phase,
 };
-use crate::pages::{NAV_WIDTH, nav_entry, section_desc, section_title, side_nav};
+use crate::pages::{equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Size;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::gradient_select;
@@ -23,6 +24,8 @@ use std::time::Duration;
 
 /// 导航栏里的三节，与右侧标题一一对应。
 const SECTIONS: [&str; 3] = ["下载视频", "总结预览", "下载管理"];
+/// 相邻两节之间的留白。
+const SECTION_GAP: f32 = 6.;
 /// 总结预览的最小高度：与内容为空时的高度一致，内容变多就跟着长高。
 const SUMMARY_MIN_HEIGHT: f32 = 200.;
 /// 下载管理表格的固定高度。
@@ -227,24 +230,12 @@ impl TableDelegate for DownloadsTable {
     }
 }
 
-/// 一等分的输入列：标签在上，控件在下。
-fn labeled_column(label: &'static str, palette: Palette, control: AnyElement) -> AnyElement {
-    v_flex()
-        .flex_1()
-        .min_w(px(0.))
-        .gap(px(4.))
-        .child(div().text_sm().text_color(palette.text).child(label))
-        .child(control)
-        .into_any_element()
-}
-
 impl AppView {
     pub(crate) fn download_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let busy = self.download_phase.is_busy();
-        // 三个控件等分一行：内容区扣掉导航与左右留白，再扣两道 8px 间隙。
-        let content_width = window.viewport_size().width - px(NAV_WIDTH) - px(20.) - px(16.);
-        let column_width = ((content_width - px(16.)) / 3.).max(px(120.));
+        // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
+        let column_width = equal_column_width(window, 3, 8.);
 
         let action = gradient_select(
             &self.download_buttons,
@@ -260,42 +251,27 @@ impl AppView {
 
         h_flex()
             .size_full()
-            .child(self.download_nav(cx))
-            .child(
-                v_flex()
-                    .id("download-page")
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.download_scroll)
-                    .pl(px(20.))
-                    .pr(px(16.))
-                    .py(px(14.))
-                    .gap(px(6.))
-                    // 每节都是滚动容器的直接子元素：scroll_to_top_of_item 才能按下标定位。
-                    .child(self.form_section(palette, action))
-                    .child(self.summary_section(palette, cx))
-                    .child(self.manage_section(palette)),
-            )
-            .into_any_element()
-    }
-
-    fn download_nav(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = self.palette;
-        let mut entries = Vec::new();
-        for (index, title) in SECTIONS.into_iter().enumerate() {
-            entries.push(nav_entry(
+            .child(page_nav(
                 "download-nav",
-                index,
-                title,
+                "下载导航",
+                &SECTIONS,
+                self.download_sections.selected,
                 palette,
-                index == self.download_section,
+                self.mode.is_dark(),
                 cx,
-                move |this, cx| this.select_download_section(index, cx),
-            ));
-        }
-        side_nav("下载导航", palette, self.mode.is_dark(), entries)
+                |this, index, cx| this.download_sections.select(index, cx),
+            ))
+            .child(page_body(
+                "download-page",
+                &self.download_sections,
+                SECTION_GAP,
+                [
+                    self.form_section(palette, action),
+                    self.summary_section(palette, cx),
+                    self.manage_section(palette),
+                ],
+            ))
+            .into_any_element()
     }
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。
@@ -310,94 +286,85 @@ impl AppView {
             div().into_any_element()
         };
 
-        v_flex()
-            .w_full()
-            .gap(px(6.))
-            .child(section_title("下载视频", palette))
-            .child(section_desc(
-                "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
-                palette,
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_end()
-                    .gap(px(8.))
-                    .mt(px(12.))
-                    .child(labeled_column(
-                        "视频链接",
-                        palette,
-                        self.download_url.clone().into_any_element(),
-                    ))
-                    .child(labeled_column(
-                        "cookies.txt 路径",
-                        palette,
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(self.download_cookies.clone()),
-                            )
-                            .child(self.download_cookies_browse.clone())
-                            .into_any_element(),
-                    ))
-                    .child(labeled_column("执行操作", palette, action)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .mt(px(12.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(self.download_start.clone())
-                            .child(self.download_reset.clone()),
-                    )
-                    .child(self.download_terminate.clone()),
-            )
-            .child(progress)
-            .into_any_element()
+        section(
+            "下载视频",
+            "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
+            palette,
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_end()
+                .gap(px(8.))
+                .mt(px(12.))
+                .child(field_column(
+                    "视频链接",
+                    palette,
+                    self.download_url.clone().into_any_element(),
+                ))
+                .child(field_column(
+                    "cookies.txt 路径",
+                    palette,
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.download_cookies.clone()),
+                        )
+                        .child(self.download_cookies_browse.clone())
+                        .into_any_element(),
+                ))
+                .child(field_column("执行操作", palette, action)),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .mt(px(12.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(self.download_start.clone())
+                        .child(self.download_reset.clone()),
+                )
+                .child(self.download_terminate.clone()),
+        )
+        .child(progress)
+        .into_any_element()
     }
 
     /// 第二节：总结预览。
     fn summary_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .w_full()
-            .gap(px(6.))
-            .child(section_title("总结预览", palette))
-            .child(section_desc(
-                "当前视频/音频下载完毕后，若选择了总结，可在下方预览",
-                palette,
-            ))
-            .child(self.summary_preview(palette, cx))
-            .into_any_element()
+        section(
+            "总结预览",
+            "当前视频/音频下载完毕后，若选择了总结，可在下方预览",
+            palette,
+        )
+        .child(self.summary_preview(palette, cx))
+        .into_any_element()
     }
 
     /// 第三节：下载管理表格。
     fn manage_section(&self, palette: Palette) -> AnyElement {
-        v_flex()
-            .w_full()
-            .gap(px(6.))
-            .child(section_title("下载管理", palette))
-            .child(section_desc(
-                "已下载的记录可以在下面进行管理，右击执行操作",
-                palette,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .h(px(TABLE_HEIGHT))
-                    .mt(px(6.))
-                    .child(DataTable::new(&self.download_table).stripe(true).bordered(true)),
-            )
-            .into_any_element()
+        section(
+            "下载管理",
+            "已下载的记录可以在下面进行管理，右击执行操作",
+            palette,
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(TABLE_HEIGHT))
+                .mt(px(6.))
+                .child(DataTable::new(&self.download_table).stripe(true).bordered(true)),
+        )
+        .into_any_element()
     }
 
     /// 总结预览：高度随内容长高，最矮与空态一致。
@@ -426,13 +393,6 @@ impl AppView {
             })
             .when(!empty, |this| this.child(summary_text_view(markdown, cx)))
             .into_any_element()
-    }
-
-    /// 点导航项：记住选中项，并把右栏滚到对应一节的首部。
-    pub(crate) fn select_download_section(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.download_section = index;
-        self.download_scroll.scroll_to_top_of_item(index);
-        cx.notify();
     }
 
     /// 按当前表单起一次下载。
@@ -709,7 +669,7 @@ impl AppView {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 self.download_summary = text.into();
-                self.select_download_section(1, cx);
+                self.download_sections.select(1, cx);
                 self.set_status(format!("已载入 {}", path.display()), cx);
             }
             Err(error) => self.set_status(format!("读取总结失败：{error}"), cx),

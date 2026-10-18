@@ -1,5 +1,7 @@
-//! 各页面的共用排版口径：标题用 `text_base`，说明小字用 `text_xs` 加弱前景色；
-//! 设置页与下载页共用同一套左侧导航的外观。
+//! 各页面的共用排版口径：标题用 `text_base`，说明小字用 `text_xs` 加弱前景色。
+//!
+//! 带左侧导航的两页 (下载、设置) 共用同一套骨架：导航、右栏滚动容器，以及每一节
+//! 「标题 + 说明 + 内容块」的结构都从这里来。两页的区别只剩各自的节数量与内容。
 
 pub mod download;
 pub mod info;
@@ -17,6 +19,18 @@ pub(crate) const NAV_WIDTH: f32 = 208.;
 /// 深色导航底色：比内容区的 #262626 再暗一档，与 demo 的侧栏一致。
 pub(crate) const NAV_BG_DARK: u32 = 0x232323;
 
+/// 内容区左内边距。
+pub(crate) const CONTENT_PAD_LEFT: f32 = 20.;
+/// 内容区右内边距：与顶栏右侧 16px 留白等宽。
+pub(crate) const CONTENT_PAD_RIGHT: f32 = 16.;
+/// 内容区上下内边距：两页一致，右栏第一节标题与导航标题的上缘同高。
+pub(crate) const CONTENT_PAD_Y: f32 = 16.;
+
+/// 一节内部：标题、说明与各个内容块之间的留白。
+pub(crate) const SECTION_ITEM_GAP: f32 = 6.;
+/// 等分一行的控件最窄宽度。
+const MIN_COLUMN_WIDTH: f32 = 120.;
+
 pub(crate) fn section_title(text: impl Into<SharedString>, palette: Palette) -> AnyElement {
     div()
         .text_base()
@@ -32,6 +46,119 @@ pub(crate) fn section_desc(text: impl Into<SharedString>, palette: Palette) -> A
         .text_color(palette.muted)
         .child(text.into())
         .into_any_element()
+}
+
+/// 一节：标题 + 说明，内容块由调用方接着 `.child` 上来。
+///
+/// 只有标题、说明与内容块的间距是统一口径；内容块之间的具体留白由各节自己
+/// 用 `mt` 决定，因为「一组路径」「一行三等分下拉菜单」「一张表格」的疏密并不相同。
+pub(crate) fn section(
+    title: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    palette: Palette,
+) -> Div {
+    v_flex()
+        .w_full()
+        .gap(px(SECTION_ITEM_GAP))
+        .child(section_title(title, palette))
+        .child(section_desc(desc, palette))
+}
+
+/// 等分列的输入列：标签在上、控件在下，列宽由外层 `flex_1` 分配。
+pub(crate) fn field_column(
+    label: &'static str,
+    palette: Palette,
+    control: impl IntoElement,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(4.))
+        .child(div().text_sm().text_color(palette.text).child(label))
+        .child(control)
+        .into_any_element()
+}
+
+/// 右栏可用宽度：视口扣掉导航与左右内边距。
+pub(crate) fn content_width(window: &Window) -> Pixels {
+    window.viewport_size().width - px(NAV_WIDTH) - px(CONTENT_PAD_LEFT) - px(CONTENT_PAD_RIGHT)
+}
+
+/// 一行 `count` 个等分控件的宽度：可用宽度扣掉 `count - 1` 道 gap 再平分。
+pub(crate) fn equal_column_width(window: &Window, count: usize, gap: f32) -> Pixels {
+    let gaps = px(gap * count.saturating_sub(1) as f32);
+    ((content_width(window) - gaps) / count.max(1) as f32).max(px(MIN_COLUMN_WIDTH))
+}
+
+/// 带导航页面的右栏状态：滚动位置与当前选中节。
+///
+/// 每一节都是滚动容器的直接子元素，`scroll_to_top_of_item(index)` 才能按下标定位。
+#[derive(Default)]
+pub(crate) struct SectionScroll {
+    pub(crate) handle: ScrollHandle,
+    pub(crate) selected: usize,
+}
+
+impl SectionScroll {
+    /// 点导航项：记住选中项，并把右栏滚到对应一节的首部。
+    pub(crate) fn select(&mut self, index: usize, cx: &mut Context<AppView>) {
+        self.selected = index;
+        self.handle.scroll_to_top_of_item(index);
+        cx.notify();
+    }
+}
+
+/// 带导航页面的右栏：整高滚动容器，各节按顺序作为直接子元素排下去。
+pub(crate) fn page_body(
+    id: &'static str,
+    sections: &SectionScroll,
+    gap: f32,
+    children: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_y_scroll()
+        .track_scroll(&sections.handle)
+        .pl(px(CONTENT_PAD_LEFT))
+        .pr(px(CONTENT_PAD_RIGHT))
+        .py(px(CONTENT_PAD_Y))
+        .gap(px(gap))
+        .children(children)
+        .into_any_element()
+}
+
+/// 带导航页面的左栏：标题 + 若干条目，条目下标与右栏每一节一一对应。
+pub(crate) fn page_nav(
+    id_name: &'static str,
+    title: &'static str,
+    sections: &'static [&'static str],
+    selected: usize,
+    palette: Palette,
+    dark: bool,
+    cx: &mut Context<AppView>,
+    on_select: impl Fn(&mut AppView, usize, &mut Context<AppView>) + Clone + 'static,
+) -> AnyElement {
+    let entries = sections
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, label)| {
+            let on_select = on_select.clone();
+            nav_entry(
+                id_name,
+                index,
+                label,
+                palette,
+                index == selected,
+                cx,
+                move |this, cx| on_select(this, index, cx),
+            )
+        })
+        .collect::<Vec<_>>();
+    side_nav(title, palette, dark, entries)
 }
 
 /// 左侧导航外壳：标题 + 若干条目，浅色取主题灰、深色固定 `#232323`。

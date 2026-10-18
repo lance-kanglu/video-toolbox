@@ -5,6 +5,7 @@
 
 use crate::config::{Config, WHISPER_DEVICE_KEY, WHISPER_LANGUAGE_KEY, WHISPER_MODEL_KEY};
 use crate::download::{self, DownloadAction, JobControl, Phase};
+use crate::pages::SectionScroll;
 use crate::pages::download::DownloadsTable;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
@@ -511,10 +512,8 @@ pub(crate) struct AppView {
     pub(crate) download_reset: Entity<GradientButton>,
     pub(crate) download_terminate: Entity<GradientButton>,
     pub(crate) download_table: Entity<TableState<DownloadsTable>>,
-    /// 下载页整页滚动位置：窗口最小 600 × 400 时几节内容会超出高度。
-    pub(crate) download_scroll: ScrollHandle,
-    /// 下载页导航当前选中的一节，也是滚动定位的目标。
-    pub(crate) download_section: usize,
+    /// 下载页右栏的滚动位置与当前选中节：窗口最小 600 × 400 时几节内容会超出高度。
+    pub(crate) download_sections: SectionScroll,
     pub(crate) download_phase: Phase,
     /// 主题色进度条只在任务运行期间挂在页面上。
     pub(crate) download_progress: Entity<ThemeProgress>,
@@ -547,10 +546,8 @@ pub(crate) struct AppView {
     titlebar: TitlebarAppearance,
     /// 信息页整页滚动位置：最小窗口下固定内容加表格最小高度会超出可视区。
     pub(crate) info_scroll: ScrollHandle,
-    /// 设置页右栏的滚动位置：窗口最小 600 × 400 时几节设置会超出高度。
-    pub(crate) settings_scroll: ScrollHandle,
-    /// 设置页导航当前选中的一节，也是滚动定位的目标。
-    pub(crate) settings_section: usize,
+    /// 设置页右栏的滚动位置与当前选中节：窗口最小 600 × 400 时几节设置会超出高度。
+    pub(crate) settings_sections: SectionScroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -923,8 +920,7 @@ impl AppView {
             download_reset,
             download_terminate,
             download_table,
-            download_scroll: ScrollHandle::new(),
-            download_section: 0,
+            download_sections: SectionScroll::default(),
             download_phase: Phase::Idle,
             download_progress,
             download_progress_visible: false,
@@ -946,8 +942,7 @@ impl AppView {
             config,
             titlebar: TitlebarAppearance::default(),
             info_scroll: ScrollHandle::new(),
-            settings_scroll: ScrollHandle::new(),
-            settings_section: 0,
+            settings_sections: SectionScroll::default(),
             _subscriptions: subscriptions,
         }
     }
