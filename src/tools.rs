@@ -16,7 +16,7 @@ pub enum Tool {
     Whisper,
     /// 下载元数据与抓流；yt-dlp crate 缺它时会自己下载。
     Ytdlp,
-    /// yt-dlp 解 YouTube 签名时用的 JS 运行时；只跟随环境变量与 PATH，不给「浏览」。
+    /// yt-dlp 解 YouTube 签名时用的 JS 运行时；解析出来的路径会随 `--js-runtimes` 交给它。
     Deno,
 }
 
@@ -63,22 +63,6 @@ impl Tool {
             Tool::Whisper => "未检测到 Whisper-Server，请点击「自动」或「浏览」",
             Tool::Ytdlp => "未检测到 yt-dlp，下载时会自动获取",
             Tool::Deno => "未检测到 Deno，下载的 YouTube 功能将不完整",
-        }
-    }
-
-    /// 是否允许用「浏览」手动指定可执行文件。
-    ///
-    /// Deno 只跟随环境变量与 PATH，其余工具都可以手动挑一份。
-    pub fn browsable(self) -> bool {
-        !matches!(self, Tool::Deno)
-    }
-
-    /// 自动检测失败时，接在「未找到 <名字>，」后面的一句提示。
-    pub fn missing_hint(self) -> &'static str {
-        if matches!(self, Tool::Deno) {
-            "YouTube 的部分格式可能取不到"
-        } else {
-            "请点击「浏览」手动指定"
         }
     }
 }

@@ -124,17 +124,10 @@ impl ToolField {
 
         let browse = {
             let weak = weak.clone();
-            let browsable = tool.browsable();
-            let tooltip = if browsable {
-                "选择可执行文件"
-            } else {
-                "Deno 只跟随环境变量与 PATH，不能手动指定"
-            };
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip(tooltip)
-                    .disabled(!browsable)
+                    .tooltip("选择可执行文件")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_tool(tool, cx)).ok();
                     })
@@ -1237,7 +1230,7 @@ impl AppView {
 
         let message = match &detected {
             Some(path) => format!("已重新检测 {}：{}", tool.label(), display_path(path)),
-            None => format!("未找到 {}，{}", tool.label(), tool.missing_hint()),
+            None => format!("未找到 {}，请点击「浏览」手动指定", tool.label()),
         };
         self.set_status(message, cx);
     }

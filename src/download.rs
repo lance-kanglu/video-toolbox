@@ -161,6 +161,8 @@ pub struct JobRequest {
     /// 设置里解析出来的 FFmpeg / yt-dlp；两个都为 `None` 时才去下载。
     pub ffmpeg: Option<PathBuf>,
     pub ytdlp: Option<PathBuf>,
+    /// 设置里解析出来的 Deno；有就通过 `--js-runtimes` 交给 yt-dlp。
+    pub deno: Option<PathBuf>,
     pub whisper_exe: PathBuf,
     pub whisper: WhisperConfig,
     pub ai: AiConfig,
@@ -405,7 +407,7 @@ async fn download_with(
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
     set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
-    let video = fetch_video(ytdlp, url, cookies).await?;
+    let video = fetch_video(ytdlp, url, cookies, request.deno.as_deref()).await?;
     check(control)?;
 
     record.title = clean_title(&video.title, &video.id);
@@ -680,6 +682,17 @@ async fn download_stream(
     Err(RunError::Failed(format!("下载失败：{last_error}")))
 }
 
+/// Deno 路径转成 yt-dlp 的 `--js-runtimes=deno:<路径>` 参数。
+///
+/// 只挂在 [`fetch_video`] 上：取元数据这一步要过 YouTube 的 JS 挑战，而实际下载走的
+/// 是 HTTP 直取，crate 的 `Downloader` 不会再起 yt-dlp。路径不存在就返回 `None`：
+/// 宁可不传，让 yt-dlp 按自己的 PATH 找。
+fn js_runtimes_arg(deno: Option<&Path>) -> Option<String> {
+    let deno = deno?;
+    deno.is_file()
+        .then(|| format!("--js-runtimes=deno:{}", deno.display()))
+}
+
 /// 自己跑一次 `yt-dlp --dump-single-json` 取元数据，再反序列化成 crate 的 [`Video`]。
 ///
 /// 不走 `Downloader::fetch_video_infos` 是因为它的反序列化对 B 站不友好：B 站返回的
@@ -689,6 +702,7 @@ async fn fetch_video(
     ytdlp: &Path,
     url: &str,
     cookies: Option<&Path>,
+    deno: Option<&Path>,
 ) -> Result<yt_dlp::model::Video, String> {
     use std::process::Stdio;
 
@@ -696,6 +710,9 @@ async fn fetch_video(
     command.args(["--no-progress", "--no-warnings", "--no-playlist", "--dump-single-json"]);
     if let Some(cookies) = cookies {
         command.arg(format!("--cookies={}", cookies.display()));
+    }
+    if let Some(arg) = js_runtimes_arg(deno) {
+        command.arg(arg);
     }
     command
         .arg(url)
@@ -1020,7 +1037,20 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadAction, clean_title, load_records, save_records};
+    use super::{DownloadAction, clean_title, js_runtimes_arg, load_records, save_records};
+
+    #[test]
+    fn js_runtimes_is_only_passed_for_an_existing_deno() {
+        let dir = std::env::temp_dir().join("video-toolbox-js-runtimes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let deno = dir.join("deno.exe");
+        std::fs::write(&deno, b"").unwrap();
+
+        let expected = format!("--js-runtimes=deno:{}", deno.display());
+        assert_eq!(js_runtimes_arg(Some(&deno)), Some(expected));
+        assert_eq!(js_runtimes_arg(Some(&dir.join("missing.exe"))), None);
+        assert_eq!(js_runtimes_arg(None), None);
+    }
 
     #[test]
     fn actions_map_to_their_file_set() {
@@ -1105,6 +1135,7 @@ mod tests {
             bin_dir: dir.join("bin"),
             ffmpeg: None,
             ytdlp: None,
+            deno: crate::tools::detect(crate::tools::Tool::Deno),
             whisper_exe: crate::tools::detect(crate::tools::Tool::Whisper)
                 .unwrap_or_else(|| std::path::PathBuf::from("unused.exe")),
             whisper: crate::config::WhisperConfig::default(),
