@@ -54,7 +54,8 @@ pub fn summarize(config: &AiConfig, transcript: &str) -> Result<String, String> 
 /// 发一次 chat 请求：最多四趟，只对网络错误与 429 / 5xx 重试。
 fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<String, String> {
     let url = config.chat_endpoint();
-    let payload = serde_json::to_string(body).map_err(|error| format!("请求体序列化失败：{error}"))?;
+    let payload =
+        serde_json::to_string(body).map_err(|error| format!("请求体序列化失败：{error}"))?;
     let authorization = format!("Bearer {}", config.api_key.trim());
 
     let mut last_error: Option<String> = None;
@@ -233,8 +234,10 @@ mod tests {
 
     #[test]
     fn summary_round_trip_sends_bearer_and_reads_the_first_choice() {
-        let (base_url, server) =
-            serve_once(200, r###"{"choices":[{"message":{"content":"## 总结"}}]}"###);
+        let (base_url, server) = serve_once(
+            200,
+            r###"{"choices":[{"message":{"content":"## 总结"}}]}"###,
+        );
         let config = AiConfig {
             base_url,
             api_key: "sk-test".to_string(),

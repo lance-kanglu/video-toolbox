@@ -120,9 +120,9 @@ impl WhisperService {
             .lock()
             .map_err(|_| "Whisper 服务状态已损坏".to_string())?;
 
-        let reusable = guard.as_mut().is_some_and(|handle| {
-            handle.key == key && handle.is_alive() && health(config.port)
-        });
+        let reusable = guard
+            .as_mut()
+            .is_some_and(|handle| handle.key == key && handle.is_alive() && health(config.port));
         if reusable {
             return Ok(());
         }
@@ -138,14 +138,8 @@ impl WhisperService {
 
         // 端口上已经有一份别人启动的服务 (例如用户自己开的)，直接复用。
         if health(config.port) {
-            crate::logger::info(format!(
-                "复用端口 {} 上已有的 Whisper 服务",
-                config.port
-            ));
-            *guard = Some(ServerHandle {
-                key,
-                child: None,
-            });
+            crate::logger::info(format!("复用端口 {} 上已有的 Whisper 服务", config.port));
+            *guard = Some(ServerHandle { key, child: None });
             return Ok(());
         }
 

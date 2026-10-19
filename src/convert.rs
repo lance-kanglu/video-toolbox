@@ -836,11 +836,11 @@ fn parse_progress_line(line: &str, elapsed: &mut Option<f64>, speed: &mut Option
             return true;
         }
     }
-    if let Some(value) = line.strip_prefix("out_time_ms=") {
-        if let Ok(micros) = value.trim().parse::<f64>() {
-            *elapsed = Some(micros / 1_000_000.);
-            return true;
-        }
+    if let Some(value) = line.strip_prefix("out_time_ms=")
+        && let Ok(micros) = value.trim().parse::<f64>()
+    {
+        *elapsed = Some(micros / 1_000_000.);
+        return true;
     }
     if let Some(value) = line.strip_prefix("speed=") {
         let value = value.trim().trim_end_matches('x');

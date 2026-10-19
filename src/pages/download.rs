@@ -6,7 +6,8 @@
 
 use crate::app::{AppView, field_input, field_text};
 use crate::download::{
-    self, DownloadAction, DownloadRecord, JobControl, JobOutcome, JobRequest, JobState, JobTask, Phase,
+    self, DownloadAction, DownloadRecord, JobControl, JobOutcome, JobRequest, JobState, JobTask,
+    Phase,
 };
 use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
@@ -210,7 +211,11 @@ impl TableDelegate for DownloadsTable {
         });
         // 存在用成功语义色，缺失用警告语义色。
         let theme = cx.theme();
-        let color = if present { theme.success } else { theme.warning };
+        let color = if present {
+            theme.success
+        } else {
+            theme.warning
+        };
         div()
             .text_color(color)
             .child(if present { "存在" } else { "缺失" })
@@ -230,11 +235,9 @@ impl TableDelegate for DownloadsTable {
         let view = self.view.clone();
         let danger = cx.theme().danger;
         let folder = record.folder.clone();
-        let mut menu = menu.item(
-            PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
-                cx.reveal_path(&folder);
-            }),
-        );
+        let mut menu = menu.item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
+            cx.reveal_path(&folder);
+        }));
 
         // 总结已经生成：可以直接把它的 .md 渲染到上面的预览区。
         if exists(&record.summary) {
@@ -402,11 +405,11 @@ impl AppView {
             palette,
         )
         .child(
-            div()
-                .w_full()
-                .h(px(TABLE_HEIGHT))
-                .mt(px(6.))
-                .child(DataTable::new(&self.download_table).stripe(true).bordered(true)),
+            div().w_full().h(px(TABLE_HEIGHT)).mt(px(6.)).child(
+                DataTable::new(&self.download_table)
+                    .stripe(true)
+                    .bordered(true),
+            ),
         )
         .into_any_element()
     }
@@ -445,12 +448,10 @@ impl AppView {
                         .context_menu(move |menu, _, _| {
                             // 菜单每次重绘都重建，闭包要能反复调用，所以在这里再克隆一次。
                             let view = view.clone();
-                            menu.item(PopupMenuItem::new("重置预览").on_click(
-                                move |_, _, cx| {
-                                    view.update(cx, |this, cx| this.reset_summary_preview(cx))
-                                        .ok();
-                                },
-                            ))
+                            menu.item(PopupMenuItem::new("重置预览").on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.reset_summary_preview(cx))
+                                    .ok();
+                            }))
                         })
                         .child(summary_text_view(markdown, cx)),
                 )
@@ -499,7 +500,15 @@ impl AppView {
                 .unwrap_or(DownloadAction::DEFAULT_INDEX),
         );
 
-        self.start_job(JobTask::Download { url, cookies, action }, "下载", cx);
+        self.start_job(
+            JobTask::Download {
+                url,
+                cookies,
+                action,
+            },
+            "下载",
+            cx,
+        );
     }
 
     /// 起一个任务并开始轮询；`task` 决定这次要做哪几步。
@@ -576,12 +585,7 @@ impl AppView {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         this.apply_job_progress(
-                            job_id,
-                            snapshot.0,
-                            snapshot.1,
-                            snapshot.2,
-                            snapshot.3,
-                            cx,
+                            job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
                         )
                     })
                     .unwrap_or(false);

@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn abgr_channels_map_to_rgb() {
         // 蓝色主题色、金色 (DWM 那份常是过期的旧色) 与另一种蓝。
-        assert_eq!(abgr_to_rgb(0x00D47800), 0x0078_D4);
+        assert_eq!(abgr_to_rgb(0x00D47800), 0x0000_78D4);
         assert_eq!(abgr_to_rgb(0xFF00B9FF), 0x00FF_B900);
         assert_eq!(abgr_to_rgb(0xFFC06700), 0x0000_67C0);
     }
@@ -364,7 +364,11 @@ mod tests {
     fn display_version_drops_a_trailing_zero() {
         assert_eq!(display_version("1.1.0"), "1.1");
         assert_eq!(display_version("1.1.1"), "1.1.1", "末位不是 0 就整段保留");
-        assert_eq!(display_version("1.0.0"), "1.0", "只省最后一位的 0，不连省两位");
+        assert_eq!(
+            display_version("1.0.0"),
+            "1.0",
+            "只省最后一位的 0，不连省两位"
+        );
     }
 
     /// 标题是「程序名 + 一个英文空格 + 版本号」。程序名不带空格，所以从**最后一个**

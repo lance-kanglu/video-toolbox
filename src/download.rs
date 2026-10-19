@@ -19,13 +19,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::ResponseExt as _;
-use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 use yt_dlp::VideoSelection as _;
 use yt_dlp::client::deps::{Libraries, LibraryInstaller};
 use yt_dlp::events::DownloadEvent;
 use yt_dlp::model::selector::{
     AudioCodecPreference, AudioQuality, VideoCodecPreference, VideoQuality,
 };
+use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 
 /// 下载页「执行操作」下拉菜单在共享状态里的键。
 pub const ACTION_KEY: &str = "download-action";
@@ -70,7 +70,10 @@ impl DownloadAction {
     }
 
     pub fn wants_audio(self) -> bool {
-        matches!(self, Self::AudioOnly | Self::AudioWithSummary | Self::VideoWithSummary)
+        matches!(
+            self,
+            Self::AudioOnly | Self::AudioWithSummary | Self::VideoWithSummary
+        )
     }
 
     pub fn wants_transcript(self) -> bool {
@@ -459,15 +462,15 @@ async fn redownload(
             match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
                 Some(format) => {
                     // 中间流单独起名，不能盖掉记录里已有的 video.mp4 与 audio.*。
-                    let stream =
-                        folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
+                    let stream = folder.join(format!(
+                        "video_stream.{}",
+                        format.download_info.ext.as_str()
+                    ));
                     download_stream(&target, format, &stream).await?;
 
                     let audio_format = video
                         .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
-                        .ok_or_else(|| {
-                            RunError::Failed("该视频没有可用的纯音频流".to_string())
-                        })?;
+                        .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
                     let audio_stream = folder.join(format!(
                         "audio_stream.{}",
                         audio_format.download_info.ext.as_str()
@@ -493,11 +496,9 @@ async fn redownload(
                 }
                 None => {
                     // 只剩音视频合流格式时它自带音频，下下来就是成品。
-                    let format = muxed_format(&video).ok_or_else(|| {
-                        RunError::Failed("该视频没有可用的视频流".to_string())
-                    })?;
-                    let path =
-                        folder.join(format!("video.{}", format.download_info.ext.as_str()));
+                    let format = muxed_format(&video)
+                        .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
+                    let path = folder.join(format!("video.{}", format.download_info.ext.as_str()));
                     download_stream(&target, format, &path).await?;
                     record.video = Some(path);
                 }
@@ -509,18 +510,15 @@ async fn redownload(
                 .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
             {
                 Some(format) => {
-                    let path =
-                        folder.join(format!("audio.{}", format.download_info.ext.as_str()));
+                    let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
                     download_stream(&target, format, &path).await?;
                     path
                 }
                 None => {
                     set_phase(state, Phase::Downloading, 2.0, "正在下载合流文件…");
-                    let format = muxed_format(&video).ok_or_else(|| {
-                        RunError::Failed("该视频没有可用的纯音频流".to_string())
-                    })?;
-                    let temp =
-                        folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
+                    let format = muxed_format(&video)
+                        .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
+                    let temp = folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
                     download_stream(&target, format, &temp).await?;
                     set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
                     let audio = folder.join("audio.m4a");
@@ -646,8 +644,10 @@ async fn download_with(
         match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
             Some(format) => {
                 // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
-                let path =
-                    folder.join(format!("video_stream.{}", format.download_info.ext.as_str()));
+                let path = folder.join(format!(
+                    "video_stream.{}",
+                    format.download_info.ext.as_str()
+                ));
                 download_stream(&target, format, &path).await?;
                 video_stream = Some(path);
             }
@@ -733,14 +733,16 @@ async fn download_with(
 
     let mut transcript = None;
     if action.wants_transcript() {
-        let audio = audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
+        let audio =
+            audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
         let text = transcribe(request, &audio, state, control).await?;
         write_transcript(&folder, record, &text).await?;
         transcript = Some(text);
     }
 
     let summary = if action.wants_summary() {
-        let text = transcript.ok_or_else(|| RunError::Failed("没有转写文字可供总结".to_string()))?;
+        let text =
+            transcript.ok_or_else(|| RunError::Failed("没有转写文字可供总结".to_string()))?;
         let content = summarize(request, &text, state, control).await?;
         write_summary(&folder, record, &content).await?;
         Some(content)
@@ -1734,8 +1736,8 @@ fn douyin_video(media: DouyinMedia) -> Result<yt_dlp::model::Video, String> {
         "_version": {"version": "", "repository": "yt-dlp/yt-dlp"},
         "_type": "video"
     });
-    let mut video: yt_dlp::model::Video = serde_json::from_value(value)
-        .map_err(|error| format!("构造抖音视频信息失败：{error}"))?;
+    let mut video: yt_dlp::model::Video =
+        serde_json::from_value(value).map_err(|error| format!("构造抖音视频信息失败：{error}"))?;
     for format in &mut video.formats {
         format.video_id = Some(video.id.clone());
     }
@@ -1756,7 +1758,12 @@ async fn fetch_video_ytdlp(
     use std::process::Stdio;
 
     let mut command = tokio::process::Command::new(ytdlp);
-    command.args(["--no-progress", "--no-warnings", "--no-playlist", "--dump-single-json"]);
+    command.args([
+        "--no-progress",
+        "--no-warnings",
+        "--no-playlist",
+        "--dump-single-json",
+    ]);
     if let Some(cookies) = cookies {
         command.arg(format!("--cookies={}", cookies.display()));
     }
@@ -1790,8 +1797,8 @@ async fn fetch_video_ytdlp(
     normalize_integers(&mut value);
     fill_video_defaults(&mut value);
     fill_thumbnail_defaults(&mut value);
-    let mut video: yt_dlp::model::Video = serde_json::from_value(value)
-        .map_err(|error| format!("解析视频信息失败：{error}"))?;
+    let mut video: yt_dlp::model::Video =
+        serde_json::from_value(value).map_err(|error| format!("解析视频信息失败：{error}"))?;
     for format in &mut video.formats {
         format.video_id = Some(video.id.clone());
     }
@@ -1809,13 +1816,19 @@ fn fill_video_defaults(value: &mut serde_json::Value) {
     ensure_string(object, "extractor_key", "");
     ensure_bool(object, "playable_in_embed", false);
 
-    if !object.get("_version").is_some_and(|version| version.is_object()) {
+    if !object
+        .get("_version")
+        .is_some_and(|version| version.is_object())
+    {
         object.insert(
             "_version".to_string(),
             serde_json::json!({"version": "", "repository": ""}),
         );
     }
-    if let Some(version) = object.get_mut("_version").and_then(|value| value.as_object_mut()) {
+    if let Some(version) = object
+        .get_mut("_version")
+        .and_then(|value| value.as_object_mut())
+    {
         ensure_string(version, "version", "");
         ensure_string(version, "repository", "");
     }
@@ -1852,9 +1865,7 @@ fn fill_thumbnail_defaults(value: &mut serde_json::Value) {
             .entry("preference")
             .or_insert_with(|| serde_json::json!(0));
         object.entry("id").or_insert_with(|| serde_json::json!(""));
-        object
-            .entry("url")
-            .or_insert_with(|| serde_json::json!(""));
+        object.entry("url").or_insert_with(|| serde_json::json!(""));
     }
 }
 

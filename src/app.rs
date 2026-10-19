@@ -826,12 +826,8 @@ impl AppView {
             state
         });
         let download_buttons = cx.new(|_| GradientButtonState::new());
-        let download_url = cleanable_text_field(
-            cx,
-            window,
-            "",
-            "例如 https://www.bilibili.com/video/BV...",
-        );
+        let download_url =
+            cleanable_text_field(cx, window, "", "例如 https://www.bilibili.com/video/BV...");
         let download_cookies = text_field(cx, window, "", "可留空", false);
         let download_cookies_browse = {
             let weak = weak.clone();
@@ -855,12 +851,8 @@ impl AppView {
                     })
             })
         };
-        let download_start_disabled = cx.new(|_| {
-            GradientButton::new()
-                .primary()
-                .label("开始")
-                .disabled(true)
-        });
+        let download_start_disabled =
+            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
         let download_reset = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -882,11 +874,8 @@ impl AppView {
                     })
             })
         };
-        let download_terminate_disabled = cx.new(|_| {
-            GradientButton::new()
-                .label("终止")
-                .disabled(true)
-        });
+        let download_terminate_disabled =
+            cx.new(|_| GradientButton::new().label("终止").disabled(true));
         let download_progress = cx.new(|_| ThemeProgress::new());
         let download_table = cx.new(|cx| {
             TableState::new(DownloadsTable::new(weak.clone()), window, cx)
@@ -935,8 +924,7 @@ impl AppView {
                 GradientButton::new()
                     .label("浏览")
                     .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.browse_convert_dir(cx))
-                            .ok();
+                        weak.update(cx, |this, cx| this.browse_convert_dir(cx)).ok();
                     })
             })
         };
@@ -981,11 +969,8 @@ impl AppView {
                     })
             })
         };
-        let convert_browse_disabled = cx.new(|_| {
-            GradientButton::new()
-                .label("浏览")
-                .disabled(true)
-        });
+        let convert_browse_disabled =
+            cx.new(|_| GradientButton::new().label("浏览").disabled(true));
         let convert_open = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -1009,12 +994,8 @@ impl AppView {
                     })
             })
         };
-        let convert_start_disabled = cx.new(|_| {
-            GradientButton::new()
-                .primary()
-                .label("开始")
-                .disabled(true)
-        });
+        let convert_start_disabled =
+            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
         let convert_pause = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -1025,11 +1006,7 @@ impl AppView {
                     })
             })
         };
-        let convert_pause_disabled = cx.new(|_| {
-            GradientButton::new()
-                .label("暂停")
-                .disabled(true)
-        });
+        let convert_pause_disabled = cx.new(|_| GradientButton::new().label("暂停").disabled(true));
         let convert_abort = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -1040,11 +1017,7 @@ impl AppView {
                     })
             })
         };
-        let convert_abort_disabled = cx.new(|_| {
-            GradientButton::new()
-                .label("中止")
-                .disabled(true)
-        });
+        let convert_abort_disabled = cx.new(|_| GradientButton::new().label("中止").disabled(true));
         let convert_table = cx.new(|cx| {
             TableState::new(ConvertTable::new(weak.clone()), window, cx)
                 .row_selectable(true)
