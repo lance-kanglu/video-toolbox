@@ -9,10 +9,82 @@
 //!    比不做更糟。界面只认 [`mica_active`] 这一个状态量。
 
 use gpui_kit::*;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 材质真的被 DWM 收下了 (而不是系统够不够格)。
 static MICA_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 承载本进程与所有子进程的 Job Object；句柄活到进程退出，
+/// 最后一个句柄关闭时 Windows 会按 `KILL_ON_JOB_CLOSE` 清掉剩下的子进程。
+static CHILD_JOB: OnceLock<isize> = OnceLock::new();
+
+/// 把当前进程放进一个「关闭即杀」的 Job Object。
+///
+/// 下载 / 转换 / Whisper 的子进程都继承这个 Job：关窗、崩溃或被结束进程时，
+/// ffmpeg 与 Whisper-Server 不会变成孤儿继续写盘。进程可能已经被外部 Job 包住
+/// (CI、某些终端)，`AssignProcessToJobObject` 会失败，此时只记日志并放弃。
+pub fn init_child_reaper() -> bool {
+    #[cfg(windows)]
+    {
+        if CHILD_JOB.get().is_some() {
+            return true;
+        }
+        let job = unsafe { ffi::CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job == 0 {
+            crate::logger::warn(format!(
+                "创建 Job Object 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+            return false;
+        }
+
+        let mut info = ffi::JobExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = ffi::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            ffi::SetInformationJobObject(
+                job,
+                ffi::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<ffi::JobExtendedLimitInformation>() as u32,
+            )
+        };
+        if configured == 0 {
+            crate::logger::warn(format!(
+                "配置 Job Object 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+            unsafe { ffi::CloseHandle(job) };
+            return false;
+        }
+
+        let assigned = unsafe { ffi::AssignProcessToJobObject(job, ffi::GetCurrentProcess()) };
+        if assigned == 0 {
+            crate::logger::warn(format!(
+                "把本进程放进 Job Object 失败 (可能已被外部 Job 包住)：{}",
+                std::io::Error::last_os_error()
+            ));
+            unsafe { ffi::CloseHandle(job) };
+            return false;
+        }
+
+        if CHILD_JOB.set(job).is_err() {
+            unsafe { ffi::CloseHandle(job) };
+            return false;
+        }
+        crate::logger::info("已启用 Job Object：子进程随本进程退出");
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Job Object 是否真的挂上了；排查孤儿进程时看它。
+pub fn child_reaper_active() -> bool {
+    CHILD_JOB.get().is_some()
+}
 
 /// `DWMWA_SYSTEMBACKDROP_TYPE` 到 Windows 11 22H2 (build 22621) 才有。
 const MICA_MIN_BUILD: u32 = 22621;
@@ -229,6 +301,63 @@ mod ffi {
     pub const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
     pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
 
+    /// 最后一个 Job 句柄关闭时杀掉 Job 内剩余进程。
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> isize;
+        pub fn SetInformationJobObject(
+            job: isize,
+            info_class: u32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        pub fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        pub fn GetCurrentProcess() -> isize;
+        pub fn CloseHandle(handle: isize) -> i32;
+    }
+
+    /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`；字段顺序与 Win32 头文件一致。
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    /// `IO_COUNTERS`。
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`。
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobExtendedLimitInformation {
+        pub basic_limit_information: JobBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
     #[link(name = "advapi32")]
     unsafe extern "system" {
         pub fn RegGetValueW(
@@ -358,6 +487,16 @@ mod tests {
         assert_eq!(abgr_to_rgb(0x00D47800), 0x0000_78D4);
         assert_eq!(abgr_to_rgb(0xFF00B9FF), 0x00FF_B900);
         assert_eq!(abgr_to_rgb(0xFFC06700), 0x0000_67C0);
+    }
+
+    /// FFI 结构一旦对齐错了，SetInformationJobObject 会静默失败，子进程照样成孤儿。
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn job_object_struct_matches_the_win32_64bit_layout() {
+        assert_eq!(
+            std::mem::size_of::<super::ffi::JobExtendedLimitInformation>(),
+            144
+        );
     }
 
     #[test]

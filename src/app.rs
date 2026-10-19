@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
 pub const PAGE_ENV: &str = "VIDEO_TOOLBOX_PAGE";
@@ -655,6 +655,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let weak = cx.entity().downgrade();
+        // 关窗前先给后台任务发取消信号；真正的子进程由 Job Object 兜底清掉。
+        {
+            let weak = weak.clone();
+            window.on_window_should_close(cx, move |_window, cx| {
+                weak.update(cx, |this, cx| this.cancel_running_jobs(cx))
+                    .ok();
+                true
+            });
+        }
         let page = Page::from_env().unwrap_or(Page::Info);
         // 截图核对用：跳过点击那一步，但走的还是按钮同一个窗口层调用。
         let pinned = startup_pinned(window);
@@ -1276,6 +1285,22 @@ impl AppView {
             settings_sections: SectionScroll::default(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// 窗口关闭：通知正在跑的任务收尾，别让 ffmpeg / Whisper 继续写盘。
+    fn cancel_running_jobs(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.download_control {
+            control.cancel();
+        }
+        if let Some(cancel) = &self.convert_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        // 转换线程在文件边界上检查 pause，先置位让它别开始下一个文件。
+        if let Some(pause) = &self.convert_pause_signal {
+            pause.store(true, Ordering::SeqCst);
+        }
+        crate::logger::info("窗口关闭：已通知后台任务停止");
+        self.set_status("正在退出，已通知后台任务停止", cx);
     }
 
     pub(crate) fn select_page(&mut self, index: usize, cx: &mut Context<Self>) {

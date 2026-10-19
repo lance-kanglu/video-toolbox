@@ -34,6 +34,17 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         config.dir.display()
     ));
+    // 子进程 (ffmpeg / Whisper-Server / yt-dlp) 的生命周期挂到本进程上：
+    // 关窗、崩溃或被任务管理器结束时都不留孤儿。
+    platform::init_child_reaper();
+    logger::info(format!(
+        "子进程回收：{}",
+        if platform::child_reaper_active() {
+            "Job Object"
+        } else {
+            "未启用 (关窗取消 + 超时)"
+        }
+    ));
     // 系统够格才按非不透明创建；挂不上会由 apply_mica 还原成不透明。
     let background = if platform::mica_supported() {
         WindowBackgroundAppearance::MicaBackdrop
