@@ -147,7 +147,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 
 ### 设置界面
 
-- 左侧导航顶部是 `text_base()` 的「设置导航」标题，底色浅色取主题灰、深色固定 `#232323`；导航项 32px 高、`px_3` 圆角，选中铺 `accent` 底 + `accent_foreground` 文字 + MEDIUM 字重，未选中是 `muted_foreground`、悬停时同样铺 `accent`；点导航项会把右栏滚到对应一节；
+- 左侧导航顶部是 `text_base()` 的「设置导航」标题，底色浅色取主题灰、深色固定 `#232323`；导航项 32px 高、12px 横向内边距，未选中是 `muted_foreground` 文字，悬停、按下与选中都只换成 `accent_foreground` 文字、不铺任何底色；点导航项会把右栏滚到对应一节；
 - **外部工具**：FFmpeg / FFprobe / MediaInfo / Whisper-Server / yt-dlp / Node.js 六个路径，顺序即解析优先级的一半。优先从环境变量读取，其次按 PATH 搜索，再次用配置目录 `bin` 下由程序托管的那一份；都没有时 FFmpeg 与 yt-dlp 会在第一次下载任务里由 `yt-dlp` crate 在后台自动下载。「浏览」手动选择可执行文件，「自动」重新检测；手动指定的路径写入配置文件，字段为 `null` 表示重新跟随自动检测；Node.js 与其它工具一样可以「浏览」指定，解析到的路径在取元数据时以 `--no-js-runtimes --js-runtimes=node:<路径>` 交给 yt-dlp (先清空 yt-dlp 默认启用的 deno，否则装了 deno 的机器会一直选 deno)，输入框空白时提示「未检测到 Node.js，YouTube 的部分格式将取不到」；
 - **Whisper 参数**：模型 (`tiny` / `base` / `small` / `medium` / `large-v3` / `distil-large-v3`)、语言 (`auto` / `zh` / `en` / `ja`)、设备 (`auto` / `cpu` / `cuda`)，三个下拉菜单三等分一行。服务由程序按需拉起：参数变化或服务没响应时重启，端口上已有别人启动的 Whisper 服务则直接复用；本程序启动的服务在窗口关闭时一并结束；
 - **AI 模型**：API 地址、API Key (默认打码，点眼睛显示)、模型名与提示词。总结请求只发各服务商都认的 `model` / `messages` / `temperature` / `stream`，超时 180 秒，429 与 5xx 自动重试；
