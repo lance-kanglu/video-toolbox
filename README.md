@@ -77,7 +77,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 - 顶栏「浅色 | 深色」左侧是置顶开关：按下后窗口保持在其他窗口之上，按钮原位换成 `pin-off` 图标；再按一次取消置顶，换回 `pin` 图标。状态栏回报「窗口已置顶 / 已取消置顶」，系统没接受请求时按钮保持原状；
 - 启动时读取系统主题色并写成 primary 颜色；表格 / 列表的选中底色与右击聚焦边框也从它推导 (底色 20%、边框 30%)；
 - 顶栏下边与状态栏上边各有一条 1px 分隔线；状态栏左侧是操作提示，右侧只显示「共 N 条」；浅色模式下状态栏文字固定 `#333333`；
-- 顶栏与状态栏透出 Windows 11 的 Mica 系统材质 (build 22621 起)，内容区保持不透明；系统不支持时整窗退回不透明底色。
+- 顶栏与状态栏透出 Windows 11 的 Mica 系统材质 (build 22621 起)，内容区保持不透明 (深色主体区固定 `#0f0f0f`)；系统不支持时整窗退回不透明底色。
 
 ### 信息界面
 
@@ -147,7 +147,7 @@ pwsh -NoProfile -File .\utils\drop.ps1
 
 ### 设置界面
 
-- 左侧导航顶部是 `text_base()` 的「设置导航」标题，底色浅色取主题灰、深色固定 `#232323`；导航项 32px 高、12px 横向内边距，未选中是 `muted_foreground` 文字，悬停、按下与选中都只换成 `accent_foreground` 文字、不铺任何底色；点导航项会把右栏滚到对应一节；
+- 左侧导航顶部是 `text_base()` 的「设置导航」标题，底色浅色取主题灰、深色固定 `#191919`；导航项 32px 高、12px 横向内边距，未选中是 `muted_foreground` 文字，悬停、按下与选中都只换成 `accent_foreground` 文字、不铺任何底色；点导航项会把右栏滚到对应一节；
 - **外部工具**：FFmpeg / FFprobe / MediaInfo / Whisper-Server / yt-dlp / Node.js 六个路径，顺序即解析优先级的一半。优先从环境变量读取，其次按 PATH 搜索，再次用配置目录 `bin` 下由程序托管的那一份；都没有时 FFmpeg 与 yt-dlp 会在第一次下载任务里由 `yt-dlp` crate 在后台自动下载。「浏览」手动选择可执行文件，「自动」重新检测；手动指定的路径写入配置文件，字段为 `null` 表示重新跟随自动检测；Node.js 与其它工具一样可以「浏览」指定，解析到的路径在取元数据时以 `--no-js-runtimes --js-runtimes=node:<路径>` 交给 yt-dlp (先清空 yt-dlp 默认启用的 deno，否则装了 deno 的机器会一直选 deno)，输入框空白时提示「未检测到 Node.js，YouTube 的部分格式将取不到」；
 - **Whisper 参数**：模型 (`tiny` / `base` / `small` / `medium` / `large-v3` / `distil-large-v3`)、语言 (`auto` / `zh` / `en` / `ja`)、设备 (`auto` / `cpu` / `cuda`)，三个下拉菜单三等分一行。服务由程序按需拉起：参数变化或服务没响应时重启，端口上已有别人启动的 Whisper 服务则直接复用；本程序启动的服务在窗口关闭时一并结束；
 - **AI 模型**：API 地址、API Key (默认打码，点眼睛显示)、模型名与提示词。总结请求只发各服务商都认的 `model` / `messages` / `temperature` / `stream`，超时 180 秒，429 与 5xx 自动重试；
@@ -274,7 +274,7 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 - 信息界面：直接在表格上拖放分析、列排序与列宽调整、条目右键菜单 (复制信息标签 / 删除条目，无图标，删除项用语义色)，以及表格下方的「全部复制」「清空列表」「撤销操作」；
 - 下载界面：左侧「下载导航」与设置页同款，视频链接、cookies.txt 路径 (输入框 + 「浏览」) 与「执行操作」下拉菜单三等分一行，默认「下载音频并总结」；「开始」「重置」在左、「终止」在右，任务进行中「开始」禁用、「终止」可用，空闲时反过来；进度条只在任务运行期间出现，完成或终止后消失；随内容长高的总结预览 Markdown 区与固定高度的下载管理表格；总结预览先丢掉 Markdown 第一行，正文 `text_sm`、二级标题 `text_base`、三级及之后 `text_sm`；右击记录可打开目录、预览总结、重新转写、重新总结或删除记录；
 - 下载链路：`yt-dlp` crate 取元数据与抓流、ffmpeg 合流、Whisper-Server 转写、OpenAI 兼容接口总结，四类文件按视频标题分目录保存，记录写入 `downloads.json`；
-- 设置界面：左侧带「设置导航」标题的灰色导航 (深色 `#232323`) 与「外部工具 / Whisper 参数 / AI 模型 / 保存」四节，导航项可点击并滚动到对应一节；FFmpeg / FFprobe / MediaInfo / Whisper-Server / yt-dlp / Deno 六个路径用 `DoubleBorderInput`，「浏览」「自动」无图标并靠右对齐 (Deno 路径经 `--js-runtimes` 传给 yt-dlp，缺失时提示 YouTube 功能不完整)；Whisper 三个下拉菜单三等分一行，与 AI 四个输入框、下载保存目录、转换保存目录一样即时写回配置；「保存」一节最上面是只读的配置保存目录与「打开」按钮；
+- 设置界面：左侧带「设置导航」标题的灰色导航 (深色 `#191919`) 与「外部工具 / Whisper 参数 / AI 模型 / 保存」四节，导航项可点击并滚动到对应一节；FFmpeg / FFprobe / MediaInfo / Whisper-Server / yt-dlp / Deno 六个路径用 `DoubleBorderInput`，「浏览」「自动」无图标并靠右对齐 (Deno 路径经 `--js-runtimes` 传给 yt-dlp，缺失时提示 YouTube 功能不完整)；Whisper 三个下拉菜单三等分一行，与 AI 四个输入框、下载保存目录、转换保存目录一样即时写回配置；「保存」一节最上面是只读的配置保存目录与「打开」按钮；
 - 启动跟随系统深浅色与主题色，顶栏与状态栏挂 Windows 11 Mica 材质；
 - 状态栏左侧显示操作提示、右侧只显示「共 N 条」，浅色模式文字固定 `#333333`；
 - 运行日志写到配置目录的 `logs\video-toolbox.log` (启动环境、工具解析结果、任务阶段与失败原因，2 MB 轮转)；
