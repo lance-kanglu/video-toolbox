@@ -304,15 +304,11 @@ impl AppView {
             "download-page",
             &self.download_sections,
             [
-                self.form_section(palette, action, cx),
+                self.form_section(palette, action, column_width, cx),
                 self.summary_section(palette, cx),
                 self.manage_section(palette),
             ],
         ))
-        // 焦点不在输入框里时也能 Ctrl+V 把链接粘进来；输入框自己的原生粘贴优先。
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            this.handle_paste_link_key(event, window, cx);
-        }))
         .into_any_element()
     }
 
@@ -321,6 +317,7 @@ impl AppView {
         &self,
         palette: Palette,
         action: AnyElement,
+        column_width: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // 任务收尾期间 (`download_job` 还在) 也不能再起一个：终止后旧线程可能仍在
@@ -342,7 +339,7 @@ impl AppView {
             download::QUALITY_KEY,
             &DownloadQuality::LABELS,
             "选择画质",
-            px(220.),
+            column_width,
             Size::Medium,
             self.download_job.is_some(),
             cx,
@@ -363,31 +360,21 @@ impl AppView {
                         .flex_1()
                         .min_w(px(0.))
                         .gap(px(4.))
+                        .child(div().text_sm().text_color(palette.text).child("视频链接"))
                         .child(
                             h_flex()
                                 .w_full()
                                 .items_center()
-                                .gap(px(6.))
-                                .child(div().text_sm().text_color(palette.text).child("视频链接"))
+                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .id("download-paste-link")
-                                        .text_xs()
-                                        .text_color(palette.accent_foreground)
-                                        .cursor_pointer()
-                                        .child("粘贴")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.paste_link(window, cx);
-                                        })),
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(self.download_url.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.muted)
-                                        .child("Ctrl+V"),
-                                ),
+                                .child(self.download_paste.clone())
+                                .into_any_element(),
                         )
-                        .child(self.download_url.clone())
                         .into_any_element(),
                 )
                 .child(field_column(
@@ -413,7 +400,11 @@ impl AppView {
                 .w_full()
                 .items_end()
                 .mt(px(8.))
-                .child(div().w(px(220.)).child(field_column("画质", palette, quality))),
+                .child(
+                    div()
+                        .w(column_width)
+                        .child(field_column("画质", palette, quality)),
+                ),
         )
         .child(
             h_flex()
@@ -558,31 +549,6 @@ impl AppView {
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.set_status("已从剪贴板粘贴视频链接", cx);
-    }
-
-    /// 下载页的全局 Ctrl+V：焦点在输入框里时让输入框自己处理，避免粘两遍。
-    fn handle_paste_link_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let paste = (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-            && event.keystroke.key.eq_ignore_ascii_case("v");
-        if !paste {
-            return;
-        }
-        let url_focus = field_input(&self.download_url, cx)
-            .read(cx)
-            .focus_handle(cx);
-        let cookies_focus = field_input(&self.download_cookies, cx)
-            .read(cx)
-            .focus_handle(cx);
-        if matches!(window.focused(cx), Some(focus) if focus == url_focus || focus == cookies_focus)
-        {
-            return;
-        }
-        self.paste_link(window, cx);
     }
 
     /// 按当前表单起一次下载。

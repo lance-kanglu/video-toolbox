@@ -543,6 +543,8 @@ pub(crate) struct AppView {
     pub(crate) download_url: Entity<DoubleBorderInput>,
     pub(crate) download_cookies: Entity<DoubleBorderInput>,
     pub(crate) download_cookies_browse: Entity<GradientButton>,
+    /// 视频链接输入框后面的「粘贴」按钮。
+    pub(crate) download_paste: Entity<GradientButton>,
     /// 下拉菜单的选中项与展开状态、按钮的按下 / 悬停状态都由样式库的共享实体持有。
     pub(crate) download_selects: Entity<GradientSelectState>,
     pub(crate) download_buttons: Entity<GradientButtonState>,
@@ -859,6 +861,16 @@ impl AppView {
                     .label("浏览")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_cookies(cx)).ok();
+                    })
+            })
+        };
+        let download_paste = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("粘贴")
+                    .on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.paste_link(window, cx)).ok();
                     })
             })
         };
@@ -1242,6 +1254,7 @@ impl AppView {
             download_url,
             download_cookies,
             download_cookies_browse,
+            download_paste,
             download_selects,
             download_buttons,
             download_start,
