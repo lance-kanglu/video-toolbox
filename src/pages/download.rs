@@ -6,8 +6,8 @@
 
 use crate::app::{AppView, field_input, field_text};
 use crate::download::{
-    self, DownloadAction, DownloadRecord, JobControl, JobOutcome, JobRequest, JobState, JobTask,
-    Phase,
+    self, DownloadAction, DownloadQuality, DownloadRecord, JobControl, JobOutcome, JobRequest,
+    JobState, JobTask, Phase,
 };
 use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
@@ -270,7 +270,8 @@ impl TableDelegate for DownloadsTable {
 impl AppView {
     pub(crate) fn download_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        let busy = self.download_phase.is_busy();
+        // 任务收尾期间 (`download_job` 还在) 也不让改选项，避免看起来像能起新任务。
+        let busy = self.download_job.is_some();
         // 顶栏的折叠开关收起左侧导航时，右栏按整宽分配等分控件。
         let collapsed = self.nav_collapsed(cx);
         // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
@@ -335,6 +336,17 @@ impl AppView {
         } else {
             self.download_terminate_disabled.clone()
         };
+        let quality = gradient_select(
+            &self.download_buttons,
+            &self.download_selects,
+            download::QUALITY_KEY,
+            &DownloadQuality::LABELS,
+            "选择画质",
+            px(220.),
+            Size::Medium,
+            self.download_job.is_some(),
+            cx,
+        );
         section(
             "下载视频",
             "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
@@ -395,6 +407,13 @@ impl AppView {
                         .into_any_element(),
                 ))
                 .child(field_column("执行操作", palette, action)),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_end()
+                .mt(px(8.))
+                .child(div().w(px(220.)).child(field_column("画质", palette, quality))),
         )
         .child(
             h_flex()
@@ -596,12 +615,19 @@ impl AppView {
                 .selected(download::ACTION_KEY)
                 .unwrap_or(DownloadAction::DEFAULT_INDEX),
         );
+        let quality = DownloadQuality::from_index(
+            self.download_selects
+                .read(cx)
+                .selected(download::QUALITY_KEY)
+                .unwrap_or(0),
+        );
 
         self.start_job(
             JobTask::Download {
                 url,
                 cookies,
                 action,
+                quality,
             },
             "下载",
             cx,
@@ -815,6 +841,7 @@ impl AppView {
         cookies.update(cx, |state, cx| state.set_value(String::new(), window, cx));
         self.download_selects.update(cx, |state, cx| {
             state.set_selected(download::ACTION_KEY, DownloadAction::DEFAULT_INDEX);
+            state.set_selected(download::QUALITY_KEY, 0);
             cx.notify();
         });
         self.set_status("已重置下载表单", cx);

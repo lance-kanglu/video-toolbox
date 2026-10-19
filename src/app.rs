@@ -841,6 +841,7 @@ impl AppView {
         let download_selects = cx.new(|_| {
             let mut state = GradientSelectState::new();
             state.set_selected(download::ACTION_KEY, DownloadAction::DEFAULT_INDEX);
+            state.set_selected(download::QUALITY_KEY, 0);
             // 设置页 Whisper 那三个下拉菜单与下载页共用同一份状态，用不同的 key 区分。
             state.set_selected(WHISPER_MODEL_KEY, config.whisper.model_index());
             state.set_selected(WHISPER_LANGUAGE_KEY, config.whisper.language_index());

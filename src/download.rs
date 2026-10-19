@@ -29,6 +29,8 @@ use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 
 /// 下载页「执行操作」下拉菜单在共享状态里的键。
 pub const ACTION_KEY: &str = "download-action";
+/// 下载页「画质」下拉菜单在共享状态里的键。
+pub const QUALITY_KEY: &str = "download-quality";
 
 /// yt-dlp 取元数据的预算；卡住的 yt-dlp 不能让状态栏永远停在「正在解析」。
 const METADATA_TIMEOUT: Duration = Duration::from_secs(600);
@@ -90,6 +92,39 @@ impl DownloadAction {
 
     pub fn wants_summary(self) -> bool {
         matches!(self, Self::AudioWithSummary | Self::VideoWithSummary)
+    }
+}
+
+/// 下载画质：只影响视频流，音频仍取最佳。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DownloadQuality {
+    #[default]
+    Best,
+    High,
+    Medium,
+    Low,
+}
+
+impl DownloadQuality {
+    /// 选项顺序与界面下拉菜单一致。
+    pub const LABELS: [&'static str; 4] = ["最佳画质", "1080p", "720p", "480p"];
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::High,
+            2 => Self::Medium,
+            3 => Self::Low,
+            _ => Self::Best,
+        }
+    }
+
+    pub fn video_quality(self) -> VideoQuality {
+        match self {
+            Self::Best => VideoQuality::Best,
+            Self::High => VideoQuality::High,
+            Self::Medium => VideoQuality::Medium,
+            Self::Low => VideoQuality::Low,
+        }
     }
 }
 
@@ -170,6 +205,7 @@ pub enum JobTask {
         url: String,
         cookies: Option<PathBuf>,
         action: DownloadAction,
+        quality: DownloadQuality,
     },
     /// 只重跑转写，适用于转写文件缺失的记录。
     Retranscribe { record: DownloadRecord },
@@ -366,12 +402,14 @@ async fn run(
             url,
             cookies,
             action,
+            quality,
         } => {
             run_download(
                 request,
                 url,
                 cookies.as_deref(),
                 *action,
+                *quality,
                 state,
                 control,
                 record,
@@ -558,11 +596,13 @@ fn audio_of(record: &DownloadRecord) -> Result<PathBuf, RunError> {
         .ok_or_else(|| RunError::Failed("该记录里没有可用的音频文件".to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_download(
     request: &JobRequest,
     url: &str,
     cookies: Option<&Path>,
     action: DownloadAction,
+    quality: DownloadQuality,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
@@ -594,6 +634,7 @@ async fn run_download(
         url,
         cookies,
         action,
+        quality,
         &downloader,
         &ytdlp,
         &ffmpeg,
@@ -612,6 +653,7 @@ async fn download_with(
     url: &str,
     cookies: Option<&Path>,
     action: DownloadAction,
+    quality: DownloadQuality,
     downloader: &Downloader,
     ytdlp: &Path,
     ffmpeg: &Path,
@@ -649,7 +691,7 @@ async fn download_with(
     let mut video_stream = None;
     let mut muxed_video = None;
     if action.wants_video() {
-        match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
+        match video.select_video_format(quality.video_quality(), VideoCodecPreference::Any) {
             Some(format) => {
                 // 中间流单独起名：合成输出是 video.mp4，不能与输入同名。
                 let path = folder.join(format!(
@@ -2132,9 +2174,9 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadAction, clean_title, cookie_header_from_text, douyin_id_from_url, douyin_video,
-        host_of, js_runtime_args, load_records, parse_douyin_router_data, prefer_douyin_hd,
-        save_records, stream_referer,
+        DownloadAction, DownloadQuality, clean_title, cookie_header_from_text, douyin_id_from_url,
+        douyin_video, host_of, js_runtime_args, load_records, parse_douyin_router_data,
+        prefer_douyin_hd, save_records, stream_referer,
     };
 
     #[test]
@@ -2300,6 +2342,18 @@ mod tests {
     }
 
     #[test]
+    fn quality_indices_map_to_yt_dlp_selectors() {
+        assert_eq!(DownloadQuality::from_index(0), DownloadQuality::Best);
+        assert_eq!(DownloadQuality::from_index(1), DownloadQuality::High);
+        assert_eq!(DownloadQuality::from_index(2), DownloadQuality::Medium);
+        assert_eq!(DownloadQuality::from_index(3), DownloadQuality::Low);
+        assert_eq!(
+            DownloadQuality::High.video_quality(),
+            yt_dlp::model::selector::VideoQuality::High
+        );
+    }
+
+    #[test]
     fn actions_map_to_their_file_set() {
         let audio_summary = DownloadAction::from_index(DownloadAction::DEFAULT_INDEX);
         assert_eq!(audio_summary, DownloadAction::AudioWithSummary);
@@ -2438,6 +2492,7 @@ mod tests {
                 url,
                 cookies,
                 action,
+                quality: super::DownloadQuality::Best,
             },
         );
         let outcome = run_job(request);
