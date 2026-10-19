@@ -33,16 +33,23 @@ impl AppView {
                     .gap(px(6.))
                     .child(section_title("视频分析", palette))
                     .child(section_desc(
-                        "请将视频文件拖动到下方，或点「选择文件」；右击执行更多操作",
+                        "请将视频文件拖动到下方，或点「选择文件」，右击执行更多操作",
                         palette,
                     ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .mt(px(4.))
+                            .child(self.info_pick.clone()),
+                    )
                     .child(
                         div()
                             .id("info-table-drop")
                             .flex_1()
                             .min_h(px(160.))
                             .w_full()
-                            .mt(px(4.))
+                            .mt(px(6.))
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                                 this.handle_drop(paths, window, cx);
                             }))
@@ -58,7 +65,6 @@ impl AppView {
                                 h_flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(self.info_pick.clone())
                                     .child(self.copy_all.clone())
                                     .child(self.clear_all.clone()),
                             )
