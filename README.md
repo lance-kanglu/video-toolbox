@@ -1,7 +1,5 @@
 # video-toolbox
 
-[![CI](https://github.com/lance-kanglu/video-toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/lance-kanglu/video-toolbox/actions/workflows/ci.yml)
-
 视频工具箱：把视频文件拖进窗口即可读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率；也可以填一个 B 站 / YouTube / 抖音链接，走 **yt-dlp 下载 → Whisper 本地转写 → AI 模型总结** 这条链路，并把每次下载的四个文件统一管理起来；还可以把视频转成 MP4，**ffmpeg 压制 → 内封字幕烧录**，逐文件显示进度、速度与剩余时间。
 
 > 当前版本：**v1.4** (版本号以 `Cargo.toml` 为准)
