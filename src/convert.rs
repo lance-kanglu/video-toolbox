@@ -21,20 +21,6 @@ pub const PRESET_LABELS: [&str; 3] = ["SVT-AV1 压制", "H.264 压制", "H.265 �
 /// 音频下拉菜单的文字：第一项是 AAC 重编码，第二项是复制原音轨。
 pub const AUDIO_LABELS: [&str; 2] = ["AAC 重编码", "复制原音轨"];
 
-/// 转换页下拉菜单在共享状态实体里的键。
-pub const PRESET_KEY: &str = "convert-preset";
-pub const AUDIO_KEY: &str = "convert-audio";
-pub const SPEED_KEYS: [&str; 3] = [
-    "convert-speed-av1",
-    "convert-speed-h264",
-    "convert-speed-h265",
-];
-pub const PIX_FMT_KEYS: [&str; 3] = [
-    "convert-pix-fmt-av1",
-    "convert-pix-fmt-h264",
-    "convert-pix-fmt-h265",
-];
-
 /// SVT-AV1 的速度档：0 最慢、13 最快。
 const AV1_SPEEDS: &[&str] = &[
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
@@ -75,12 +61,10 @@ pub struct PresetSpec {
     /// 速度下拉菜单的选项与默认下标。
     pub speeds: &'static [&'static str],
     pub speed_default: usize,
-    pub speed_key: &'static str,
     /// 像素格式下拉菜单的选项 (显示名) 与对应的 ffmpeg 值。
     pub pix_fmt_labels: &'static [&'static str],
     pub pix_fmt_values: &'static [&'static str],
     pub pix_fmt_default: usize,
-    pub pix_fmt_key: &'static str,
     /// 追加到 ffmpeg 命令行的固定参数，例如 AV1 的 `-g 240`。
     pub extra_args: &'static [&'static str],
 }
@@ -94,11 +78,9 @@ pub const PRESETS: [PresetSpec; 3] = [
         crf_max: 63,
         speeds: AV1_SPEEDS,
         speed_default: 7,
-        speed_key: SPEED_KEYS[0],
         pix_fmt_labels: PIX_FMT_8_10,
         pix_fmt_values: PIX_FMT_VALUES_8_10,
         pix_fmt_default: 1,
-        pix_fmt_key: PIX_FMT_KEYS[0],
         extra_args: &["-g", "240"],
     },
     PresetSpec {
@@ -109,11 +91,9 @@ pub const PRESETS: [PresetSpec; 3] = [
         crf_max: 51,
         speeds: X26X_SPEEDS,
         speed_default: 5,
-        speed_key: SPEED_KEYS[1],
         pix_fmt_labels: PIX_FMT_8,
         pix_fmt_values: PIX_FMT_VALUES_8,
         pix_fmt_default: 0,
-        pix_fmt_key: PIX_FMT_KEYS[1],
         extra_args: &[],
     },
     PresetSpec {
@@ -124,11 +104,9 @@ pub const PRESETS: [PresetSpec; 3] = [
         crf_max: 51,
         speeds: X26X_SPEEDS,
         speed_default: 5,
-        speed_key: SPEED_KEYS[2],
         pix_fmt_labels: PIX_FMT_8_10,
         pix_fmt_values: PIX_FMT_VALUES_8_10,
         pix_fmt_default: 0,
-        pix_fmt_key: PIX_FMT_KEYS[2],
         extra_args: &[],
     },
 ];

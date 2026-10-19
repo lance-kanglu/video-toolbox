@@ -15,7 +15,7 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{GradientSelect, ThemeProgress, gradient_select};
+use gpui_kit_skeuomorph::{GradientSelect, ThemeProgress};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,6 +286,20 @@ impl AppView {
     pub(crate) fn convert_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let collapsed = self.nav_collapsed(cx);
+        // 四个下拉菜单各自持有状态，宽度与禁用态在渲染前同步到组件上。
+        let column_width = equal_column_width(window, !collapsed, 3, 12.);
+        let running = self.convert_running;
+        for select in [
+            &self.convert_preset_select,
+            &self.convert_speed_select,
+            &self.convert_pix_fmt_select,
+            &self.convert_audio_select,
+        ] {
+            select.update(cx, |select, cx| {
+                select.set_width(column_width, cx);
+                select.set_disabled(running, cx);
+            });
+        }
         let mut page = h_flex().size_full();
         if !collapsed {
             page = page.child(page_nav(
@@ -302,7 +316,7 @@ impl AppView {
             &self.convert_sections,
             [
                 self.convert_input_section(palette, cx),
-                self.convert_preset_section(palette, window, cx),
+                self.convert_preset_section(palette),
                 self.convert_output_section(palette),
                 self.convert_echo_section(palette, cx),
             ],
@@ -350,59 +364,11 @@ impl AppView {
     }
 
     /// 第二节：预设与具体参数；宽度三等分，与设置页同一套算法。
-    fn convert_preset_section(
-        &self,
-        palette: Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let column_width = equal_column_width(window, !self.nav_collapsed(cx), 3, 12.);
-        let disabled = self.convert_running;
-        let spec = convert::preset(self.convert_preset);
-        let preset = gradient_select(
-            &self.convert_buttons,
-            &self.convert_selects,
-            convert::PRESET_KEY,
-            &convert::PRESET_LABELS,
-            "选择预设",
-            column_width,
-            Size::Medium,
-            disabled,
-            cx,
-        );
-        let speed = gradient_select(
-            &self.convert_buttons,
-            &self.convert_selects,
-            spec.speed_key,
-            spec.speeds,
-            "选择编码速度",
-            column_width,
-            Size::Medium,
-            disabled,
-            cx,
-        );
-        let pix_fmt = gradient_select(
-            &self.convert_buttons,
-            &self.convert_selects,
-            spec.pix_fmt_key,
-            spec.pix_fmt_labels,
-            "选择像素格式",
-            column_width,
-            Size::Medium,
-            disabled,
-            cx,
-        );
-        let audio = gradient_select(
-            &self.convert_buttons,
-            &self.convert_selects,
-            convert::AUDIO_KEY,
-            &convert::AUDIO_LABELS,
-            "选择音频处理",
-            column_width,
-            Size::Medium,
-            disabled,
-            cx,
-        );
+    fn convert_preset_section(&self, palette: Palette) -> AnyElement {
+        let preset = self.convert_preset_select.clone();
+        let speed = self.convert_speed_select.clone();
+        let pix_fmt = self.convert_pix_fmt_select.clone();
+        let audio = self.convert_audio_select.clone();
 
         section(
             "转换预设",
@@ -762,37 +728,25 @@ impl AppView {
 
     /// 预设变化：把速度、像素格式与 CRF 重置成该预设的默认值。
     ///
-    /// 观察者回调没有 `Window`，所以 CRF 输入框的写入放到一次 `update_in` 里；
-    /// 速度与像素格式是共享下拉菜单状态，直接改即可。
-    pub(crate) fn sync_convert_preset(&mut self, cx: &mut Context<Self>) {
+    /// 下拉菜单已经是逐实例组件，回调直接带新下标；CRF 输入框的写入仍放到
+    /// 一次 `update_in` 里 (回调没有可用的 `Window` 引用)。
+    pub(crate) fn set_convert_preset(&mut self, index: usize, cx: &mut Context<Self>) {
         // 转换期间预设控件是禁用的，状态不应再被改动；这里兜底防一次意外重置。
-        if self.convert_running {
+        if self.convert_running || index == self.convert_preset {
             return;
         }
-        let selected = self
-            .convert_selects
-            .read(cx)
-            .selected(convert::PRESET_KEY)
-            .unwrap_or(0);
-        if selected == self.convert_preset {
+        let Some(spec) = convert::PRESETS.get(index) else {
             return;
-        }
-        self.convert_preset = selected;
-        let spec = convert::preset(selected);
+        };
+        self.convert_preset = index;
 
-        self.convert_selects.update(cx, |state, cx| {
-            let mut changed = false;
-            if state.selected(spec.speed_key) != Some(spec.speed_default) {
-                state.set_selected(spec.speed_key, spec.speed_default);
-                changed = true;
-            }
-            if state.selected(spec.pix_fmt_key) != Some(spec.pix_fmt_default) {
-                state.set_selected(spec.pix_fmt_key, spec.pix_fmt_default);
-                changed = true;
-            }
-            if changed {
-                cx.notify();
-            }
+        self.convert_speed_select.update(cx, |select, cx| {
+            select.set_options(spec.speeds.iter().copied(), cx);
+            select.set_selected(spec.speed_default, cx);
+        });
+        self.convert_pix_fmt_select.update(cx, |select, cx| {
+            select.set_options(spec.pix_fmt_labels.iter().copied(), cx);
+            select.set_selected(spec.pix_fmt_default, cx);
         });
 
         let crf = spec.crf_default.to_string();
@@ -936,11 +890,16 @@ impl AppView {
             return;
         };
 
-        let spec = convert::preset(self.convert_preset);
-        let speed_index = self
-            .convert_selects
+        let preset_index = self
+            .convert_preset_select
             .read(cx)
-            .selected(spec.speed_key)
+            .selected_index()
+            .unwrap_or(0);
+        let spec = convert::preset(preset_index);
+        let speed_index = self
+            .convert_speed_select
+            .read(cx)
+            .selected_index()
             .unwrap_or(spec.speed_default);
         let speed = spec
             .speeds
@@ -949,9 +908,9 @@ impl AppView {
             .unwrap_or("medium")
             .to_string();
         let pix_index = self
-            .convert_selects
+            .convert_pix_fmt_select
             .read(cx)
-            .selected(spec.pix_fmt_key)
+            .selected_index()
             .unwrap_or(spec.pix_fmt_default);
         let pix_fmt = spec
             .pix_fmt_values
@@ -960,9 +919,9 @@ impl AppView {
             .unwrap_or("yuv420p")
             .to_string();
         let audio = convert::AudioMode::from_index(
-            self.convert_selects
+            self.convert_audio_select
                 .read(cx)
-                .selected(convert::AUDIO_KEY)
+                .selected_index()
                 .unwrap_or(0),
         );
 
@@ -999,7 +958,7 @@ impl AppView {
         };
 
         let params = ConvertParams {
-            preset: self.convert_preset,
+            preset: preset_index,
             crf,
             speed,
             pix_fmt,

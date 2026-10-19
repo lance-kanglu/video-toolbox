@@ -27,11 +27,6 @@ use yt_dlp::model::selector::{
 };
 use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 
-/// 下载页「执行操作」下拉菜单在共享状态里的键。
-pub const ACTION_KEY: &str = "download-action";
-/// 下载页「画质」下拉菜单在共享状态里的键。
-pub const QUALITY_KEY: &str = "download-quality";
-
 /// yt-dlp 取元数据的预算；卡住的 yt-dlp 不能让状态栏永远停在「正在解析」。
 const METADATA_TIMEOUT: Duration = Duration::from_secs(600);
 /// 从合流文件抽音频的预算。

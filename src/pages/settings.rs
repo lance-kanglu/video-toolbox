@@ -5,15 +5,12 @@
 //! 导航、右栏滚动容器与每一节的骨架都与下载页共用 `pages` 里的同一套构件。
 
 use crate::app::{AppView, ToolField, field_input, field_text};
-use crate::config::{
-    WHISPER_DEVICE_KEY, WHISPER_DEVICES, WHISPER_LANGUAGE_KEY, WHISPER_LANGUAGES,
-    WHISPER_MODEL_KEY, WHISPER_MODELS,
-};
+use crate::config::{WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
 use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
-use gpui_kit::component::{Size, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use gpui_kit_skeuomorph::gradient_select;
+use gpui_kit_skeuomorph::GradientSelect;
 
 /// 导航条目与右栏四节一一对应，文案是同一套说法。
 const NAV: Nav = Nav::new(
@@ -27,6 +24,13 @@ impl AppView {
         let collapsed = self.nav_collapsed(cx);
         // 三个下拉菜单三等分一行：两道 12px 间隙由等分算法扣掉。
         let select_width = equal_column_width(window, !collapsed, 3, 12.);
+        for select in [
+            &self.whisper_model_select,
+            &self.whisper_language_select,
+            &self.whisper_device_select,
+        ] {
+            select.update(cx, |select, cx| select.set_width(select_width, cx));
+        }
 
         let mut page = h_flex().size_full();
         if !collapsed {
@@ -44,7 +48,7 @@ impl AppView {
             &self.settings_sections,
             [
                 self.tools_section(),
-                self.whisper_section(select_width, cx),
+                self.whisper_section(),
                 self.ai_section(),
                 self.save_section(),
             ],
@@ -68,28 +72,17 @@ impl AppView {
         .into_any_element()
     }
 
-    fn whisper_section(&self, select_width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn whisper_section(&self) -> AnyElement {
         let palette = self.palette;
-        let selects: [(&str, &str, &[&str], &str); 3] = [
-            ("模型", WHISPER_MODEL_KEY, &WHISPER_MODELS, "选择模型"),
-            ("语言", WHISPER_LANGUAGE_KEY, &WHISPER_LANGUAGES, "选择语言"),
-            ("设备", WHISPER_DEVICE_KEY, &WHISPER_DEVICES, "选择设备"),
+        let selects: [(&str, &Entity<GradientSelect>); 3] = [
+            ("模型", &self.whisper_model_select),
+            ("语言", &self.whisper_language_select),
+            ("设备", &self.whisper_device_select),
         ];
 
         let mut row = h_flex().mt(px(12.)).gap(px(12.));
-        for (label, key, options, placeholder) in selects {
-            let control = gradient_select(
-                &self.download_buttons,
-                &self.download_selects,
-                key,
-                options,
-                placeholder,
-                select_width,
-                Size::Medium,
-                false,
-                cx,
-            );
-            row = row.child(select_field(label, palette, control));
+        for (label, control) in selects {
+            row = row.child(select_field(label, palette, control.clone()));
         }
 
         section(
@@ -199,29 +192,20 @@ impl AppView {
     }
 
     /// 三个下拉菜单的变化都落在共享状态实体上，这里把它回写成配置。
-    pub(crate) fn sync_whisper_selects(&mut self, cx: &mut Context<Self>) {
-        let (model, language, device) = {
-            let state = self.download_selects.read(cx);
-            (
-                state
-                    .selected(WHISPER_MODEL_KEY)
-                    .and_then(|index| WHISPER_MODELS.get(index).copied()),
-                state
-                    .selected(WHISPER_LANGUAGE_KEY)
-                    .and_then(|index| WHISPER_LANGUAGES.get(index).copied()),
-                state
-                    .selected(WHISPER_DEVICE_KEY)
-                    .and_then(|index| WHISPER_DEVICES.get(index).copied()),
-            )
+    /// 下拉菜单回调：按选项下标回写配置。
+    pub(crate) fn set_whisper_index(
+        &mut self,
+        choice: WhisperChoice,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match choice {
+            WhisperChoice::Model => WHISPER_MODELS.get(index).copied(),
+            WhisperChoice::Language => WHISPER_LANGUAGES.get(index).copied(),
+            WhisperChoice::Device => WHISPER_DEVICES.get(index).copied(),
         };
-        if let Some(model) = model {
-            self.set_whisper_choice(WhisperChoice::Model, model, cx);
-        }
-        if let Some(language) = language {
-            self.set_whisper_choice(WhisperChoice::Language, language, cx);
-        }
-        if let Some(device) = device {
-            self.set_whisper_choice(WhisperChoice::Device, device, cx);
+        if let Some(value) = value {
+            self.set_whisper_choice(choice, value, cx);
         }
     }
 
@@ -387,7 +371,7 @@ impl AppView {
 }
 
 #[derive(Clone, Copy)]
-enum WhisperChoice {
+pub(crate) enum WhisperChoice {
     Model,
     Language,
     Device,
@@ -419,7 +403,7 @@ fn tool_field(field: &ToolField, palette: Palette) -> AnyElement {
 }
 
 /// 定宽列：标签在上、控件在下；控件自己带宽度 (三等分的下拉菜单)，不参与等分。
-fn select_field(label: &'static str, palette: Palette, control: AnyElement) -> AnyElement {
+fn select_field(label: &'static str, palette: Palette, control: impl IntoElement) -> AnyElement {
     v_flex()
         .gap(px(4.))
         .child(div().text_sm().text_color(palette.text).child(label))

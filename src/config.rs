@@ -48,11 +48,6 @@ pub const WHISPER_MODELS: [&str; 6] = [
 pub const WHISPER_LANGUAGES: [&str; 4] = ["auto", "zh", "en", "ja"];
 pub const WHISPER_DEVICES: [&str; 3] = ["auto", "cpu", "cuda"];
 
-/// 设置页三个下拉菜单在共享状态实体里的键。
-pub const WHISPER_MODEL_KEY: &str = "whisper-model";
-pub const WHISPER_LANGUAGE_KEY: &str = "whisper-language";
-pub const WHISPER_DEVICE_KEY: &str = "whisper-device";
-
 impl WhisperConfig {
     /// 选项在对应下拉菜单里的下标；配置里存的是选项文字本身。
     fn index_of(options: &[&str], value: &str, fallback: usize) -> usize {

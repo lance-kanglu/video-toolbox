@@ -3,13 +3,14 @@
 //! 只有一根视图实体：页面都是它的渲染分支，输入框、分段控件与表格各是独立实体。
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
-use crate::config::{Config, WHISPER_DEVICE_KEY, WHISPER_LANGUAGE_KEY, WHISPER_MODEL_KEY};
+use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
 use crate::convert;
-use crate::download::{self, DownloadAction, JobControl, Phase};
+use crate::download::{self, DownloadAction, DownloadQuality, JobControl, Phase};
 use crate::icon_toggle::{IconToggle, startup_pinned};
 use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
 use crate::pages::download::DownloadsTable;
+use crate::pages::settings::WhisperChoice;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
 use crate::theme::{self, Palette};
@@ -22,8 +23,8 @@ use gpui_kit::component::{ActiveTheme as _, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
-    ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientButtonState,
-    GradientSegmented, GradientSelectState, TextNudge, ThemeProgress,
+    ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientSegmented,
+    GradientSelect, TextNudge, ThemeProgress,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -545,9 +546,9 @@ pub(crate) struct AppView {
     pub(crate) download_cookies_browse: Entity<GradientButton>,
     /// 视频链接输入框后面的「粘贴」按钮。
     pub(crate) download_paste: Entity<GradientButton>,
-    /// 下拉菜单的选中项与展开状态、按钮的按下 / 悬停状态都由样式库的共享实体持有。
-    pub(crate) download_selects: Entity<GradientSelectState>,
-    pub(crate) download_buttons: Entity<GradientButtonState>,
+    /// 下载页的两个下拉菜单：状态在组件自己身上，选中项直接从实体读。
+    pub(crate) download_action: Entity<GradientSelect>,
+    pub(crate) download_quality: Entity<GradientSelect>,
     pub(crate) download_start: Entity<GradientButton>,
     /// 任务进行中替换用的禁用版「开始」。
     pub(crate) download_start_disabled: Entity<GradientButton>,
@@ -577,9 +578,11 @@ pub(crate) struct AppView {
     pub(crate) whisper_service: Arc<WhisperService>,
 
     // —— 转换页 ——
-    /// 转换页四个下拉菜单的选中项：预设 / 编码速度 / 像素格式 / 音频处理。
-    pub(crate) convert_selects: Entity<GradientSelectState>,
-    pub(crate) convert_buttons: Entity<GradientButtonState>,
+    /// 转换页四个下拉菜单；预设切换时直接 set_options / set_selected。
+    pub(crate) convert_preset_select: Entity<GradientSelect>,
+    pub(crate) convert_speed_select: Entity<GradientSelect>,
+    pub(crate) convert_pix_fmt_select: Entity<GradientSelect>,
+    pub(crate) convert_audio_select: Entity<GradientSelect>,
     /// 当前预设下标；预设一变就按它重置速度、像素格式与 CRF。
     pub(crate) convert_preset: usize,
     pub(crate) convert_crf: Entity<DoubleBorderInput>,
@@ -628,6 +631,10 @@ pub(crate) struct AppView {
     pub(crate) convert_pause_signal: Option<Arc<AtomicBool>>,
 
     // —— 设置页新增控件 ——
+    /// Whisper 三个下拉菜单：各自持有选中项，回调直接写配置。
+    pub(crate) whisper_model_select: Entity<GradientSelect>,
+    pub(crate) whisper_language_select: Entity<GradientSelect>,
+    pub(crate) whisper_device_select: Entity<GradientSelect>,
     pub(crate) downloads_dir: Entity<DoubleBorderInput>,
     pub(crate) downloads_dir_browse: Entity<GradientButton>,
     /// 配置目录：只读展示 (禁用输入框) + 「打开」，不参与编辑。
@@ -839,18 +846,17 @@ impl AppView {
             .col_movable(false)
         });
 
+        // 下拉菜单的宽度按当前窗口三等分；页面每次渲染还会按实际宽度再同步一次。
+        let download_width = crate::pages::equal_column_width(window, true, 3, 8.);
+        let three_column_width = crate::pages::equal_column_width(window, true, 3, 12.);
+
         // —— 下载页 ——
-        let download_selects = cx.new(|_| {
-            let mut state = GradientSelectState::new();
-            state.set_selected(download::ACTION_KEY, DownloadAction::DEFAULT_INDEX);
-            state.set_selected(download::QUALITY_KEY, 0);
-            // 设置页 Whisper 那三个下拉菜单与下载页共用同一份状态，用不同的 key 区分。
-            state.set_selected(WHISPER_MODEL_KEY, config.whisper.model_index());
-            state.set_selected(WHISPER_LANGUAGE_KEY, config.whisper.language_index());
-            state.set_selected(WHISPER_DEVICE_KEY, config.whisper.device_index());
-            state
+        let download_action = cx.new(|_| {
+            GradientSelect::new(download_width, DownloadAction::LABELS)
+                .selected(DownloadAction::DEFAULT_INDEX)
         });
-        let download_buttons = cx.new(|_| GradientButtonState::new());
+        let download_quality =
+            cx.new(|_| GradientSelect::new(download_width, DownloadQuality::LABELS).selected(0));
         let download_url =
             cleanable_text_field(cx, window, "", "例如 https://www.bilibili.com/video/BV...");
         let download_cookies = text_field(cx, window, "", "可留空", false);
@@ -928,20 +934,32 @@ impl AppView {
         });
 
         // —— 转换页 ——
-        let convert_selects = cx.new(|_| {
-            let mut state = GradientSelectState::new();
-            state.set_selected(convert::PRESET_KEY, 0);
-            state.set_selected(convert::AUDIO_KEY, 0);
-            // 三种预设各有自己的速度与像素格式键，先全部写上默认值；
-            // 切换预设时 `sync_convert_preset` 会把对应的一组重置。
-            for spec in &convert::PRESETS {
-                state.set_selected(spec.speed_key, spec.speed_default);
-                state.set_selected(spec.pix_fmt_key, spec.pix_fmt_default);
-            }
-            state
+        let first_preset = convert::preset(0);
+        let convert_preset_select = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientSelect::new(three_column_width, convert::PRESET_LABELS)
+                    .selected(0)
+                    .on_select(move |index, _, cx| {
+                        weak.update(cx, |this, cx| this.set_convert_preset(index, cx))
+                            .ok();
+                    })
+            })
+        };
+        let convert_speed_select = cx.new(|_| {
+            GradientSelect::new(three_column_width, first_preset.speeds.iter().copied())
+                .selected(first_preset.speed_default)
         });
-        let convert_buttons = cx.new(|_| GradientButtonState::new());
-        let crf_default = convert::preset(0).crf_default.to_string();
+        let convert_pix_fmt_select = cx.new(|_| {
+            GradientSelect::new(
+                three_column_width,
+                first_preset.pix_fmt_labels.iter().copied(),
+            )
+            .selected(first_preset.pix_fmt_default)
+        });
+        let convert_audio_select =
+            cx.new(|_| GradientSelect::new(three_column_width, convert::AUDIO_LABELS).selected(0));
+        let crf_default = first_preset.crf_default.to_string();
         let convert_crf = text_field(cx, window, &crf_default, "例如 30", false);
         let convert_audio_bitrate = text_field(cx, window, "128k", "例如 128k", false);
         let output_default = config.convert_dir().display().to_string();
@@ -1072,6 +1090,45 @@ impl AppView {
         });
 
         // —— 设置页新增控件 ——
+        let whisper_model_select = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientSelect::new(three_column_width, WHISPER_MODELS)
+                    .selected(config.whisper.model_index())
+                    .on_select(move |index, _, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.set_whisper_index(WhisperChoice::Model, index, cx)
+                        })
+                        .ok();
+                    })
+            })
+        };
+        let whisper_language_select = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientSelect::new(three_column_width, WHISPER_LANGUAGES)
+                    .selected(config.whisper.language_index())
+                    .on_select(move |index, _, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.set_whisper_index(WhisperChoice::Language, index, cx)
+                        })
+                        .ok();
+                    })
+            })
+        };
+        let whisper_device_select = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientSelect::new(three_column_width, WHISPER_DEVICES)
+                    .selected(config.whisper.device_index())
+                    .on_select(move |index, _, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.set_whisper_index(WhisperChoice::Device, index, cx)
+                        })
+                        .ok();
+                    })
+            })
+        };
         let downloads_dir = text_field(
             cx,
             window,
@@ -1199,16 +1256,6 @@ impl AppView {
             ));
         }
 
-        // 设置页的 Whisper 下拉菜单直接写共享状态实体，变化后再回写配置。
-        subscriptions.push(cx.observe(&download_selects, |this, _, cx| {
-            this.sync_whisper_selects(cx);
-        }));
-
-        // 转换页的预设下拉菜单独立一份状态：预设一变就重置具体参数。
-        subscriptions.push(cx.observe(&convert_selects, |this, _, cx| {
-            this.sync_convert_preset(cx);
-        }));
-
         // 列宽变化由表格事件回传；存进共享数组，刷新重建列定义时原样写回。
         {
             let widths = column_widths.clone();
@@ -1255,8 +1302,8 @@ impl AppView {
             download_cookies,
             download_cookies_browse,
             download_paste,
-            download_selects,
-            download_buttons,
+            download_action,
+            download_quality,
             download_start,
             download_start_disabled,
             download_reset,
@@ -1275,8 +1322,10 @@ impl AppView {
             download_detail: SharedString::default(),
             download_summary: SharedString::default(),
             whisper_service: Arc::new(WhisperService::new()),
-            convert_selects,
-            convert_buttons,
+            convert_preset_select,
+            convert_speed_select,
+            convert_pix_fmt_select,
+            convert_audio_select,
             convert_preset: 0,
             convert_crf,
             convert_audio_bitrate,
@@ -1309,6 +1358,9 @@ impl AppView {
             convert_active_job: None,
             convert_cancel: None,
             convert_pause_signal: None,
+            whisper_model_select,
+            whisper_language_select,
+            whisper_device_select,
             downloads_dir,
             downloads_dir_browse,
             config_dir_field,

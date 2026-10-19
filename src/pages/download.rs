@@ -1,7 +1,6 @@
 //! 下载界面：左侧「下载导航」+ 右侧三节主体 (下载视频 / 总结预览 / 下载管理)。
 //!
-//! 「执行操作」下拉菜单用样式库的自由函数版本，因为它的宽度要在渲染时按窗口宽度算，
-//! 才能与左右两个输入框三等分同一行；设置页的 Whisper 三个下拉菜单同理。
+//! 「执行操作 / 画质」下拉菜单是逐实例组件，宽度在渲染前按窗口三等分同步进去。
 //! 导航、右栏滚动容器与每一节的骨架都与设置页共用 `pages` 里的同一套构件。
 
 use crate::app::{AppView, field_input, field_text};
@@ -12,13 +11,11 @@ use crate::download::{
 use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
-use gpui_kit::component::Size;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::gradient_select;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -276,18 +273,12 @@ impl AppView {
         let collapsed = self.nav_collapsed(cx);
         // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
         let column_width = equal_column_width(window, !collapsed, 3, 8.);
-
-        let action = gradient_select(
-            &self.download_buttons,
-            &self.download_selects,
-            download::ACTION_KEY,
-            &DownloadAction::LABELS,
-            "选择操作",
-            column_width,
-            Size::Medium,
-            busy,
-            cx,
-        );
+        for select in [&self.download_action, &self.download_quality] {
+            select.update(cx, |select, cx| {
+                select.set_width(column_width, cx);
+                select.set_disabled(busy, cx);
+            });
+        }
 
         let mut page = h_flex().size_full();
         if !collapsed {
@@ -304,7 +295,7 @@ impl AppView {
             "download-page",
             &self.download_sections,
             [
-                self.form_section(palette, action, column_width, cx),
+                self.form_section(palette, column_width),
                 self.summary_section(palette, cx),
                 self.manage_section(palette),
             ],
@@ -313,13 +304,7 @@ impl AppView {
     }
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。
-    fn form_section(
-        &self,
-        palette: Palette,
-        action: AnyElement,
-        column_width: Pixels,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn form_section(&self, palette: Palette, column_width: Pixels) -> AnyElement {
         // 任务收尾期间 (`download_job` 还在) 也不能再起一个：终止后旧线程可能仍在
         // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
         // 收尾期间先收掉。
@@ -333,17 +318,6 @@ impl AppView {
         } else {
             self.download_terminate_disabled.clone()
         };
-        let quality = gradient_select(
-            &self.download_buttons,
-            &self.download_selects,
-            download::QUALITY_KEY,
-            &DownloadQuality::LABELS,
-            "选择画质",
-            column_width,
-            Size::Medium,
-            self.download_job.is_some(),
-            cx,
-        );
         section(
             "下载视频",
             "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
@@ -393,7 +367,11 @@ impl AppView {
                         .child(self.download_cookies_browse.clone())
                         .into_any_element(),
                 ))
-                .child(field_column("执行操作", palette, action)),
+                .child(field_column(
+                    "执行操作",
+                    palette,
+                    self.download_action.clone(),
+                )),
         )
         .child(
             h_flex()
@@ -403,7 +381,7 @@ impl AppView {
                 .child(
                     div()
                         .w(column_width)
-                        .child(field_column("画质", palette, quality)),
+                        .child(field_column("画质", palette, self.download_quality.clone())),
                 ),
         )
         .child(
@@ -576,16 +554,13 @@ impl AppView {
         };
 
         let action = DownloadAction::from_index(
-            self.download_selects
+            self.download_action
                 .read(cx)
-                .selected(download::ACTION_KEY)
+                .selected_index()
                 .unwrap_or(DownloadAction::DEFAULT_INDEX),
         );
         let quality = DownloadQuality::from_index(
-            self.download_selects
-                .read(cx)
-                .selected(download::QUALITY_KEY)
-                .unwrap_or(0),
+            self.download_quality.read(cx).selected_index().unwrap_or(0),
         );
 
         self.start_job(
@@ -805,11 +780,11 @@ impl AppView {
         url.update(cx, |state, cx| state.set_value(String::new(), window, cx));
         let cookies = field_input(&self.download_cookies, cx);
         cookies.update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        self.download_selects.update(cx, |state, cx| {
-            state.set_selected(download::ACTION_KEY, DownloadAction::DEFAULT_INDEX);
-            state.set_selected(download::QUALITY_KEY, 0);
-            cx.notify();
+        self.download_action.update(cx, |select, cx| {
+            select.set_selected(DownloadAction::DEFAULT_INDEX, cx);
         });
+        self.download_quality
+            .update(cx, |select, cx| select.set_selected(0, cx));
         self.set_status("已重置下载表单", cx);
     }
 
