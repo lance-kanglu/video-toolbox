@@ -131,7 +131,6 @@ impl ToolField {
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择可执行文件")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_tool(tool, cx)).ok();
                     })
@@ -142,7 +141,6 @@ impl ToolField {
             cx.new(|_| {
                 GradientButton::new()
                     .label("自动")
-                    .tooltip("重新按环境变量 / PATH 检测")
                     .on_click(move |_, window, cx| {
                         weak.update(cx, |this, cx| this.auto_tool(tool, window, cx))
                             .ok();
@@ -777,7 +775,6 @@ impl AppView {
                 GradientButton::new()
                     .primary()
                     .label("全部复制")
-                    .tooltip("复制去重后的信息标签")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.copy_all_tags(cx)).ok();
                     })
@@ -788,7 +785,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("清空列表")
-                    .tooltip("移除全部分析结果")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.clear_entries(cx)).ok();
                     })
@@ -799,7 +795,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("撤销操作")
-                    .tooltip("撤销上一次删除条目或清空列表")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.undo_last(cx)).ok();
                     })
@@ -843,7 +838,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择 cookies.txt 文件")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_cookies(cx)).ok();
                     })
@@ -855,7 +849,6 @@ impl AppView {
                 GradientButton::new()
                     .primary()
                     .label("开始")
-                    .tooltip("按选中方式开始下载")
                     .on_click(move |_, window, cx| {
                         weak.update(cx, |this, cx| this.start_download(window, cx))
                             .ok();
@@ -866,7 +859,6 @@ impl AppView {
             GradientButton::new()
                 .primary()
                 .label("开始")
-                .tooltip("任务进行中，不能重复开始")
                 .disabled(true)
         });
         let download_reset = {
@@ -874,7 +866,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("重置")
-                    .tooltip("清空链接与 cookies，并把执行操作恢复默认")
                     .on_click(move |_, window, cx| {
                         weak.update(cx, |this, cx| this.reset_download_form(window, cx))
                             .ok();
@@ -886,7 +877,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("终止")
-                    .tooltip("停止当前的下载、转写或总结任务")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.terminate_download(cx)).ok();
                     })
@@ -895,7 +885,6 @@ impl AppView {
         let download_terminate_disabled = cx.new(|_| {
             GradientButton::new()
                 .label("终止")
-                .tooltip("当前没有进行中的任务")
                 .disabled(true)
         });
         let download_progress = cx.new(|_| ThemeProgress::new());
@@ -945,7 +934,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择转换保存目录")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_convert_dir(cx))
                             .ok();
@@ -987,7 +975,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择转换输出目录")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_convert_output(cx))
                             .ok();
@@ -997,7 +984,6 @@ impl AppView {
         let convert_browse_disabled = cx.new(|_| {
             GradientButton::new()
                 .label("浏览")
-                .tooltip("已勾选「输出到源目录」，取消勾选后可浏览")
                 .disabled(true)
         });
         let convert_open = {
@@ -1005,7 +991,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("打开")
-                    .tooltip("在资源管理器里打开输出目录")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.open_convert_output(cx))
                             .ok();
@@ -1018,7 +1003,6 @@ impl AppView {
                 GradientButton::new()
                     .primary()
                     .label("开始")
-                    .tooltip("按当前预设与本行字幕开始转换")
                     .on_click(move |_, window, cx| {
                         weak.update(cx, |this, cx| this.start_convert(window, cx))
                             .ok();
@@ -1029,7 +1013,6 @@ impl AppView {
             GradientButton::new()
                 .primary()
                 .label("开始")
-                .tooltip("转换进行中，不能重复开始")
                 .disabled(true)
         });
         let convert_pause = {
@@ -1037,7 +1020,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("暂停")
-                    .tooltip("完成当前文件后停止处理剩余文件")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.pause_convert(cx)).ok();
                     })
@@ -1046,7 +1028,6 @@ impl AppView {
         let convert_pause_disabled = cx.new(|_| {
             GradientButton::new()
                 .label("暂停")
-                .tooltip("当前没有进行中的转换")
                 .disabled(true)
         });
         let convert_abort = {
@@ -1054,7 +1035,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("中止")
-                    .tooltip("立即停止当前的转换任务")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.abort_convert(cx)).ok();
                     })
@@ -1063,7 +1043,6 @@ impl AppView {
         let convert_abort_disabled = cx.new(|_| {
             GradientButton::new()
                 .label("中止")
-                .tooltip("当前没有进行中的转换")
                 .disabled(true)
         });
         let convert_table = cx.new(|cx| {
@@ -1087,7 +1066,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("浏览")
-                    .tooltip("选择下载保存目录")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.browse_downloads_dir(cx))
                             .ok();
@@ -1102,7 +1080,6 @@ impl AppView {
             cx.new(|_| {
                 GradientButton::new()
                     .label("打开")
-                    .tooltip("在资源管理器里打开配置目录")
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.open_config_dir(cx)).ok();
                     })
