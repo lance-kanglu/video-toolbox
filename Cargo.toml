@@ -1,6 +1,6 @@
 [package]
 name = "video-toolbox"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 # 代码里用了 let chains (edition 2024 下 1.88 才稳定)，低于它的工具链编译不过。
 rust-version = "1.88"
