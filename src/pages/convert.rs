@@ -313,6 +313,8 @@ impl AppView {
     fn convert_input_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let desc = if self.convert_running {
             "正在转换，暂时无法添加新视频，右击仍可执行一些操作"
+        } else if self.convert_pending > 0 {
+            "正在分析视频，全部完成后才能开始转换，右击仍可执行一些操作"
         } else {
             "请将视频拖动到下方等待转换，右击执行更多操作"
         };
@@ -434,7 +436,9 @@ impl AppView {
         } else {
             self.convert_browse.clone()
         };
-        let start = if running {
+        // 探测没跑完就开跑，晚到的行会以「等待中」留在表里却不参与本批转换；
+        // 干脆让「开始」等到 pending 归零。
+        let start = if batch_blocked(running, self.convert_pending) {
             self.convert_start_disabled.clone()
         } else {
             self.convert_start.clone()
@@ -642,7 +646,10 @@ impl AppView {
         }
         let state = Arc::new(Mutex::new(state));
 
-        let select = new_subtitle_select(cx, &subtitles, Some(0), false);
+        // 正常路径下开始按钮会在 pending 归零前保持禁用；这里再兜一道：
+        // 万一探测结果还是在批次运行中回来，行照常加入，但字幕下拉菜单先禁用，
+        // 等下一批开始前统一下发启用态。
+        let select = new_subtitle_select(cx, &subtitles, Some(0), self.convert_running);
         let progress = cx.new(|_| ThemeProgress::new());
 
         self.convert_table.update(cx, |table, cx| {
@@ -677,8 +684,8 @@ impl AppView {
             }
         }
 
-        // 勾着「输出到源目录」时，输入框要跟着第一条视频的目录走。
-        if self.convert_source_mode {
+        // 勾着「输出到源目录」时，输入框要跟着第一条视频的目录走；转换期间不动它。
+        if self.convert_source_mode && !self.convert_running {
             self.sync_convert_source_path(window, cx);
             cx.notify();
         }
@@ -869,6 +876,17 @@ impl AppView {
     pub(crate) fn start_convert(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.convert_running {
             self.set_status("已有转换任务在进行中，请等待完成或点「中止」", cx);
+            return;
+        }
+        // 与按钮的禁用条件同源：探测还没回来时不能开跑，否则这批会漏掉晚到的行。
+        if self.convert_pending > 0 {
+            self.set_status(
+                format!(
+                    "仍有 {} 个视频在分析，请等分析完成后开始",
+                    self.convert_pending
+                ),
+                cx,
+            );
             return;
         }
         let Some(ffmpeg) = self.ffmpeg.resolved.clone() else {
@@ -1227,10 +1245,22 @@ fn set_convert_row(state: &Arc<Mutex<RowState>>, update: impl FnOnce(&mut RowSta
     }
 }
 
+/// 「开始」是否应该被禁用：批次在跑，或还有探测没回来。
+fn batch_blocked(running: bool, pending: usize) -> bool {
+    running || pending > 0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::subtitle_options;
+    use super::{batch_blocked, subtitle_options};
     use crate::convert::SubtitleTrack;
+
+    #[test]
+    fn pending_probes_block_starting_a_batch() {
+        assert!(batch_blocked(false, 1), "还有探测没回来时不能开始");
+        assert!(batch_blocked(true, 0), "批次运行中不能重复开始");
+        assert!(!batch_blocked(false, 0), "空闲且探测完成时应当可以开始");
+    }
 
     #[test]
     fn subtitle_options_end_with_close_only_when_there_are_subtitles() {
