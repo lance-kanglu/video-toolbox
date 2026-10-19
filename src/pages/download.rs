@@ -863,12 +863,29 @@ impl AppView {
     }
 }
 
-/// 渲染总结前丢掉 Markdown 的第一行 (通常是模型给的一级标题)。
+/// 渲染总结前只丢掉 Markdown 的第一行，且仅当它是一级标题。
+///
+/// 模型不一定按提示词给标题：直接以「一句话概括」开头的总结不能把首行吃掉。
 fn summary_body(text: &str) -> String {
-    match text.split_once('\n') {
-        Some((_, rest)) => rest.trim_start_matches(['\r', '\n']).to_string(),
-        None => String::new(),
+    let text = text.trim_start_matches(['\r', '\n']);
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text.to_string();
+    };
+    if is_markdown_heading(first) {
+        rest.trim_start_matches(['\r', '\n']).to_string()
+    } else {
+        text.to_string()
     }
+}
+
+/// 严格按 CommonMark 的 ATX 标题判定：1 ~ 6 个 `#`，后面必须是空格、制表符或行尾。
+fn is_markdown_heading(line: &str) -> bool {
+    let line = line.trim_start();
+    let hashes = line.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    matches!(line.as_bytes().get(hashes), None | Some(b' ') | Some(b'\t'))
 }
 
 /// 总结的 Markdown 视图：正文 text_sm，二级标题 text_base，三级及之后 text_sm。
@@ -920,10 +937,15 @@ mod tests {
     }
 
     #[test]
-    fn the_first_line_is_dropped_before_rendering() {
+    fn the_first_heading_is_dropped_before_rendering() {
         assert_eq!(summary_body("## 标题\n\n正文"), "正文");
         assert_eq!(summary_body("## 标题\n- 一\n- 二"), "- 一\n- 二");
-        assert_eq!(summary_body("只有一行"), "");
+        assert_eq!(summary_body("\n\n### 三级标题\n正文"), "正文");
+        // 不是标题的第一行必须保留，否则「先用一句话概括」会被吃掉。
+        assert_eq!(summary_body("先说结论\n\n正文"), "先说结论\n\n正文");
+        assert_eq!(summary_body("只有一行"), "只有一行");
+        // `#标题` 不符合 CommonMark 的 ATX 标题写法，不应被丢弃。
+        assert_eq!(summary_body("#标题\n正文"), "#标题\n正文");
         assert_eq!(summary_body(""), "");
     }
 }
