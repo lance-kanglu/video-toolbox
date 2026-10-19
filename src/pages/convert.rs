@@ -317,9 +317,16 @@ impl AppView {
         } else if self.convert_pending > 0 {
             "正在分析视频，全部完成后才能开始转换，右击仍可执行一些操作"
         } else {
-            "请将视频拖动到下方等待转换，右击执行更多操作"
+            "请将视频拖到下方，或点「选择文件」等待转换，右击执行更多操作"
         };
         section("输入视频", desc, palette)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .mt(px(6.))
+                    .child(self.convert_pick.clone()),
+            )
             .child(
                 div()
                     .id("convert-table-drop")
@@ -568,10 +575,44 @@ impl AppView {
         self.set_status("已重置命令回显", cx);
     }
 
+    /// 「选择文件」：文件对话框与拖放走同一条探测链路。
+    pub(crate) fn pick_convert_files(&mut self, cx: &mut Context<Self>) {
+        if self.convert_running {
+            self.set_status("正在转换，暂时无法添加新视频", cx);
+            return;
+        }
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(SharedString::from("选择视频文件")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                this.update_in(cx, |this, window, cx| {
+                    this.convert_paths(paths, window, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// 拖入视频：每个文件一个后台探测任务，回到前台再建表格行。
     pub(crate) fn handle_convert_drop(
         &mut self,
         paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.convert_paths(paths.paths().to_vec(), window, cx);
+    }
+
+    /// 拖放与文件对话框的共同入口。
+    pub(crate) fn convert_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -586,11 +627,11 @@ impl AppView {
 
         let mut videos = Vec::new();
         let mut rejected = 0usize;
-        for path in paths.paths() {
-            if path.is_dir() || !crate::tools::is_video_path(path) {
+        for path in paths {
+            if path.is_dir() || !crate::tools::is_video_path(&path) {
                 rejected += 1;
             } else {
-                videos.push(path.clone());
+                videos.push(path);
             }
         }
         if videos.is_empty() {

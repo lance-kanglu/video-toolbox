@@ -1,8 +1,8 @@
 //! 信息界面：分析结果表格、表格右键菜单与表格下方的批量操作。
 //!
-//! 拖放直接落在表格区域上：每个文件一个后台任务，任务里只做阻塞的 ffprobe / mediainfo
-//! 调用，回到前台再写表格。结果按完成顺序追加，不保证与拖入顺序一致 —— 单个文件的解析
-//! 耗时相差很大。
+//! 拖放落在表格区域、或点下方的「选择文件」：每个文件一个后台任务，任务里只做阻塞的
+//! ffprobe / mediainfo 调用，回到前台再写表格。结果按完成顺序追加，不保证与拖入顺序
+//! 一致 —— 单个文件的解析耗时相差很大。
 
 use crate::app::{AppView, display_name};
 use crate::pages::{section_desc, section_title};
@@ -10,6 +10,7 @@ use crate::probe;
 use crate::tools;
 use gpui_kit::component::table::DataTable;
 use gpui_kit::component::{h_flex, v_flex};
+use std::path::PathBuf;
 
 use gpui_kit::*;
 
@@ -32,7 +33,7 @@ impl AppView {
                     .gap(px(6.))
                     .child(section_title("视频分析", palette))
                     .child(section_desc(
-                        "请将视频文件拖动到下方进行分析，右击执行更多操作",
+                        "请将视频文件拖动到下方，或点「选择文件」；右击执行更多操作",
                         palette,
                     ))
                     .child(
@@ -57,6 +58,7 @@ impl AppView {
                                 h_flex()
                                     .items_center()
                                     .gap(px(8.))
+                                    .child(self.info_pick.clone())
                                     .child(self.copy_all.clone())
                                     .child(self.clear_all.clone()),
                             )
@@ -66,19 +68,49 @@ impl AppView {
             .into_any_element()
     }
 
+    /// 「选择文件」：文件对话框与拖放走同一条分析链路。
+    pub(crate) fn pick_info_files(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(SharedString::from("选择视频文件")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                this.update_in(cx, |this, window, cx| {
+                    this.analyze_paths(paths, window, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn handle_drop(
         &mut self,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.analyze_paths(paths.paths().to_vec(), window, cx);
+    }
+
+    /// 拖放与文件对话框的共同入口：先按扩展名筛视频，再逐文件后台分析。
+    pub(crate) fn analyze_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut videos = Vec::new();
         let mut rejected = 0usize;
-        for path in paths.paths() {
-            if path.is_dir() || !tools::is_video_path(path) {
+        for path in paths {
+            if path.is_dir() || !tools::is_video_path(&path) {
                 rejected += 1;
             } else {
-                videos.push(path.clone());
+                videos.push(path);
             }
         }
 

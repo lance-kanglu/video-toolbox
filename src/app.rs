@@ -524,7 +524,8 @@ pub(crate) struct AppView {
     pin: Entity<IconToggle>,
     /// 顶栏左侧的导航栏折叠开关：`on` 表示「下载 / 转换 / 设置」三页的左侧导航已收起。
     nav_toggle: Entity<IconToggle>,
-    /// 信息页表格下方的操作按钮：左侧批量操作，右侧撤销。
+    /// 信息页表格下方的操作按钮：左侧选择文件与批量操作，右侧撤销。
+    pub(crate) info_pick: Entity<GradientButton>,
     pub(crate) copy_all: Entity<GradientButton>,
     pub(crate) clear_all: Entity<GradientButton>,
     pub(crate) undo: Entity<GradientButton>,
@@ -595,6 +596,8 @@ pub(crate) struct AppView {
     /// 勾上「输出到源目录」时替换用的禁用版「浏览」按钮。
     pub(crate) convert_browse_disabled: Entity<GradientButton>,
     pub(crate) convert_open: Entity<GradientButton>,
+    /// 转换页的「选择文件」：不拖放时的键盘 / 触控板入口。
+    pub(crate) convert_pick: Entity<GradientButton>,
     pub(crate) convert_start: Entity<GradientButton>,
     /// 转换进行中替换用的禁用版「开始」。
     pub(crate) convert_start_disabled: Entity<GradientButton>,
@@ -778,6 +781,16 @@ impl AppView {
             })
         };
 
+        let info_pick = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("选择文件")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.pick_info_files(cx)).ok();
+                    })
+            })
+        };
         let copy_all = {
             let weak = weak.clone();
             cx.new(|_| {
@@ -988,6 +1001,16 @@ impl AppView {
                     .on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.open_convert_output(cx))
                             .ok();
+                    })
+            })
+        };
+        let convert_pick = {
+            let weak = weak.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("选择文件")
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.pick_convert_files(cx)).ok();
                     })
             })
         };
@@ -1202,6 +1225,7 @@ impl AppView {
             mode_switch,
             pin,
             nav_toggle,
+            info_pick,
             copy_all,
             clear_all,
             undo,
@@ -1252,6 +1276,7 @@ impl AppView {
             convert_browse,
             convert_browse_disabled,
             convert_open,
+            convert_pick,
             convert_start,
             convert_start_disabled,
             convert_pause,

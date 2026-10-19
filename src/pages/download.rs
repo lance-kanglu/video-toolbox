@@ -15,7 +15,7 @@ use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Size;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::gradient_select;
@@ -303,16 +303,25 @@ impl AppView {
             "download-page",
             &self.download_sections,
             [
-                self.form_section(palette, action),
+                self.form_section(palette, action, cx),
                 self.summary_section(palette, cx),
                 self.manage_section(palette),
             ],
         ))
+        // 焦点不在输入框里时也能 Ctrl+V 把链接粘进来；输入框自己的原生粘贴优先。
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.handle_paste_link_key(event, window, cx);
+        }))
         .into_any_element()
     }
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。
-    fn form_section(&self, palette: Palette, action: AnyElement) -> AnyElement {
+    fn form_section(
+        &self,
+        palette: Palette,
+        action: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // 任务收尾期间 (`download_job` 还在) 也不能再起一个：终止后旧线程可能仍在
         // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
         // 收尾期间先收掉。
@@ -337,11 +346,38 @@ impl AppView {
                 .items_end()
                 .gap(px(8.))
                 .mt(px(12.))
-                .child(field_column(
-                    "视频链接",
-                    palette,
-                    self.download_url.clone().into_any_element(),
-                ))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_sm().text_color(palette.text).child("视频链接"))
+                                .child(
+                                    div()
+                                        .id("download-paste-link")
+                                        .text_xs()
+                                        .text_color(palette.accent_foreground)
+                                        .cursor_pointer()
+                                        .child("粘贴")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.paste_link(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child("Ctrl+V"),
+                                ),
+                        )
+                        .child(self.download_url.clone())
+                        .into_any_element(),
+                )
                 .child(field_column(
                     "cookies.txt 路径",
                     palette,
@@ -485,6 +521,49 @@ impl AppView {
         };
         self.set_status(message, cx);
         false
+    }
+
+    /// 把剪贴板里的 http(s) 链接写进「视频链接」；普通文本不碰。
+    pub(crate) fn paste_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.set_status("剪贴板里没有可粘贴的文本", cx);
+            return;
+        };
+        let Some(text) = clipboard_link(&text) else {
+            self.set_status("剪贴板里没有可识别的视频链接", cx);
+            return;
+        };
+
+        let input = field_input(&self.download_url, cx);
+        input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.set_status("已从剪贴板粘贴视频链接", cx);
+    }
+
+    /// 下载页的全局 Ctrl+V：焦点在输入框里时让输入框自己处理，避免粘两遍。
+    fn handle_paste_link_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paste = (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && event.keystroke.key.eq_ignore_ascii_case("v");
+        if !paste {
+            return;
+        }
+        let url_focus = field_input(&self.download_url, cx)
+            .read(cx)
+            .focus_handle(cx);
+        let cookies_focus = field_input(&self.download_cookies, cx)
+            .read(cx)
+            .focus_handle(cx);
+        if matches!(window.focused(cx), Some(focus) if focus == url_focus || focus == cookies_focus)
+        {
+            return;
+        }
+        self.paste_link(window, cx);
     }
 
     /// 按当前表单起一次下载。
@@ -863,6 +942,12 @@ impl AppView {
     }
 }
 
+/// 从剪贴板文本里取出第一条 http(s) 链接；普通文本返回 `None`。
+fn clipboard_link(text: &str) -> Option<String> {
+    let text = text.lines().next()?.trim();
+    (text.starts_with("http://") || text.starts_with("https://")).then(|| text.to_string())
+}
+
 /// 渲染总结前只丢掉 Markdown 的第一行，且仅当它是一级标题。
 ///
 /// 模型不一定按提示词给标题：直接以「一句话概括」开头的总结不能把首行吃掉。
@@ -905,7 +990,7 @@ fn summary_text_view(markdown: String, cx: &mut Context<AppView>) -> AnyElement 
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadRecord, RecordFix, record_fixes, summary_body};
+    use super::{DownloadRecord, RecordFix, clipboard_link, record_fixes, summary_body};
 
     #[test]
     fn only_missing_files_get_a_fix_item() {
@@ -934,6 +1019,20 @@ mod tests {
                 RecordFix::Resummarize
             ]
         );
+    }
+
+    #[test]
+    fn only_the_first_http_link_is_pasted() {
+        assert_eq!(
+            clipboard_link(" https://www.bilibili.com/video/BV1x\n多余的行"),
+            Some("https://www.bilibili.com/video/BV1x".to_string())
+        );
+        assert_eq!(
+            clipboard_link("http://example.com/a"),
+            Some("http://example.com/a".to_string())
+        );
+        assert_eq!(clipboard_link("这是一段普通文本"), None);
+        assert_eq!(clipboard_link(""), None);
     }
 
     #[test]
