@@ -1,5 +1,7 @@
 # video-toolbox
 
+[![CI](https://github.com/lance-kanglu/video-toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/lance-kanglu/video-toolbox/actions/workflows/ci.yml)
+
 视频工具箱：把视频文件拖进窗口即可读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率；也可以填一个 B 站 / YouTube / 抖音链接，走 **yt-dlp 下载 → Whisper 本地转写 → AI 模型总结** 这条链路，并把每次下载的四个文件统一管理起来；还可以把视频转成 MP4，**ffmpeg 压制 → 内封字幕烧录**，逐文件显示进度、速度与剩余时间。
 
 > 当前版本：**v1.4** (版本号以 `Cargo.toml` 为准)
@@ -10,7 +12,7 @@
 
 | 程序 | 版本 | 说明 |
 | --- | :-: | --- |
-| Rust | ≥1.85 | 使用 `edition 2024` |
+| Rust | ≥1.88 | 使用 `edition 2024`；代码里的 let chains 需要 1.88 |
 | gpui-kit | 0.7.3 | 唯一直接 GUI 依赖，带出 gpui / gpui-base / gpui-component / assets |
 | gpui-kit-skeuomorph | 0.1.6 | 拟物样式与组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
 | FFmpeg | ≥4.4 | 提供 `ffprobe` 与 `ffmpeg`；下载合流、转换压制与字幕烧录都用它 (AV1 预设需要带 `libsvtav1` 的构建) |
@@ -229,7 +231,11 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 - **选了字幕却没有烧进画面**：只有 SRT / ASS 这类文本字幕能烧录，PGS 等图形字幕会在该行标记失败并写进命令回显；另外确认选中的是想要的字幕轨。
 - **转换输出被跳过**：目标 MP4 已存在时该行标记「已存在，跳过」；删掉旧输出或换一个输出目录再试。
 - **想查某次失败的原因**：配置目录下的 `logs\video-toolbox.log` 记了启动时的工具解析结果、任务的每个阶段、每条流的格式号与 CDN 主机和完整报错，先翻最后几十行。
-- **许可证**：`yt-dlp` crate 是 GPL-3.0-only，分发本程序的二进制前先确认这一点。
+- **许可证**：本项目以 GPL-3.0-only 分发，详见下方「许可证」一节。
+
+## 许可证
+
+本项目以 **GPL-3.0-only** 分发，全文见根目录的 [LICENSE](LICENSE)。`yt-dlp` crate 同样是 GPL-3.0-only；分发编译好的 `video-toolbox.exe` 时请一并遵守 GPL 的源码提供要求。
 
 ## 更新说明
 

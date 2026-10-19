@@ -2,7 +2,12 @@
 name = "video-toolbox"
 version = "1.4.0"
 edition = "2024"
+# 代码里用了 let chains (edition 2024 下 1.88 才稳定)，低于它的工具链编译不过。
+rust-version = "1.88"
 description = "视频工具箱：拖入视频即可分析、转换，填链接即可下载、转写与总结"
+# yt-dlp crate 是 GPL-3.0-only，链接进本程序后按 GPL 分发。
+license = "GPL-3.0-only"
+repository = "https://github.com/lance-kanglu/video-toolbox"
 
 [dependencies]
 # 下载记录的时间戳。
