@@ -12,6 +12,9 @@ use gpui_kit_skeuomorph::{brightness, foreground_on};
 /// 启动时强制深浅色，供截图核对构造确定的画面 (light / dark)。
 pub const THEME_ENV: &str = "VIDEO_TOOLBOX_THEME";
 
+/// 深色模式下顶栏与状态栏之间的主体底色，比根表面的 `#0a0a0a` 亮一档。
+const BODY_BG_DARK: u32 = 0x0f0f0f;
+
 /// 启动主题的解析结果。
 #[derive(Clone, Copy)]
 pub struct StartupTheme {
@@ -48,6 +51,8 @@ impl StartupTheme {
 pub struct Palette {
     /// 内容区底色。根表面挂着材质时它仍然是完全不透明的。
     pub panel: Hsla,
+    /// 顶栏与状态栏之间的主体区底色：深色固定 `#0f0f0f`，浅色同 `panel`。
+    pub body: Hsla,
     pub border: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
@@ -65,6 +70,11 @@ impl Palette {
         let theme = cx.theme();
         Self {
             panel: theme.background,
+            body: if theme.mode.is_dark() {
+                rgb(BODY_BG_DARK).into()
+            } else {
+                theme.background
+            },
             border: theme.border,
             text: theme.foreground,
             muted: theme.muted_foreground,

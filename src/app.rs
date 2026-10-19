@@ -1718,7 +1718,7 @@ impl Render for AppView {
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .bg(palette.panel)
+                    .bg(palette.body)
                     .child(content),
             )
             .child(self.status_bar(cx))

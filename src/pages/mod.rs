@@ -15,8 +15,8 @@ use gpui_kit::*;
 
 /// 左侧导航宽度；页面主体按它扣掉自己的可用宽度。
 pub(crate) const NAV_WIDTH: f32 = 208.;
-/// 深色导航底色：比内容区的 #262626 再暗一档，与 demo 的侧栏一致。
-pub(crate) const NAV_BG_DARK: u32 = 0x232323;
+/// 深色导航底色：比主体区的 `#0f0f0f` 亮一档。
+pub(crate) const NAV_BG_DARK: u32 = 0x191919;
 
 /// 内容区左内边距。
 pub(crate) const CONTENT_PAD_LEFT: f32 = 20.;
@@ -189,7 +189,7 @@ pub(crate) fn page_nav(
     side_nav(nav.title, palette, dark, entries)
 }
 
-/// 左侧导航外壳：标题 + 若干条目，浅色取主题灰、深色固定 `#232323`。
+/// 左侧导航外壳：标题 + 若干条目，浅色取主题灰、深色固定 `#191919`。
 pub(crate) fn side_nav(
     title: &'static str,
     palette: Palette,
