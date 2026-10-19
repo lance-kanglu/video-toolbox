@@ -16,6 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, h_flex, v_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{GradientSelect, ThemeProgress, gradient_select};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -975,8 +976,12 @@ impl AppView {
         }
 
         let mut jobs = Vec::new();
+        // 同一批里同名源文件的输出要去重：`A/01.mkv` 与 `B/01.mp4` 不能都落到
+        // `01_结果.mp4`，否则后一个会被「已存在，跳过」静默吃掉。
+        let mut used_outputs = HashSet::new();
         for row in rows {
-            let output = convert::output_path(&row.path, output_dir.as_deref());
+            let output =
+                convert::unique_output_path(&row.path, output_dir.as_deref(), &mut used_outputs);
             let output_ready = output
                 .metadata()
                 .map(|meta| meta.len() > 0)

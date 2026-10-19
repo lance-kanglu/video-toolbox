@@ -8,7 +8,7 @@
 //! [`BatchState`] 回到界面；界面每 100 毫秒取一次快照，不在回调里碰 GPUI。
 
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -444,6 +444,54 @@ pub fn output_path(source: &Path, output_dir: Option<&Path>) -> PathBuf {
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
     dir.join(format!("{stem}_结果.mp4"))
+}
+
+/// 输出路径在一批转换里的去重键：Windows 文件名不区分大小写。
+fn output_key(path: &Path) -> String {
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+/// 给一批转换分配互不相同的输出路径。
+///
+/// 两个源文件同名 (例如 `A/01.mkv` 与 `B/01.mp4`) 且输出到同一目录时，
+/// 后一个改用 `<源目录名>_<文件名>_结果.mp4`；源目录名也撞了再追加 ` (2)`。
+/// 没有碰撞时返回 [`output_path`] 的原结果，单文件行为不变。
+///
+/// 这里只保证同一批内不撞；目标已存在时仍由调用方按「已存在，跳过」处理。
+pub fn unique_output_path(
+    source: &Path,
+    output_dir: Option<&Path>,
+    used: &mut HashSet<String>,
+) -> PathBuf {
+    let base = output_path(source, output_dir);
+    if used.insert(output_key(&base)) {
+        return base;
+    }
+
+    let stem = base
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let parent = source
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().trim().to_string())
+        .filter(|name| !name.is_empty());
+    if let Some(parent) = parent {
+        let candidate = base.with_file_name(format!("{parent}_{stem}.mp4"));
+        if used.insert(output_key(&candidate)) {
+            return candidate;
+        }
+    }
+
+    // 源目录名也相同：追加序号，最多试 1000 次。
+    for index in 2..1000 {
+        let candidate = base.with_file_name(format!("{stem} ({index}).mp4"));
+        if used.insert(output_key(&candidate)) {
+            return candidate;
+        }
+    }
+    base
 }
 
 /// 起一个后台线程跑完整批任务；返回后由界面轮询 [`BatchState`] 与各行的 [`RowState`]。
@@ -1045,9 +1093,10 @@ mod tests {
     use super::{
         AudioMode, ConvertParams, ConvertStatus, RowState, SubtitleTrack, apply_progress,
         build_args, format_duration, output_path, parse_progress_line, parse_source, preset,
-        subtitles_filter,
+        subtitles_filter, unique_output_path,
     };
     use serde_json::json;
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
@@ -1147,6 +1196,50 @@ mod tests {
         assert_eq!(
             output_path(Path::new(r"C:\videos\a_结果.mp4"), None),
             Path::new(r"C:\videos\a_结果_结果.mp4")
+        );
+    }
+
+    #[test]
+    fn same_named_sources_get_distinct_outputs() {
+        let mut used = HashSet::new();
+        let first = unique_output_path(
+            Path::new(r"C:\A\01.mkv"),
+            Some(Path::new(r"D:\out")),
+            &mut used,
+        );
+        let second = unique_output_path(
+            Path::new(r"C:\B\01.mp4"),
+            Some(Path::new(r"D:\out")),
+            &mut used,
+        );
+        assert_eq!(first, Path::new(r"D:\out\01_结果.mp4"));
+        assert_eq!(second, Path::new(r"D:\out\B_01_结果.mp4"));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn same_parent_name_falls_back_to_a_number() {
+        let mut used = HashSet::new();
+        let output_dir = Some(Path::new(r"D:\out"));
+        let first = unique_output_path(Path::new(r"C:\x\A\01.mkv"), output_dir, &mut used);
+        let second = unique_output_path(Path::new(r"C:\y\A\01.mp4"), output_dir, &mut used);
+        let third = unique_output_path(Path::new(r"C:\z\A\01.mp4"), output_dir, &mut used);
+        assert_eq!(first, Path::new(r"D:\out\01_结果.mp4"));
+        assert_eq!(second, Path::new(r"D:\out\A_01_结果.mp4"));
+        assert_eq!(third, Path::new(r"D:\out\01_结果 (2).mp4"));
+        assert_ne!(second, third);
+    }
+
+    #[test]
+    fn unique_output_keeps_the_plain_name_without_collision() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            unique_output_path(
+                Path::new(r"C:\videos\a.mkv"),
+                Some(Path::new(r"D:\out")),
+                &mut used
+            ),
+            Path::new(r"D:\out\a_结果.mp4")
         );
     }
 
