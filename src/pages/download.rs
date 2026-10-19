@@ -313,13 +313,15 @@ impl AppView {
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。
     fn form_section(&self, palette: Palette, action: AnyElement) -> AnyElement {
-        let busy = self.download_progress_visible;
-        let start = if busy {
+        // 任务收尾期间 (`download_job` 还在) 也不能再起一个：终止后旧线程可能仍在
+        // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
+        // 收尾期间先收掉。
+        let start = if self.download_job.is_some() {
             self.download_start_disabled.clone()
         } else {
             self.download_start.clone()
         };
-        let terminate = if busy {
+        let terminate = if self.download_progress_visible {
             self.download_terminate.clone()
         } else {
             self.download_terminate_disabled.clone()
@@ -468,10 +470,26 @@ impl AppView {
         self.set_status("已重置总结预览", cx);
     }
 
+    /// 当前是否已经有任务占着 Whisper / 下载目录；返回 `false` 时已写好状态栏提示。
+    ///
+    /// 终止之后旧线程可能还在收尾 (转写或总结不可中断)，必须等它把结果交回来，
+    /// 否则新任务会和它抢同一个 Whisper 服务，旧任务的记录也会丢。
+    fn idle_for_new_job(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.download_job.is_none() {
+            return true;
+        }
+        let message = if self.download_cancelled {
+            "正在终止上一个任务，请等它收尾后再开始"
+        } else {
+            "已有任务在进行中，请等待完成或点「终止」"
+        };
+        self.set_status(message, cx);
+        false
+    }
+
     /// 按当前表单起一次下载。
     pub(crate) fn start_download(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.download_progress_visible {
-            self.set_status("已有任务在进行中，请等待完成或点「终止」", cx);
+        if !self.idle_for_new_job(cx) {
             return;
         }
 
@@ -513,6 +531,11 @@ impl AppView {
 
     /// 起一个任务并开始轮询；`task` 决定这次要做哪几步。
     fn start_job(&mut self, task: JobTask, label: &'static str, cx: &mut Context<Self>) {
+        // 右键菜单里的「重新转写 / 重新下载」也会走到这里，统一在入口挡住并发任务。
+        if !self.idle_for_new_job(cx) {
+            return;
+        }
+
         // 需要转写时才有必要要求 Whisper；只总结已有转写时不需要。
         let needs_whisper = match &task {
             JobTask::Download { action, .. } => action.wants_transcript(),
@@ -612,13 +635,16 @@ impl AppView {
             return false;
         }
 
-        // 点了「终止」：阶段与进度都不再采纳，只收下可能已经落盘的部分记录。
+        // 点了「终止」：阶段与进度都不再采纳，但必须继续轮询到 result 出现。
+        // 后台线程可能还在转写 / 总结，提前退出轮询会把它的部分记录一起丢掉。
         if self.download_cancelled {
             if let Some(outcome) = result {
                 self.absorb_outcome(outcome, cx);
                 self.finish_job(cx);
+                self.set_status("已终止当前任务", cx);
+                return false;
             }
-            return false;
+            return true;
         }
 
         self.download_phase = phase;
@@ -680,9 +706,16 @@ impl AppView {
     }
 
     /// 终止当前任务：进度条立即消失，后台线程在下一个检查点收尾。
+    ///
+    /// 这里不清 `download_job`：轮询还要靠它把任务收尾，等 result 到了
+    /// `apply_job_progress` 才会调 `finish_job`。
     pub(crate) fn terminate_download(&mut self, cx: &mut Context<Self>) {
-        if !self.download_progress_visible {
+        if self.download_job.is_none() {
             self.set_status("当前没有正在进行的任务", cx);
+            return;
+        }
+        if self.download_cancelled {
+            self.set_status("正在终止当前任务，请稍候", cx);
             return;
         }
         if let Some(control) = &self.download_control {
@@ -692,7 +725,7 @@ impl AppView {
         self.download_progress_visible = false;
         self.download_phase = Phase::Idle;
         self.download_detail = SharedString::default();
-        self.set_status("已终止当前任务", cx);
+        self.set_status("正在终止当前任务…", cx);
     }
 
     /// 重置：两个输入框清空，执行操作回到默认项。
