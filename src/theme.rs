@@ -53,9 +53,7 @@ pub struct Palette {
     pub muted: Hsla,
     /// 弱底色 (顶栏之外的浅色分区、拖放区)。
     pub muted_bg: Hsla,
-    /// 导航项的强调底色：选中与悬停都铺它。
-    pub accent: Hsla,
-    /// 与 accent 搭配的强调前景色：导航选中项与悬停态都用它。
+    /// 强调前景色：导航项在悬停、按下与选中时只换这个文字颜色。
     pub accent_foreground: Hsla,
     /// 状态栏正文：浅色固定 #333333 (比弱前景色更清楚)，深色沿用弱前景色。
     pub status_text: Hsla,
@@ -71,7 +69,6 @@ impl Palette {
             text: theme.foreground,
             muted: theme.muted_foreground,
             muted_bg: theme.muted,
-            accent: theme.accent,
             accent_foreground: theme.accent_foreground,
             status_text: if theme.mode.is_dark() {
                 theme.muted_foreground

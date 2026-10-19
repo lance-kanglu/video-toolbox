@@ -11,7 +11,6 @@ pub mod settings;
 use crate::app::AppView;
 use crate::theme::Palette;
 use gpui_kit::component::v_flex;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// 左侧导航宽度；页面主体按它扣掉自己的可用宽度。
@@ -230,10 +229,10 @@ pub(crate) fn side_nav(
         .into_any_element()
 }
 
-/// 导航项：32px 高、12px 横向内边距、圆角取主题半径。
+/// 导航项：32px 高、12px 横向内边距。
 ///
-/// 选中铺 `accent` 底 + `accent_foreground` 文字 + MEDIUM 字重；未选中是
-/// `muted_foreground`，悬停时变成与选中一致的 accent 底与前景色。
+/// 未选中、悬停、按下与选中都不铺底色，只换文字颜色：未选中是
+/// `muted_foreground`，其余三种状态都是 `accent_foreground`。
 pub(crate) fn nav_entry(
     id_name: &'static str,
     index: usize,
@@ -243,7 +242,6 @@ pub(crate) fn nav_entry(
     cx: &mut Context<AppView>,
     on_click: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
 ) -> AnyElement {
-    let accent = palette.accent;
     let accent_foreground = palette.accent_foreground;
     div()
         .id((id_name, index))
@@ -252,18 +250,15 @@ pub(crate) fn nav_entry(
         .flex()
         .items_center()
         .px(px(12.))
-        .rounded(palette.radius)
         .text_sm()
         .cursor_pointer()
-        .when(selected, |this| {
-            this.bg(accent)
-                .text_color(accent_foreground)
-                .font_weight(FontWeight::MEDIUM)
+        .text_color(if selected {
+            accent_foreground
+        } else {
+            palette.muted
         })
-        .when(!selected, |this| {
-            this.text_color(palette.muted)
-                .hover(move |this| this.bg(accent).text_color(accent_foreground))
-        })
+        .hover(move |this| this.text_color(accent_foreground))
+        .active(move |this| this.text_color(accent_foreground))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
