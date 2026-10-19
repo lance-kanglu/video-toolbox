@@ -8,8 +8,15 @@
 //! `format.format_name`、宽高与音频采样率 / 码率。
 
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+/// 单个文件的分析预算：ffprobe / mediainfo 正常都在秒级，超时说明卡住了。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 轮询子进程状态的间隔。
+const PROBE_POLL: Duration = Duration::from_millis(50);
 
 /// 本次分析可用的外部工具。`None` 表示没有找到，调用方负责提示。
 #[derive(Clone, Debug, Default)]
@@ -149,26 +156,70 @@ fn mediainfo_info(exe: &Path, path: &Path) -> Result<MediaInfo, String> {
 /// 正是这里要避免的。启动不了就原样报回状态栏。
 fn run(exe: &Path, args: &[&str], file: &Path) -> Result<Vec<u8>, String> {
     let mut command = Command::new(exe);
-    command.args(args).arg(file).stdin(Stdio::null());
+    command
+        .args(args)
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    command
-        .output()
-        .map_err(|error| format!("无法启动 ({error})"))
-        .and_then(finish)
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动 ({error})"))?;
+    let stdout = child.stdout.take().map(read_all_thread);
+    let stderr = child.stderr.take().map(read_all_thread);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                join(stdout);
+                join(stderr);
+                return Err(format!("分析超时 ({} 秒)", PROBE_TIMEOUT.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(PROBE_POLL),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                join(stdout);
+                join(stderr);
+                return Err(format!("等待分析进程失败 ({error})"));
+            }
+        }
+    };
+    finish(status, join(stdout), join(stderr))
 }
 
-fn finish(output: Output) -> Result<Vec<u8>, String> {
-    if output.status.success() {
-        return Ok(output.stdout);
+/// 在独立线程里把管道读空：只 `try_wait` 不读，子进程写满管道后会卡死。
+fn read_all_thread(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stream.read_to_end(&mut buffer);
+        buffer
+    })
+}
+
+fn join(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn finish(status: ExitStatus, stdout: Vec<u8>, stderr: Vec<u8>) -> Result<Vec<u8>, String> {
+    if status.success() {
+        return Ok(stdout);
     }
-    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let message = String::from_utf8_lossy(&stderr).trim().to_string();
     if message.is_empty() {
-        Err(format!("退出码 {}", output.status.code().unwrap_or(-1)))
+        Err(format!("退出码 {}", status.code().unwrap_or(-1)))
     } else {
         Err(message)
     }

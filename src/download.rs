@@ -30,6 +30,14 @@ use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 /// 下载页「执行操作」下拉菜单在共享状态里的键。
 pub const ACTION_KEY: &str = "download-action";
 
+/// yt-dlp 取元数据的预算；卡住的 yt-dlp 不能让状态栏永远停在「正在解析」。
+const METADATA_TIMEOUT: Duration = Duration::from_secs(600);
+/// 从合流文件抽音频的预算。
+const EXTRACT_AUDIO_TIMEOUT: Duration = Duration::from_secs(600);
+/// 单条 HTTP 流的响应体硬上限。ureq 的 `timeout_recv_body` 是整个 body 的总预算，
+/// 不是每次 read 的超时；这里只防连接永久挂起，取消仍要等当前 read 返回。
+const STREAM_BODY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
 /// 抖音分享页只认移动端 UA；桌面 UA 会被跳到需要签名校验的 `www.douyin.com`。
 const DOUYIN_MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) \
      AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
@@ -762,7 +770,10 @@ fn check(control: &JobControl) -> Result<(), RunError> {
     }
 }
 
-/// 转写一步：起 Whisper 服务并等它出文本，期间不可中断，回来后检查一次取消。
+/// 转写一步：起 Whisper 服务并等它出文本。
+///
+/// 服务启动阶段会响应取消；HTTP POST 一旦发出去就只能在 `TRANSCRIBE_TIMEOUT`
+/// 或服务返回后收尾，回来后由调用方检查一次取消。
 async fn transcribe(
     request: &JobRequest,
     audio: &Path,
@@ -777,16 +788,30 @@ async fn transcribe(
     let config = request.whisper.clone();
     let audio = audio.to_path_buf();
     let state_for_note = state.clone();
-    let text = tokio::task::spawn_blocking(move || {
-        service.transcribe(&exe, &config, &audio, &|detail| {
-            set_phase(&state_for_note, Phase::Transcribing, 74.0, detail);
-        })
+    let control_for_cancel = control.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        service.transcribe(
+            &exe,
+            &config,
+            &audio,
+            &|detail| {
+                set_phase(&state_for_note, Phase::Transcribing, 74.0, detail);
+            },
+            &|| control_for_cancel.is_cancelled(),
+        )
     })
     .await
-    .map_err(|error| RunError::Failed(format!("转写任务异常：{error}")))??;
+    .map_err(|error| RunError::Failed(format!("转写任务异常：{error}")))?;
 
-    check(control)?;
-    Ok(text)
+    match result {
+        Ok(text) => {
+            check(control)?;
+            Ok(text)
+        }
+        // Whisper 启动阶段被终止：按取消收尾，不要记成一次失败。
+        Err(_) if control.is_cancelled() => Err(RunError::Cancelled),
+        Err(error) => Err(RunError::Failed(error)),
+    }
 }
 
 /// 总结一步：同样不可中断，回来后检查取消，避免把已终止任务的结果落盘。
@@ -856,7 +881,8 @@ async fn forward_events(
                     if total == 0 {
                         continue;
                     }
-                    let progress = 2.0 + done as f32 / total as f32 * 68.0;
+                    let ratio = (done as f32 / total as f32).clamp(0., 1.);
+                    let progress = 2.0 + ratio * 68.0;
                     if let Ok(mut guard) = state.lock() {
                         // 已经进入转写阶段时，迟到的下载事件不该把进度拉回去。
                         if guard.phase == Phase::Downloading {
@@ -973,7 +999,8 @@ impl StreamProgress {
         if let Ok(mut guard) = state.lock()
             && guard.phase == Phase::Downloading
         {
-            guard.progress = 2.0 + sum_done as f32 / sum_total as f32 * 68.0;
+            let ratio = (sum_done as f32 / sum_total as f32).clamp(0., 1.);
+            guard.progress = 2.0 + ratio * 68.0;
         }
     }
 }
@@ -1137,6 +1164,7 @@ fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
         .config()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(STREAM_BODY_TIMEOUT))
         .build()
         .call()
         .map_err(|error| match error {
@@ -1144,7 +1172,7 @@ fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
             other => FetchFailure::Message(format!("请求失败：{other}")),
         })?;
 
-    // 有的 CDN 不给 Content-Length：那就把已下载量当总量，进度条照样往前走。
+    // 有的 CDN 不给 Content-Length：总量记为 0，进度条保持不确定态，不拿 done 冒充总量。
     let total = response.body().content_length().unwrap_or(0);
     let mut reader = response.body_mut().as_reader();
     let file = std::fs::File::create(&job.path)
@@ -1167,8 +1195,7 @@ fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
             .write_all(&buffer[..read])
             .map_err(|error| FetchFailure::Message(format!("写入文件失败：{error}")))?;
         done += read as u64;
-        job.progress
-            .report(job.id, done, total.max(done), &job.state);
+        job.progress.report(job.id, done, total, &job.state);
     }
     writer
         .flush()
@@ -1271,16 +1298,18 @@ async fn extract_audio(ffmpeg: &Path, input: &Path, output: &Path) -> Result<(),
         .arg(output)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // 取消 / 超时把 future 丢掉时，别把 ffmpeg 留在后台。
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let result = command
-        .output()
+    let result = tokio::time::timeout(EXTRACT_AUDIO_TIMEOUT, command.output())
         .await
+        .map_err(|_| format!("提取音频超时 ({} 秒)", EXTRACT_AUDIO_TIMEOUT.as_secs()))?
         .map_err(|error| format!("无法运行 ffmpeg：{error}"))?;
     if !result.status.success() {
         let message = String::from_utf8_lossy(&result.stderr).trim().to_string();
@@ -1772,16 +1801,18 @@ async fn fetch_video_ytdlp(
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // 超时把 future 丢掉时，yt-dlp 跟着结束。
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = command
-        .output()
+    let output = tokio::time::timeout(METADATA_TIMEOUT, command.output())
         .await
+        .map_err(|_| format!("yt-dlp 解析超时 ({} 秒)", METADATA_TIMEOUT.as_secs()))?
         .map_err(|error| format!("无法运行 yt-dlp：{error}"))?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();

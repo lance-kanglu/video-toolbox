@@ -54,8 +54,12 @@ impl WhisperService {
         config: &WhisperConfig,
         audio: &Path,
         note: &dyn Fn(&str),
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<String, String> {
-        self.ensure_server(exe, config, note)?;
+        self.ensure_server(exe, config, note, cancelled)?;
+        if cancelled() {
+            return Err("已终止当前任务".to_string());
+        }
 
         note("正在转写音频…");
         let form = Form::new()
@@ -108,6 +112,7 @@ impl WhisperService {
         exe: &Path,
         config: &WhisperConfig,
         note: &dyn Fn(&str),
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         let key = ServerKey {
             exe: exe.to_path_buf(),
@@ -119,6 +124,10 @@ impl WhisperService {
             .server
             .lock()
             .map_err(|_| "Whisper 服务状态已损坏".to_string())?;
+
+        if cancelled() {
+            return Err("已终止当前任务".to_string());
+        }
 
         let reusable = guard
             .as_mut()
@@ -138,6 +147,9 @@ impl WhisperService {
 
         // 端口上已经有一份别人启动的服务 (例如用户自己开的)，直接复用。
         if health(config.port) {
+            if cancelled() {
+                return Err("已终止当前任务".to_string());
+            }
             crate::logger::info(format!("复用端口 {} 上已有的 Whisper 服务", config.port));
             *guard = Some(ServerHandle { key, child: None });
             return Ok(());
@@ -181,6 +193,13 @@ impl WhisperService {
         // 等服务就绪；期间子进程先退出 (模型缺失、端口被占) 就立刻报错。
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
+            if cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                *guard = None;
+                crate::logger::info("Whisper 服务启动被取消");
+                return Err("已终止当前任务".to_string());
+            }
             if let Some(status) = child
                 .try_wait()
                 .map_err(|error| format!("无法检查 Whisper 服务状态：{error}"))?
