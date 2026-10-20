@@ -2,7 +2,7 @@
 
 视频工具箱：把视频文件拖进窗口即可读取容器类型、视频流编码、分辨率与色深、音频流编码、采样率与码率；也可以填一个 B 站 / YouTube / 抖音链接，走 **yt-dlp 下载 → Whisper 本地转写 → AI 模型总结** 这条链路，并把每次下载的四个文件统一管理起来；还可以把视频转成 MP4，**ffmpeg 压制 → 内封字幕烧录**，逐文件显示进度、速度与剩余时间。
 
-> 当前版本：**v1.5** (版本号以 `Cargo.toml` 为准)
+> 当前版本：**v1.5.1** (版本号以 `Cargo.toml` 为准)
 
 ## 部署流程
 
@@ -12,7 +12,7 @@
 | --- | :-: | --- |
 | Rust | ≥1.88 | 使用 `edition 2024`；代码里的 let chains 需要 1.88 |
 | gpui-kit | 0.7.3 | 唯一直接 GUI 依赖，带出 gpui / gpui-base / gpui-component / assets |
-| gpui-kit-skeuomorph | 0.2.0 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
+| gpui-kit-skeuomorph | 0.2.1 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
 | FFmpeg | ≥4.4 | 提供 `ffprobe` 与 `ffmpeg`；下载合流、转换压制与字幕烧录都用它 (AV1 预设需要带 `libsvtav1` 的构建) |
 | MediaInfo | ≥24.01 | 兜底分析工具；也可在设置界面手动指定 |
 | Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
@@ -239,6 +239,11 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_
 本项目以 **GPL-3.0-only** 分发，全文见根目录的 [LICENSE](LICENSE)。`yt-dlp` crate 同样是 GPL-3.0-only；分发编译好的 `video-toolbox.exe` 时请一并遵守 GPL 的源码提供要求。
 
 ## 更新说明
+
+### v1.5.1
+
+- 同步 `gpui-kit-skeuomorph` 到 0.2.1 (`c005715`)：浅色模式下输入框的填充由 `#ffffff` 改为 `#fdfdfd`。纯白在浅色卡片上比周边更亮，压一格后层次更柔；四道边框与文字色不变，轮廓没有变化；
+- 单行与多行输入共用同一套外壳，路径输入框、提示词、AI 模型参数等全部输入框一并生效，深色与禁用态不受影响。
 
 ### v1.5
 
