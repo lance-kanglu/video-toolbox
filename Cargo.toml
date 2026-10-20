@@ -15,7 +15,7 @@ chrono = "0.4"
 # 唯一直接依赖的 GUI 层，带出 gpui / gpui-base / gpui-component / assets。
 gpui-kit = "0.7.3"
 # 拟物样式与组件库：锁定远端仓库的最新提交，改库时先提交库再更新 rev。
-gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "55c9fb7" }
+gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "c005715" }
 # 只用到窗口句柄枚举 (DWM 标题栏与材质)。
 raw-window-handle = "0.6"
 # 配置文件、下载记录与 ffprobe / mediainfo 的 JSON 输出。
