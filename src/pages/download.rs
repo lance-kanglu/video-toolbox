@@ -232,9 +232,16 @@ impl TableDelegate for DownloadsTable {
         let view = self.view.clone();
         let danger = cx.theme().danger;
         let folder = record.folder.clone();
-        let mut menu = menu.item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
-            cx.reveal_path(&folder);
-        }));
+        let url = record.url.clone();
+        // 链接排在最上面：它是这条记录的来源，比打开目录更接近用户的下一步。
+        let mut menu = menu
+            .item(PopupMenuItem::new("打开链接").on_click(move |_, _, cx| {
+                // 交给系统默认浏览器；空链接由平台层直接忽略。
+                cx.open_url(&url);
+            }))
+            .item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
+                cx.reveal_path(&folder);
+            }));
 
         // 总结已经生成：可以直接把它的 .md 渲染到上面的预览区。
         if exists(&record.summary) {
