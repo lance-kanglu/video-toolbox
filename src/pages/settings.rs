@@ -6,7 +6,9 @@
 
 use crate::app::{AppView, ToolField, field_input, field_text};
 use crate::config::{WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
-use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
+use crate::pages::{
+    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
+};
 use crate::theme::Palette;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -63,12 +65,36 @@ impl AppView {
             "所需的外部工具会优先从环境变量中自动读取，亦可在下方手动重新指定",
             palette,
         )
-        .child(div().mt(px(12.)).child(tool_field(&self.ffmpeg, palette)))
-        .child(div().mt(px(8.)).child(tool_field(&self.ffprobe, palette)))
-        .child(div().mt(px(8.)).child(tool_field(&self.mediainfo, palette)))
-        .child(div().mt(px(8.)).child(tool_field(&self.whisper, palette)))
-        .child(div().mt(px(8.)).child(tool_field(&self.ytdlp, palette)))
-        .child(div().mt(px(8.)).child(tool_field(&self.node, palette)))
+        .child(
+            div()
+                .mt(px(BLOCK_GAP_FIRST))
+                .child(tool_field(&self.ffmpeg, palette)),
+        )
+        .child(
+            div()
+                .mt(px(BLOCK_GAP))
+                .child(tool_field(&self.ffprobe, palette)),
+        )
+        .child(
+            div()
+                .mt(px(BLOCK_GAP))
+                .child(tool_field(&self.mediainfo, palette)),
+        )
+        .child(
+            div()
+                .mt(px(BLOCK_GAP))
+                .child(tool_field(&self.whisper, palette)),
+        )
+        .child(
+            div()
+                .mt(px(BLOCK_GAP))
+                .child(tool_field(&self.ytdlp, palette)),
+        )
+        .child(
+            div()
+                .mt(px(BLOCK_GAP))
+                .child(tool_field(&self.node, palette)),
+        )
         .into_any_element()
     }
 
@@ -80,7 +106,7 @@ impl AppView {
             ("设备", &self.whisper_device_select),
         ];
 
-        let mut row = h_flex().mt(px(12.)).gap(px(12.));
+        let mut row = h_flex().mt(px(BLOCK_GAP_FIRST)).gap(px(12.));
         for (label, control) in selects {
             row = row.child(select_field(label, palette, control.clone()));
         }
@@ -103,19 +129,19 @@ impl AppView {
         )
         .child(
             div()
-                .mt(px(12.))
+                .mt(px(BLOCK_GAP_FIRST))
                 .child(field_column("API 地址", palette, self.ai_base_url.clone())),
         )
         .child(
             h_flex()
-                .mt(px(8.))
+                .mt(px(BLOCK_GAP))
                 .gap(px(12.))
                 .child(field_column("API Key", palette, self.ai_key.clone()))
                 .child(field_column("模型", palette, self.ai_model.clone())),
         )
         .child(
             div()
-                .mt(px(8.))
+                .mt(px(BLOCK_GAP))
                 .child(field_column("提示词", palette, self.ai_prompt.clone())),
         )
         .into_any_element()
@@ -130,7 +156,7 @@ impl AppView {
         )
         // 配置目录由启动参数决定，只读展示；下载目录才是可改的。
         .child(
-            div().mt(px(12.)).child(field_column(
+            div().mt(px(BLOCK_GAP_FIRST)).child(field_column(
                 "配置保存目录",
                 palette,
                 h_flex()
@@ -147,7 +173,7 @@ impl AppView {
             )),
         )
         .child(
-            div().mt(px(8.)).child(field_column(
+            div().mt(px(BLOCK_GAP)).child(field_column(
                 "下载保存目录",
                 palette,
                 h_flex()
@@ -164,7 +190,7 @@ impl AppView {
             )),
         )
         .child(
-            div().mt(px(8.)).child(field_column(
+            div().mt(px(BLOCK_GAP)).child(field_column(
                 "转换保存目录",
                 palette,
                 h_flex()

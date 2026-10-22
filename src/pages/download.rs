@@ -8,7 +8,9 @@ use crate::download::{
     self, DownloadAction, DownloadQuality, DownloadRecord, JobControl, JobOutcome, JobRequest,
     JobState, JobTask, Phase,
 };
-use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
+use crate::pages::{
+    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
+};
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -335,7 +337,7 @@ impl AppView {
                 .w_full()
                 .items_end()
                 .gap(px(8.))
-                .mt(px(12.))
+                .mt(px(BLOCK_GAP_FIRST))
                 .child(
                     v_flex()
                         .flex_1()
@@ -384,7 +386,7 @@ impl AppView {
             h_flex()
                 .w_full()
                 .items_end()
-                .mt(px(8.))
+                .mt(px(BLOCK_GAP))
                 .child(
                     div()
                         .w(column_width)
@@ -396,7 +398,7 @@ impl AppView {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .mt(px(12.))
+                .mt(px(BLOCK_GAP))
                 .child(
                     h_flex()
                         .items_center()
@@ -412,7 +414,7 @@ impl AppView {
             this.child(
                 div()
                     .w_full()
-                    .mt(px(10.))
+                    .mt(px(BLOCK_GAP))
                     .child(self.download_progress.clone()),
             )
         })
@@ -438,11 +440,15 @@ impl AppView {
             palette,
         )
         .child(
-            div().w_full().h(px(TABLE_HEIGHT)).mt(px(6.)).child(
-                DataTable::new(&self.download_table)
-                    .stripe(true)
-                    .bordered(true),
-            ),
+            div()
+                .w_full()
+                .h(px(TABLE_HEIGHT))
+                .mt(px(BLOCK_GAP_FIRST))
+                .child(
+                    DataTable::new(&self.download_table)
+                        .stripe(true)
+                        .bordered(true),
+                ),
         )
         .into_any_element()
     }
@@ -454,7 +460,7 @@ impl AppView {
         div()
             .w_full()
             .min_h(px(SUMMARY_MIN_HEIGHT))
-            .mt(px(6.))
+            .mt(px(BLOCK_GAP_FIRST))
             .rounded(palette.radius)
             .border_1()
             .border_color(palette.border)

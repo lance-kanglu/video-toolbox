@@ -5,7 +5,7 @@
 //! 一致 —— 单个文件的解析耗时相差很大。
 
 use crate::app::{AppView, display_name};
-use crate::pages::{section_desc, section_title};
+use crate::pages::{BLOCK_GAP, BLOCK_GAP_FIRST, section_desc, section_title};
 use crate::probe;
 use crate::tools;
 use gpui_kit::component::table::DataTable;
@@ -40,7 +40,7 @@ impl AppView {
                         h_flex()
                             .w_full()
                             .items_center()
-                            .mt(px(4.))
+                            .mt(px(BLOCK_GAP_FIRST))
                             .child(self.info_pick.clone()),
                     )
                     .child(
@@ -49,7 +49,7 @@ impl AppView {
                             .flex_1()
                             .min_h(px(160.))
                             .w_full()
-                            .mt(px(6.))
+                            .mt(px(BLOCK_GAP))
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                                 this.handle_drop(paths, window, cx);
                             }))
@@ -60,7 +60,7 @@ impl AppView {
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .mt(px(4.))
+                            .mt(px(BLOCK_GAP))
                             .child(
                                 h_flex()
                                     .items_center()

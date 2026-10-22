@@ -8,7 +8,9 @@ use crate::app::{AppView, display_name, field_input, field_text};
 use crate::convert::{
     self, BatchState, ConvertJob, ConvertParams, ConvertStatus, RowState, SubtitleTrack,
 };
-use crate::pages::{Nav, equal_column_width, field_column, page_body, page_nav, section};
+use crate::pages::{
+    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
+};
 use crate::theme::Palette;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
@@ -338,7 +340,7 @@ impl AppView {
                 h_flex()
                     .w_full()
                     .items_center()
-                    .mt(px(6.))
+                    .mt(px(BLOCK_GAP_FIRST))
                     .child(self.convert_pick.clone()),
             )
             .child(
@@ -346,7 +348,7 @@ impl AppView {
                     .id("convert-table-drop")
                     .w_full()
                     .h(px(TABLE_HEIGHT))
-                    .mt(px(6.))
+                    .mt(px(BLOCK_GAP))
                     // 转换期间干脆不接 drop，让系统的「不可放置」光标也体现出来；
                     // handle_convert_drop 里还有一道运行状态兜底。
                     .when(!self.convert_running, |this| {
@@ -380,7 +382,7 @@ impl AppView {
                 .w_full()
                 .items_end()
                 .gap(px(12.))
-                .mt(px(12.))
+                .mt(px(BLOCK_GAP_FIRST))
                 .child(field_column("预设", palette, preset))
                 .child(field_column("编码速度", palette, speed))
                 .child(field_column("像素格式", palette, pix_fmt)),
@@ -390,7 +392,7 @@ impl AppView {
                 .w_full()
                 .items_end()
                 .gap(px(12.))
-                .mt(px(8.))
+                .mt(px(BLOCK_GAP))
                 .child(field_column("CRF 画质", palette, self.convert_crf.clone()))
                 .child(field_column("音频处理", palette, audio))
                 .child(field_column(
@@ -435,7 +437,7 @@ impl AppView {
         };
         section("输出选项", "仅支持输出到文件夹", palette)
             .child(
-                div().mt(px(12.)).child(field_column(
+                div().mt(px(BLOCK_GAP_FIRST)).child(field_column(
                     "输出目录",
                     palette,
                     h_flex()
@@ -458,7 +460,7 @@ impl AppView {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .mt(px(12.))
+                    .mt(px(BLOCK_GAP))
                     .child(
                         h_flex()
                             .items_center()
@@ -484,7 +486,7 @@ impl AppView {
                 div()
                     .id("convert-echo")
                     .w_full()
-                    .mt(px(6.))
+                    .mt(px(BLOCK_GAP_FIRST))
                     .rounded(palette.radius)
                     .border_1()
                     .border_color(palette.border)

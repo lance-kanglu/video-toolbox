@@ -29,6 +29,10 @@ pub(crate) const CONTENT_PAD_Y: f32 = 16.;
 pub(crate) const SECTION_GAP: f32 = 20.;
 /// 一节内部：标题、说明与各个内容块之间的留白。
 pub(crate) const SECTION_ITEM_GAP: f32 = 6.;
+/// 一节内部：新的一组内容的第一块留白 (与 `section` 的 6px gap 叠加后为 18px)。
+pub(crate) const BLOCK_GAP_FIRST: f32 = 12.;
+/// 一节内部：同组后续块，以及按钮 ↔ 表格 / 预览等强关联的留白 (叠加后为 12px)。
+pub(crate) const BLOCK_GAP: f32 = 6.;
 /// 等分一行的控件最窄宽度。
 const MIN_COLUMN_WIDTH: f32 = 120.;
 
