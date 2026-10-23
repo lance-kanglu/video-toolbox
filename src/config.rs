@@ -169,22 +169,11 @@ impl Config {
             }
         };
 
-        // 连 JSON 对象都不是 (被截断、写坏)：把原件改名留档再按默认值启动。
-        // 留档失败时保持只读，绝不覆盖用户唯一的一份原件。
-        if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-            match preserve_corrupt_config(&path) {
-                Some(backup) => config.load_warnings.push(format!(
-                    "配置文件损坏，已留档为 {}；本次使用默认配置",
-                    backup.display()
-                )),
-                None => {
-                    config.read_only = true;
-                    config.load_warnings.push(
-                        "配置文件损坏且留档失败；本次使用默认配置，且不会写回原文件".to_string(),
-                    );
-                }
-            }
-            return config;
+        // 连 JSON 对象都不是 (被截断、写坏、或者是别的形状)：把原件改名留档再按
+        // 默认值启动。留档失败时保持只读，绝不覆盖用户唯一的一份原件。
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) if value.is_object() => {}
+            _ => return config.after_corrupt_config(&path),
         }
 
         // 整份反序列化失败时退到逐字段读取：某个字段类型不对不该让其它设置一起复位。
@@ -206,6 +195,23 @@ impl Config {
         }
         config.apply(ConfigFile::prepare(file));
         config
+    }
+
+    /// 损坏配置的统一收尾：留档成功就按默认值继续 (之后允许写回新文件)，
+    /// 留档失败就保持只读，绝不覆盖原件。
+    fn after_corrupt_config(mut self, path: &Path) -> Self {
+        match preserve_corrupt_config(path) {
+            Some(backup) => self.load_warnings.push(format!(
+                "配置文件损坏，已留档为 {}；本次使用默认配置",
+                backup.display()
+            )),
+            None => {
+                self.read_only = true;
+                self.load_warnings
+                    .push("配置文件损坏且留档失败；本次使用默认配置，且不会写回原文件".to_string());
+            }
+        }
+        self
     }
 
     pub fn path(&self) -> PathBuf {
@@ -678,6 +684,39 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
         assert!(text.contains("after-backup"));
         assert!(text.contains("\"version\": 1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_valid_json_that_is_not_an_object_is_treated_as_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-config-array-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "[]").unwrap();
+
+        let config = Config::load_from(dir.clone());
+        assert!(
+            config
+                .load_warnings
+                .iter()
+                .any(|warning| warning.contains("损坏")),
+            "不是对象的配置同样要提示：{:?}",
+            config.load_warnings
+        );
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("config.json.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "坏文件应当留档：{backups:?}");
+        assert!(!dir.join("config.json").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

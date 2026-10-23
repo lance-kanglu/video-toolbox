@@ -68,7 +68,7 @@
   - 做法：`version > 当前` 时改为只读或另存备份，拒绝覆盖原文件；文案改成「保存会删除未知字段」。
   - 验收：手工把 `version` 改成 99 后改一项设置，原文件的未知字段仍在且版本号没被降级。
 
-- [ ] **P1-5 配置文件损坏或读不到时静默重置为默认，随后覆盖原件**
+- [x] **P1-5 配置文件损坏或读不到时静默重置为默认，随后覆盖原件**
   - 现状：`read_to_string` 失败被 `if let Ok` 吞掉 (src/config.rs:154-158)；`salvage` 整体失败直接 `return Self::default()` 且不写 `load_warnings` (src/config.rs:312-315)。对照下载记录侧有 `preserve_corrupt_records` 留档，配置侧什么都没有。
   - 风险：API Key、工具路径、下载目录看似「被清空」，用户改任一设置即把默认值持久化覆盖原 config.json，原配置无备份。
   - 做法：读取失败 / 整体解析失败时写 `load_warnings` 并把坏文件改名留档 (如 `config.json.bak-<时间>`) 再谈保存。
