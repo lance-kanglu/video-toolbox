@@ -105,7 +105,7 @@
   - 做法：新建 `src/providers/douyin.rs`，暴露 `fetch(url, cookies) -> Video`；`_ROUTER_DATA` 截取、`playwm` -> `play`、cookie 选择都做成纯函数；主流程只按 host 分派。
   - 验收：至少 3 份脱敏 HTML fixture (普通视频 / 图文 / 无视频) 进仓库；provider 单测不联网。
 
-- [ ] **P1-6 自研 HTTP 下载器补齐工程能力**
+- [x] **P1-6 自研 HTTP 下载器补齐工程能力**
   - 现状：[download_stream_http](src/download.rs#L1244) 无续传、无代理、固定 2 秒重试；失败原因里的签名 URL 会原样落盘。
   - 做法：`.part` + `Range` (同任务内重试优先)、`HTTPS_PROXY` / `ALL_PROXY`、指数退避 + 429 的 `Retry-After`；日志只留 host、格式号与状态码。
   - 验收：服务端支持 Range 时中断续传不从头开始；代理环境变量生效；日志 grep 不到 `upsig=` / `e=` 等签名参数。
