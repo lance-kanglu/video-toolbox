@@ -6,6 +6,7 @@
 //! 托盘是进程级的全局单例：`init` 由 `main` 在读完配置后调用一次；单元测试不初始化，
 //! 所有写日志的调用自动变成空操作。
 
+use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,46 @@ pub fn error(message: impl AsRef<str>) {
     write("ERROR", message.as_ref());
 }
 
+/// 把 panic payload 里的文字取出来；`&str`、`String` 之外的类型给一句占位。
+pub fn panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "未知类型的 panic 内容".to_string()
+    }
+}
+
+/// 启动时装一次 panic hook：窗口子系统没有控制台，默认输出没人看得见。
+///
+/// 记下 message、源文件与行列号，再强制抓一份 backtrace；`catch_unwind` 只吞掉
+/// unwind，hook 仍然会先跑，所以工作线程里的 panic 也能在日志里留下完整现场。
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = panic_payload(info.payload());
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "未知位置".to_string());
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("未命名线程")
+            .to_string();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        error(format!(
+            "线程 panic：{thread} · {message} · 位置 {location}\n{backtrace}"
+        ));
+    }));
+}
+
 fn open(dir: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -81,5 +122,24 @@ fn rotate_if_needed(sink: &mut Sink) {
         && let Ok(file) = open(&sink.dir)
     {
         sink.file = file;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panic_payload;
+    use std::any::Any;
+
+    #[test]
+    fn panic_payload_reads_str_and_string() {
+        let literal: Box<dyn Any + Send> = Box::new("静态原因");
+        assert_eq!(panic_payload(&*literal), "静态原因");
+
+        let owned: Box<dyn Any + Send> = Box::new(String::from("线程 panic"));
+        assert_eq!(panic_payload(&*owned), "线程 panic");
+
+        // 非字符串 payload 不能把进程再吓一跳，给一句可检索的占位。
+        let other: Box<dyn Any + Send> = Box::new(42u32);
+        assert!(panic_payload(&*other).contains("未知类型"));
     }
 }

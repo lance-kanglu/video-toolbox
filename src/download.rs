@@ -304,11 +304,16 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
             Ok(runtime) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 runtime.block_on(execute(request, &state, &control))
             }))
-            .unwrap_or_else(|_| JobOutcome {
-                record: None,
-                summary: None,
-                error: Some("下载线程异常退出".to_string()),
-                cancelled: false,
+            .unwrap_or_else(|payload| {
+                // hook 已经记下位置与 backtrace，这里把 catch 到的 payload 再补一条。
+                let reason = crate::logger::panic_payload(&*payload);
+                crate::logger::error(format!("下载线程异常退出：{reason}"));
+                JobOutcome {
+                    record: None,
+                    summary: None,
+                    error: Some(format!("下载线程异常退出：{reason}")),
+                    cancelled: false,
+                }
             }),
             Err(error) => JobOutcome {
                 record: None,

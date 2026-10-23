@@ -29,6 +29,8 @@ fn main() {
     let config = config::Config::load();
     // 日志跟着配置目录走，启动的第一条要能在后面的排障里对得上。
     logger::init(&config.dir);
+    // 窗口子系统没有控制台：panic 必须进日志，否则只剩一句「线程异常退出」。
+    logger::install_panic_hook();
     logger::info(format!(
         "启动 v{} · 配置目录 {}",
         env!("CARGO_PKG_VERSION"),

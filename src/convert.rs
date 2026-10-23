@@ -534,8 +534,10 @@ pub fn spawn_batch(
                     (false, summary)
                 }
             }
-            Err(_) => {
-                crate::logger::error("转换线程异常退出");
+            Err(payload) => {
+                // hook 已记录位置与 backtrace；payload 里的消息再单独留一条。
+                let reason = crate::logger::panic_payload(&*payload);
+                crate::logger::error(format!("转换线程异常退出：{reason}"));
                 (false, "转换线程异常退出".to_string())
             }
         };

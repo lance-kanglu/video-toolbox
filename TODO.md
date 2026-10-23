@@ -62,7 +62,7 @@
   - 做法：复用 [probe::run](src/probe.rs#L157) 的超时与管道读取逻辑，或抽公共 process helper；超时 kill 子进程。
   - 验收：假 ffprobe 挂起时 120 秒内返回错误；README 与实际行为一致。
 
-- [ ] **P0-9 工作线程 panic 写入日志**
+- [x] **P0-9 工作线程 panic 写入日志**
   - 现状：[spawn_job](src/download.rs#L291) 与 [spawn_batch](src/convert.rs#L476) 用 `catch_unwind` 把 panic 变成一句「线程异常退出」，位置与堆栈都丢了；GUI 没有控制台。
   - 做法：启动时 `set_hook` 把 message + location + backtrace 写进日志；`catch_unwind` 的 payload 也记下来。
   - 验收：故意 panic 的任务在日志里有完整位置与原因。
