@@ -112,6 +112,15 @@ fn redact_sk_keys(token: &str) -> String {
     out
 }
 
+/// 只接受 http(s) 绝对地址。
+///
+/// 下载入口与 yt-dlp 参数都靠它挡住以 `-` 开头的输入：`--config-location=\host\share`
+/// 这类文本会被 yt-dlp 当成选项解析。
+pub(crate) fn is_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 /// 域名后缀匹配：裸域或 `.后缀`；大小写由调用方先归一。
 pub(crate) fn host_matches(host: &str, suffix: &str) -> bool {
     host == suffix
@@ -160,6 +169,16 @@ mod tests {
 
         // 不是密钥的词原样保留。
         assert_eq!(super::redact_text("task sk- done"), "task sk- done");
+    }
+
+    #[test]
+    fn only_http_urls_are_accepted() {
+        assert!(super::is_http_url("https://www.bilibili.com/video/BV1"));
+        assert!(super::is_http_url("HTTP://example.com/v"));
+        assert!(!super::is_http_url("--config-location=cfg"));
+        assert!(!super::is_http_url("ftp://example.com/v"));
+        assert!(!super::is_http_url("file:///C:/v.mp4"));
+        assert!(!super::is_http_url("www.bilibili.com/video/BV1"));
     }
 
     #[test]

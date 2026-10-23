@@ -795,6 +795,10 @@ impl AppView {
             self.set_status("请先填写视频链接", cx);
             return;
         }
+        if !crate::net::is_http_url(&url) {
+            self.set_status("视频链接必须以 http:// 或 https:// 开头", cx);
+            return;
+        }
 
         let cookies_text = field_text(&self.download.cookies, cx).trim().to_string();
         let cookies = if cookies_text.is_empty() {

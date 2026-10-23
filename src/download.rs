@@ -2028,6 +2028,14 @@ async fn fetch_video_ytdlp(
 ) -> Result<yt_dlp::model::Video, String> {
     use std::process::Stdio;
 
+    // 入口已经挡过一道；补下用的是记录里存的旧链接，这里再核一次。
+    if !crate::net::is_http_url(url) {
+        return Err(format!(
+            "不是有效的视频链接：{}",
+            crate::net::redact_text(url)
+        ));
+    }
+
     let mut command = tokio::process::Command::new(ytdlp);
     command.args([
         "--no-progress",
@@ -2039,7 +2047,10 @@ async fn fetch_video_ytdlp(
         command.arg(format!("--cookies={}", cookies.display()));
     }
     command.args(js_runtime_args(node));
+    // `--` 之后一律按位置参数处理：旧记录里若存了以 `-` 开头的文本，
+    // 也不会被 yt-dlp 当成选项解析。
     command
+        .arg("--")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3497,6 +3508,46 @@ Connection: close
         assert!(!super::part_path(&path).exists());
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// yt-dlp 的 URL 必须排在 `--` 之后：旧记录里的怪链接不能被当成选项。
+    #[test]
+    #[cfg(windows)]
+    fn ytdlp_arguments_put_the_url_after_a_double_dash() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-ytdlp-args-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("args.txt");
+        let exe = dir.join("fake-yt-dlp.cmd");
+        std::fs::write(
+            &exe,
+            format!(
+                "@echo off
+echo %* > \"{}\"
+exit /b 1
+",
+                log.display()
+            ),
+        )
+        .unwrap();
+
+        let url = "https://example.com/v?token=secret";
+        let result = block_on(super::fetch_video_ytdlp(&exe, url, None, None));
+        assert!(result.is_err(), "这个假 yt-dlp 只会失败");
+
+        // cmd 的 `%*` 会把带特殊字符的参数原样带引号，比较前先去掉。
+        let args = std::fs::read_to_string(&log).unwrap().replace('"', "");
+        assert!(
+            args.contains(&format!("-- {url}")),
+            "URL 必须排在 -- 之后：{args}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

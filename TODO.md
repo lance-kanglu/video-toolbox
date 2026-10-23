@@ -96,7 +96,7 @@
 
 ## P2 工程债与体验
 
-- [ ] **P2-1 yt-dlp 参数注入面：url 未校验 scheme、未加 `--` 分隔**
+- [x] **P2-1 yt-dlp 参数注入面：url 未校验 scheme、未加 `--` 分隔**
   - 现状：`--dump-single-json` 等参数之后直接 `command.arg(url)` (src/download.rs:1957)，输入框不做 scheme 校验 (src/pages/download.rs:792-796)。
   - 风险：粘贴进输入框的以 `-` 开头的任意文本会被 yt-dlp 当选项解析，如 `--config-location=\\host\share\cfg` 可加载远端配置。
   - 做法：入口强制 `http(s)://` 前缀，yt-dlp 参数末尾加 `--` 再传 url。
