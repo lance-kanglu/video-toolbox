@@ -3372,17 +3372,17 @@ mod tests {
 
     #[test]
     fn media_magic_check_accepts_containers_and_rejects_text() {
-        assert!(super::media_magic_matches(b"   ftypmp42"));
+        assert!(super::media_magic_matches(b"\0\0\0\x18ftypmp42"));
         assert!(super::media_magic_matches(&[0x1a, 0x45, 0xdf, 0xa3, 0x01]));
-        assert!(super::media_magic_matches(b"ID3  "));
-        assert!(super::media_magic_matches(b"OggS "));
+        assert!(super::media_magic_matches(b"ID3\x04\0\0"));
+        assert!(super::media_magic_matches(b"OggS\0\x02"));
         assert!(!super::media_magic_matches(b"<html>"));
         assert!(super::looks_like_text(
             b"  
 <!DOCTYPE html>"
         ));
         assert!(super::looks_like_text(b"{\"error\":\"denied\"}"));
-        assert!(!super::looks_like_text(b"   ftyp"));
+        assert!(!super::looks_like_text(b"\0\0\0\x18ftyp"));
     }
 
     #[test]
@@ -3413,7 +3413,7 @@ mod tests {
         );
 
         let mp4 = dir.join("ok.mp4");
-        std::fs::write(&mp4, b"   ftypmp42").unwrap();
+        std::fs::write(&mp4, b"\0\0\0\x18ftypmp42").unwrap();
         assert!(super::validate_media_file(&mp4).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
