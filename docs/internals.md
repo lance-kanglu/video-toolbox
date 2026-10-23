@@ -82,3 +82,33 @@
 
 不要在没有改 `rev` 的情况下用 `cargo update` 追这个库：`rev` 是硬锁，
 `cargo update` 不会越过它，只会给人「已经升级」的错觉。
+
+## 体积审计 (2026-10-23)
+
+用 `cargo install cargo-bloat --locked` 后执行 `cargo bloat --release --crates -n 25`。
+当时 release profile 已启用 thin LTO + `opt-level = "s"` + strip；`.text` 约 17.0 MiB，
+exe 文件约 26.6 MiB。占比前 10 的 crate：
+
+| crate | 体积 (约) | 说明 / 可替代性 |
+| --- | ---: | --- |
+| gpui | 2.2 MiB | 渲染与布局核心；换掉等于重写整个界面，不可替代 |
+| gpui_base | 1.9 MiB | 输入框、文本、表格等基础控件；同上 |
+| gpui_component | 1.5 MiB | 下拉菜单、表格等组件；与 gpui-kit 绑定 |
+| std | 1.3 MiB | 标准库 |
+| yt_dlp | 0.99 MiB | 元数据解析、格式选择与合流；GPL-3.0；B 站 / 抖音仍要走自研通道，但 crate 的格式模型与合流不可轻易替换 |
+| usvg | 0.69 MiB | SVG 解析；图标资源由 gpui-kit 提供，暂时不可拆 |
+| video_toolbox | 0.61 MiB | 本项目自身代码 |
+| image | 0.55 MiB | 图片解码；随 GUI 资源链路带出 |
+| gpui_windows | 0.53 MiB | Windows 窗口后端；不可替代 |
+| reqwest | 0.44 MiB | yt-dlp crate 的 HTTP 依赖；本项目自己的下载用 ureq |
+
+再往下是 rustls / lofty / resvg / tiny_skia / regex / tokio / h2 / ureq / aws_lc_sys /
+mp4ameta，单项都在 0.14~0.42 MiB。
+
+**至少三个不可替代**：gpui 全家桶 (gpui / gpui_base / gpui_component / gpui_windows)、
+yt_dlp crate、std。其余可讨论的方向只有「把 yt-dlp crate 换成外部进程」与
+「预栅格化 SVG 图标」，两者都会牺牲功能或引入新的外部依赖，当前收益不足以抵消风险，
+因此保留现状。
+
+体积的大头是 GUI 框架与 yt-dlp 依赖树；继续压体积应先评估 `lto = "fat"` 与
+`opt-level = "z"`，但它们会明显增加构建时间，暂不作为默认。
