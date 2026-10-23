@@ -35,6 +35,20 @@ const EXTRACT_AUDIO_TIMEOUT: Duration = Duration::from_secs(600);
 /// 不是每次 read 的超时；这里只防连接永久挂起，取消仍要等当前 read 返回。
 const STREAM_BODY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 
+// 进度条刻度：下载占 2%~70%，转写 74%，总结 88%，最后才到 100%。
+// 转写 / 总结没有可量化的字节进度，只给阶段锚点；下载内部再按字节线性插值，
+// 未知总量时由 `indeterminate` 保持不确定动画，不拿当前字节冒充总量。
+const PROGRESS_PREPARE: f32 = 0.5;
+const PROGRESS_TOOL_YTDLP: f32 = 0.8;
+const PROGRESS_TOOL_FFMPEG: f32 = 1.2;
+const PROGRESS_METADATA: f32 = 1.5;
+const PROGRESS_DOWNLOAD_START: f32 = 2.0;
+const PROGRESS_AUDIO_EXTRACT: f32 = 60.0;
+const PROGRESS_DOWNLOAD_END: f32 = 70.0;
+const PROGRESS_TRANSCRIBE: f32 = 74.0;
+const PROGRESS_SUMMARIZE: f32 = 88.0;
+const PROGRESS_FINISHED: f32 = 100.0;
+
 /// 抖音分享页只认移动端 UA；桌面 UA 会被跳到需要签名校验的 `www.douyin.com`。
 const DOUYIN_MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) \
      AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
@@ -262,6 +276,8 @@ pub struct JobState {
     pub phase: Phase,
     pub progress: f32,
     pub detail: String,
+    /// 当前阶段没有可信总量：进度条走不确定动画。
+    pub indeterminate: bool,
     pub result: Option<JobOutcome>,
 }
 
@@ -434,9 +450,10 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
             } else if result.error.is_some() {
                 guard.phase = Phase::Failed;
             } else {
-                guard.progress = 100.0;
+                guard.progress = PROGRESS_FINISHED;
                 guard.phase = Phase::Finished;
             }
+            guard.indeterminate = false;
             guard.result = Some(result);
         }
     });
@@ -585,7 +602,12 @@ async fn redownload(
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
 ) -> Result<(), RunError> {
-    set_phase(state, Phase::Preparing, 0.5, "正在准备 yt-dlp 与 ffmpeg…");
+    set_phase(
+        state,
+        Phase::Preparing,
+        PROGRESS_PREPARE,
+        "正在准备 yt-dlp 与 ffmpeg…",
+    );
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
     check(control)?;
 
@@ -609,7 +631,12 @@ async fn redownload(
         .await
         .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
 
-    set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
+    set_phase(
+        state,
+        Phase::Fetching,
+        PROGRESS_METADATA,
+        "正在解析视频信息…",
+    );
     let video = fetch_video(&ytdlp, &record.url, cookies, request.node.as_deref(), state).await?;
     check(control)?;
 
@@ -630,7 +657,12 @@ async fn redownload(
 
     match kind {
         RedownloadKind::Video => {
-            set_phase(state, Phase::Downloading, 2.0, "正在下载视频…");
+            set_phase(
+                state,
+                Phase::Downloading,
+                PROGRESS_DOWNLOAD_START,
+                "正在下载视频…",
+            );
             match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
                 Some(format) => {
                     // 中间流与合成结果都用临时名：失败时旧 video.mp4 原样保留。
@@ -650,7 +682,12 @@ async fn redownload(
                     download_stream(&target, audio_format, audio_stream.path()).await?;
                     check(control)?;
 
-                    set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
+                    set_phase(
+                        state,
+                        Phase::Downloading,
+                        PROGRESS_DOWNLOAD_END,
+                        "正在合成视频…",
+                    );
                     let merged = TempFile::new(folder.join("video.download.mp4"));
                     let output = folder.join("video.mp4");
                     let produced = downloader
@@ -692,7 +729,12 @@ async fn redownload(
             }
         }
         RedownloadKind::Audio => {
-            set_phase(state, Phase::Downloading, 2.0, "正在下载音频…");
+            set_phase(
+                state,
+                Phase::Downloading,
+                PROGRESS_DOWNLOAD_START,
+                "正在下载音频…",
+            );
             let path = match video
                 .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
             {
@@ -710,14 +752,24 @@ async fn redownload(
                     output
                 }
                 None => {
-                    set_phase(state, Phase::Downloading, 2.0, "正在下载合流文件…");
+                    set_phase(
+                        state,
+                        Phase::Downloading,
+                        PROGRESS_DOWNLOAD_START,
+                        "正在下载合流文件…",
+                    );
                     let format = muxed_format(&video)
                         .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
                     let muxed = TempFile::new(
                         folder.join(format!("muxed.{}", format.download_info.ext.as_str())),
                     );
                     download_stream(&target, format, muxed.path()).await?;
-                    set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
+                    set_phase(
+                        state,
+                        Phase::Downloading,
+                        PROGRESS_AUDIO_EXTRACT,
+                        "正在提取音频…",
+                    );
                     let audio_temp = TempFile::new(folder.join("audio.download.m4a"));
                     extract_audio(&ffmpeg, muxed.path(), audio_temp.path()).await?;
                     let output = folder.join("audio.m4a");
@@ -737,7 +789,7 @@ async fn redownload(
         }
     }
 
-    set_phase(state, Phase::Finished, 100.0, "完成");
+    set_phase(state, Phase::Finished, PROGRESS_FINISHED, "完成");
     Ok(())
 }
 
@@ -763,7 +815,12 @@ async fn run_download(
 ) -> Result<Option<String>, RunError> {
     // 记下这次用的 cookies：以后补下视频 / 音频时不必再问用户。
     record.cookies = cookies.map(|path| path.display().to_string());
-    set_phase(state, Phase::Preparing, 0.5, "正在准备 yt-dlp 与 ffmpeg…");
+    set_phase(
+        state,
+        Phase::Preparing,
+        PROGRESS_PREPARE,
+        "正在准备 yt-dlp 与 ffmpeg…",
+    );
     let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
     check(control)?;
 
@@ -819,7 +876,12 @@ async fn download_with(
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
-    set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
+    set_phase(
+        state,
+        Phase::Fetching,
+        PROGRESS_METADATA,
+        "正在解析视频信息…",
+    );
     let video = fetch_video(ytdlp, url, cookies, request.node.as_deref(), state).await?;
     check(control)?;
 
@@ -830,7 +892,12 @@ async fn download_with(
         .map_err(|error| format!("无法创建目录 {}：{error}", folder.display()))?;
     record.folder = folder.clone();
 
-    set_phase(state, Phase::Downloading, 2.0, "正在下载…");
+    set_phase(
+        state,
+        Phase::Downloading,
+        PROGRESS_DOWNLOAD_START,
+        "正在下载…",
+    );
 
     // B 站的流要自带 Referer，其余站点仍走 crate 下载器；进度按同一套算法累加。
     let progress = StreamProgress::default();
@@ -892,7 +959,12 @@ async fn download_with(
                         temp
                     }
                 };
-                set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
+                set_phase(
+                    state,
+                    Phase::Downloading,
+                    PROGRESS_AUDIO_EXTRACT,
+                    "正在提取音频…",
+                );
                 let audio = folder.join("audio.m4a");
                 extract_audio(ffmpeg, &muxed, &audio).await?;
                 if muxed_video.is_none() {
@@ -908,7 +980,12 @@ async fn download_with(
         let audio = audio_path
             .as_ref()
             .ok_or_else(|| RunError::Failed("缺少音频流，无法合成视频".to_string()))?;
-        set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
+        set_phase(
+            state,
+            Phase::Downloading,
+            PROGRESS_DOWNLOAD_END,
+            "正在合成视频…",
+        );
         let output = folder.join("video.mp4");
         let merged = downloader
             .combine_audio_and_video_to_path(audio, &stream, &output)
@@ -958,7 +1035,7 @@ async fn download_with(
         None
     };
 
-    set_phase(state, Phase::Finished, 100.0, "完成");
+    set_phase(state, Phase::Finished, PROGRESS_FINISHED, "完成");
     Ok(summary)
 }
 
@@ -981,7 +1058,12 @@ async fn transcribe(
     control: &Arc<JobControl>,
 ) -> Result<String, RunError> {
     check(control)?;
-    set_phase(state, Phase::Transcribing, 74.0, "正在转写音频…");
+    set_phase(
+        state,
+        Phase::Transcribing,
+        PROGRESS_TRANSCRIBE,
+        "正在转写音频…",
+    );
 
     let service = request.whisper_service.clone();
     let exe = request.whisper_exe.clone();
@@ -995,7 +1077,12 @@ async fn transcribe(
             &config,
             &audio,
             &|detail| {
-                set_phase(&state_for_note, Phase::Transcribing, 74.0, detail);
+                set_phase(
+                    &state_for_note,
+                    Phase::Transcribing,
+                    PROGRESS_TRANSCRIBE,
+                    detail,
+                );
             },
             &|| control_for_cancel.is_cancelled(),
         )
@@ -1022,7 +1109,12 @@ async fn summarize(
     control: &Arc<JobControl>,
 ) -> Result<String, RunError> {
     check(control)?;
-    set_phase(state, Phase::Summarizing, 88.0, "正在生成总结…");
+    set_phase(
+        state,
+        Phase::Summarizing,
+        PROGRESS_SUMMARIZE,
+        "正在生成总结…",
+    );
 
     let config = request.ai.clone();
     let transcript = transcript.to_string();
@@ -1098,16 +1190,9 @@ async fn forward_events(
                     files.insert(*download_id, (*downloaded_bytes, *total_bytes));
                     let done: u64 = files.values().map(|(done, _)| *done).sum();
                     let total: u64 = files.values().map(|(_, total)| *total).sum();
-                    if total == 0 {
-                        continue;
-                    }
-                    let ratio = (done as f32 / total as f32).clamp(0., 1.);
-                    let progress = 2.0 + ratio * 68.0;
                     if let Ok(mut guard) = state.lock() {
                         // 已经进入转写阶段时，迟到的下载事件不该把进度拉回去。
-                        if guard.phase == Phase::Downloading {
-                            guard.progress = progress;
-                        }
+                        report_download_progress(&mut guard, done, total);
                     }
                 }
                 DownloadEvent::DownloadCompleted {
@@ -1258,14 +1343,8 @@ impl StreamProgress {
             let sum_total: u64 = files.values().map(|(_, total)| *total).sum();
             (sum_done, sum_total)
         };
-        if sum_total == 0 {
-            return;
-        }
-        if let Ok(mut guard) = state.lock()
-            && guard.phase == Phase::Downloading
-        {
-            let ratio = (sum_done as f32 / sum_total as f32).clamp(0., 1.);
-            guard.progress = 2.0 + ratio * 68.0;
+        if let Ok(mut guard) = state.lock() {
+            report_download_progress(&mut guard, sum_done, sum_total);
         }
     }
 }
@@ -1869,7 +1948,7 @@ async fn fetch_video(
             set_phase(
                 state,
                 Phase::Fetching,
-                1.5,
+                PROGRESS_METADATA,
                 "yt-dlp 抖音提取器已知故障，正在走分享页兜底…",
             );
             match fetch_douyin_video(url, cookies).await {
@@ -2482,7 +2561,12 @@ async fn ensure_binaries(
         None => match resolve_ytdlp(bin_dir) {
             Some(path) => path,
             None => {
-                set_phase(state, Phase::Preparing, 0.8, "首次使用，正在下载 yt-dlp…");
+                set_phase(
+                    state,
+                    Phase::Preparing,
+                    PROGRESS_TOOL_YTDLP,
+                    "首次使用，正在下载 yt-dlp…",
+                );
                 LibraryInstaller::new(bin_dir.clone())
                     .install_youtube(None)
                     .await
@@ -2496,7 +2580,12 @@ async fn ensure_binaries(
         None => match resolve_ffmpeg(bin_dir) {
             Some(path) => path,
             None => {
-                set_phase(state, Phase::Preparing, 1.2, "首次使用，正在下载 ffmpeg…");
+                set_phase(
+                    state,
+                    Phase::Preparing,
+                    PROGRESS_TOOL_FFMPEG,
+                    "首次使用，正在下载 ffmpeg…",
+                );
                 LibraryInstaller::new(bin_dir.clone())
                     .install_ffmpeg(None)
                     .await
@@ -2627,7 +2716,31 @@ fn set_phase(state: &Arc<Mutex<JobState>>, phase: Phase, progress: f32, detail: 
         guard.phase = phase;
         guard.progress = progress;
         guard.detail = detail;
+        guard.indeterminate = phase.is_indeterminate();
     }
+}
+
+/// 把已下载字节写进进度；总量未知时只把进度条切成不确定态。
+fn report_download_progress(state: &mut JobState, done: u64, total: u64) {
+    if state.phase != Phase::Downloading {
+        return;
+    }
+    match download_progress(done, total) {
+        Some(progress) => {
+            state.progress = progress;
+            state.indeterminate = false;
+        }
+        None => state.indeterminate = true,
+    }
+}
+
+/// 下载阶段内部的线性插值：2% ~ 70%；总量为 0 时返回 `None`，不假装确定。
+fn download_progress(done: u64, total: u64) -> Option<f32> {
+    if total == 0 {
+        return None;
+    }
+    let ratio = (done as f32 / total as f32).clamp(0., 1.);
+    Some(PROGRESS_DOWNLOAD_START + ratio * (PROGRESS_DOWNLOAD_END - PROGRESS_DOWNLOAD_START))
 }
 
 /// `Error::IO` 的 `Display` 不含底层原因，这里把整条 source 链拼出来。
@@ -2899,9 +3012,10 @@ mod tests {
         DownloadAction, DownloadQuality, FetchFailure, HttpDownloadError, HttpStream, JobControl,
         JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamLane, StreamProgress,
         clean_title, cleanup_partial_download, cookie_header_from_text, douyin_fallback_error,
-        douyin_id_from_url, douyin_video, host_of, is_direct_url, js_runtime_args, load_records,
-        parse_content_range, parse_douyin_router_data, parse_retry_after, prefer_douyin_hd,
-        sanitize_urls, save_records, stream_lane, stream_referer,
+        douyin_id_from_url, douyin_video, download_progress, host_of, is_direct_url,
+        js_runtime_args, load_records, parse_content_range, parse_douyin_router_data,
+        parse_retry_after, prefer_douyin_hd, report_download_progress, sanitize_urls, save_records,
+        stream_lane, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -2974,6 +3088,35 @@ mod tests {
             super::check(&control),
             Err(super::RunError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn download_progress_is_monotonic_and_indeterminate_without_a_total() {
+        assert_eq!(download_progress(0, 0), None, "总量未知时不能假装确定");
+        assert_eq!(download_progress(0, 100), Some(2.0));
+        assert_eq!(download_progress(50, 100), Some(36.0));
+        assert_eq!(download_progress(100, 100), Some(70.0));
+        assert_eq!(download_progress(200, 100), Some(70.0), "超出总量要夹住");
+
+        let mut state = JobState {
+            phase: super::Phase::Downloading,
+            ..Default::default()
+        };
+        report_download_progress(&mut state, 0, 0);
+        assert!(state.indeterminate, "没有总量时进度条要保持不确定态");
+        report_download_progress(&mut state, 25, 100);
+        assert!(!state.indeterminate);
+        assert_eq!(state.progress, 19.0);
+
+        // 已经进入转写阶段：迟到的下载事件不能把进度拉回去。
+        let mut later = JobState {
+            phase: super::Phase::Transcribing,
+            progress: 74.0,
+            ..Default::default()
+        };
+        report_download_progress(&mut later, 0, 0);
+        assert!(!later.indeterminate);
+        assert_eq!(later.progress, 74.0);
     }
 
     #[test]

@@ -657,6 +657,7 @@ impl AppView {
                     (
                         guard.phase,
                         guard.progress,
+                        guard.indeterminate,
                         guard.detail.clone(),
                         guard.result.take(),
                     )
@@ -664,7 +665,7 @@ impl AppView {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         this.apply_job_progress(
-                            job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
+                            job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.4, cx,
                         )
                     })
                     .unwrap_or(false);
@@ -682,6 +683,7 @@ impl AppView {
         job_id: u64,
         phase: Phase,
         progress: f32,
+        indeterminate: bool,
         detail: String,
         result: Option<JobOutcome>,
         cx: &mut Context<Self>,
@@ -706,7 +708,7 @@ impl AppView {
         self.download_phase = phase;
         self.download_progress.update(cx, |bar, cx| {
             bar.set_value(progress, cx);
-            bar.set_loading(phase.is_indeterminate(), cx);
+            bar.set_loading(phase.is_indeterminate() || indeterminate, cx);
         });
         if self.download_detail.as_ref() != detail {
             self.download_detail = detail.clone().into();
