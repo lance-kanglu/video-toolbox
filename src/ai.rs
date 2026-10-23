@@ -39,7 +39,7 @@ pub fn summarize(config: &AiConfig, transcript: &str) -> Result<String, String> 
 
     crate::logger::info(format!(
         "请求总结：{} · 模型 {} · 转写 {} 字",
-        config.chat_endpoint(),
+        crate::net::redact_text(&config.chat_endpoint()),
         config.model,
         transcript.chars().count()
     ));
@@ -77,12 +77,13 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
+                let message = crate::net::redact_text(&format!("请求 {url} 失败：{error}"));
                 crate::logger::warn(format!(
-                    "请求 {} 失败 (第 {} 次)：{error}",
-                    crate::net::redact_urls(&url),
+                    "请求 {} 失败 (第 {} 次)：{message}",
+                    crate::net::redact_text(&url),
                     attempt + 1
                 ));
-                last_error = Some(format!("请求 {url} 失败：{error}"));
+                last_error = Some(message);
                 continue;
             }
         };
@@ -97,7 +98,8 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         }
 
         let detail = extract_error_message(&text).unwrap_or_else(|| truncate(&text, 300));
-        let message = describe_status(status, &detail);
+        // 服务商的报错里可能回显请求地址或 key，进日志与状态栏之前先脱敏。
+        let message = crate::net::redact_text(&describe_status(status, &detail));
         if status != 429 && status < 500 {
             crate::logger::error(format!("总结接口返回 {status}：{message}"));
             return Err(message);
@@ -272,6 +274,24 @@ mod tests {
         let error = summarize(&config, "文字").unwrap_err();
         assert!(error.contains("API Key"), "{error}");
         assert!(error.contains("bad key"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn error_bodies_are_redacted_before_reaching_the_status_bar() {
+        let (base_url, server) = serve_once(
+            401,
+            r#"{"error":{"message":"bad key sk-secret at https://api.example/v1?key=sk-secret2"}}"#,
+        );
+        let config = AiConfig {
+            base_url,
+            api_key: "sk-test".to_string(),
+            ..Default::default()
+        };
+        let error = summarize(&config, "文字").unwrap_err();
+        assert!(!error.contains("sk-secret"), "密钥不能进状态栏：{error}");
+        assert!(!error.contains("key="), "查询串不能进状态栏：{error}");
+        assert!(error.contains("API Key"), "{error}");
         server.join().unwrap();
     }
 

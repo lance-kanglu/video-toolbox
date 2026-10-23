@@ -18,16 +18,98 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// 签名直链、tracking 参数与某些服务的 key 都可能出现在查询串里；只保留协议、
 /// 主机与路径，排障时仍能看出是哪一台服务器。
 pub(crate) fn redact_urls(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            if token.contains("://") {
-                token.split(['?', '#']).next().unwrap_or(token)
+    map_words(text, |token| {
+        if token.contains("://") {
+            token.split(['?', '#']).next().unwrap_or(token).to_string()
+        } else {
+            token.to_string()
+        }
+    })
+}
+
+/// 抹掉常见的密钥写法：`Bearer <token>` 与 `sk-` 开头的密钥。
+///
+/// 只处理「词」级别：`Bearer` 后面那个词整段换成 `***`，`sk-` 开头的词只保留前缀。
+/// 空白原样不动，panic backtrace 这类多行文本的缩进不会被压平。
+pub(crate) fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut redact_next_word = false;
+    while !rest.is_empty() {
+        let start = rest
+            .find(|ch: char| !ch.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        if redact_next_word {
+            out.push_str("***");
+            redact_next_word = false;
+        } else if token.eq_ignore_ascii_case("bearer") {
+            out.push_str(token);
+            redact_next_word = true;
+        } else {
+            out.push_str(&redact_sk_keys(token));
+        }
+    }
+    out
+}
+
+/// 落日志 / 进状态栏前的统一脱敏：URL 查询串与常见密钥一起处理。
+pub(crate) fn redact_text(text: &str) -> String {
+    redact_secrets(&redact_urls(text))
+}
+
+/// 逐词替换，空白分隔符原样保留。
+fn map_words(text: &str, mut map: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let start = rest
+            .find(|ch: char| !ch.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        out.push_str(&map(&rest[..end]));
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// 一个词里所有 `sk-` 开头的密钥都换成 `sk-***`，词的其余部分保留。
+fn redact_sk_keys(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(index) = rest.find("sk-") {
+        let mut cursor = index + 3;
+        // 密钥到第一个非 [A-Za-z0-9-_] 字符为止；后面可能还跟着标点或引号。
+        while let Some(ch) = rest[cursor..].chars().next() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                cursor += ch.len_utf8();
             } else {
-                token
+                break;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        if cursor == index + 3 {
+            // 只是 "sk-" 字样，后面没有密钥内容。
+            out.push_str(&rest[..cursor]);
+        } else {
+            out.push_str(&rest[..index]);
+            out.push_str("sk-***");
+        }
+        rest = &rest[cursor..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 域名后缀匹配：裸域或 `.后缀`；大小写由调用方先归一。
@@ -55,6 +137,29 @@ mod tests {
         assert_eq!(host_of("https://user:pass@host.example/v"), "host.example");
         assert_eq!(host_of("http://a.b/"), "a.b");
         assert_eq!(host_of("no-scheme.example/path"), "no-scheme.example");
+    }
+
+    #[test]
+    fn query_strings_and_common_secrets_are_stripped_for_logs() {
+        let text =
+            "POST https://api.example/v1?key=sk-abc123 failed：Authorization: Bearer sk-test (401)";
+        let cleaned = super::redact_text(text);
+        assert!(!cleaned.contains("key="), "{cleaned}");
+        assert!(!cleaned.contains("abc123"), "{cleaned}");
+        assert!(!cleaned.contains("sk-test"), "{cleaned}");
+        assert!(cleaned.contains("Bearer ***"), "{cleaned}");
+        assert!(cleaned.contains("https://api.example/v1"), "{cleaned}");
+
+        // 多行文本的换行与缩进保持原样，panic backtrace 还要靠它读。
+        let backtrace = "线程 panic：boom\n    at src/main.rs:1\n  request https://x/y?q=1\n";
+        let cleaned = super::redact_text(backtrace);
+        assert_eq!(
+            cleaned,
+            "线程 panic：boom\n    at src/main.rs:1\n  request https://x/y\n"
+        );
+
+        // 不是密钥的词原样保留。
+        assert_eq!(super::redact_text("task sk- done"), "task sk- done");
     }
 
     #[test]

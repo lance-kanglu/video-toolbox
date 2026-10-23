@@ -21,7 +21,7 @@ cargo +1.95 check --all-targets            # MSRV 验证
 | `src/providers/douyin.rs` | 抖音分享页 provider，只暴露 `fetch(url, cookies)` |
 | `src/convert.rs` | 转换预设、ffmpeg 参数、批量执行与会话状态 |
 | `src/session.rs` | `SessionCore` 与 `ProgressSignal`：任务编号、终止状态、UI 事件唤醒 |
-| `src/net.rs` | host 解析、域名后缀匹配与日志 URL 脱敏 |
+| `src/net.rs` | host 解析、域名后缀匹配与日志脱敏 (URL 查询串 / 密钥) |
 | `src/config.rs` / `src/logger.rs` | 配置 schema、原子写、日志轮转与脱敏 |
 | `docs/internals.md` | 下载双轨、HTTP 下载器约束、依赖与体积审计 |
 

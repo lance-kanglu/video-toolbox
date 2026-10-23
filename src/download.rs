@@ -9,7 +9,7 @@
 
 use crate::ai;
 use crate::config::{AiConfig, WhisperConfig};
-use crate::net::{host_matches, host_of, redact_urls};
+use crate::net::{host_matches, host_of, redact_text, redact_urls};
 use crate::session::{ProgressSignal, SessionCore};
 use crate::tools;
 use crate::whisper::WhisperService;
@@ -412,14 +412,14 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
                 JobOutcome {
                     record: None,
                     summary: None,
-                    error: Some(format!("下载线程异常退出：{reason}")),
+                    error: Some(redact_text(&format!("下载线程异常退出：{reason}"))),
                     cancelled: false,
                 }
             }),
             Err(error) => JobOutcome {
                 record: None,
                 summary: None,
-                error: Some(format!("无法创建下载运行时：{error}")),
+                error: Some(redact_text(&format!("无法创建下载运行时：{error}"))),
                 cancelled: false,
             },
         };
@@ -503,7 +503,9 @@ async fn execute(
         Err(RunError::Failed(error)) => JobOutcome {
             record: record.has_files().then_some(record),
             summary: None,
-            error: Some(error),
+            // 所有失败文案在这里统一脱敏：yt-dlp / ffmpeg / AI 网关的报错里都可能
+            // 带着签名链接或密钥，状态栏与日志都不能原样出现。
+            error: Some(redact_text(&error)),
             cancelled: false,
         },
     }
@@ -1431,7 +1433,7 @@ async fn download_stream_crate(
             Some(DownloadStatus::Failed { reason }) => {
                 // 每一次重试都记一条：403 这类失败只有第一次的原始状态码有用。
                 // 裁剪查询串，签名直链不能原样落盘。
-                let reason = redact_urls(&reason);
+                let reason = redact_text(&reason);
                 crate::logger::warn(format!(
                     "下载{kind}失败 (第 {} 次)：{reason} · 格式 {} · 主机 {host}",
                     attempt + 1,
@@ -1485,8 +1487,8 @@ impl FetchFailure {
     fn describe(&self) -> String {
         match self {
             Self::Status { code, .. } => format!("HTTP {code}"),
-            // 错误里可能带着签名直链，落日志前先把查询串砍掉。
-            Self::Message(message) => redact_urls(message),
+            // 错误里可能带着签名直链或密钥，落日志前统一脱敏。
+            Self::Message(message) => redact_text(message),
         }
     }
 
@@ -1931,7 +1933,9 @@ async fn fetch_video(
 /// 兜底也失败时把两条原因一起给出，中文说明在前，原始英文错误放在最后。
 fn douyin_fallback_error(original: &str, fallback: &str) -> String {
     format!(
-        "抖音解析失败：yt-dlp 抖音提取器已知故障；分享页兜底也失败：{fallback} (原始错误：{original})"
+        "抖音解析失败：yt-dlp 抖音提取器已知故障；分享页兜底也失败：{} (原始错误：{})",
+        redact_text(fallback),
+        redact_text(original)
     )
 }
 
@@ -1977,11 +1981,12 @@ async fn fetch_video_ytdlp(
         .map_err(|_| format!("yt-dlp 解析超时 ({} 秒)", METADATA_TIMEOUT.as_secs()))?
         .map_err(|error| format!("无法运行 yt-dlp：{error}"))?;
     if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if message.is_empty() {
+        // yt-dlp 的报错常带签名链接，进状态栏前先裁掉查询串与密钥。
+        let message = redact_text(String::from_utf8_lossy(&output.stderr).trim());
+        return Err(if message.trim().is_empty() {
             format!("yt-dlp 退出码 {}", output.status.code().unwrap_or(-1))
         } else {
-            format!("yt-dlp 解析失败：{message}")
+            format!("yt-dlp 解析失败：{}", message.trim())
         });
     }
 

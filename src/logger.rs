@@ -109,6 +109,9 @@ fn write(level: &str, message: &str) {
     };
     rotate_if_needed(&mut sink);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    // 兜底脱敏：调用方大多已经处理过，但日志是最后一道防线，URL 查询串与
+    // `Bearer` / `sk-` 一类密钥不能因为新调用点漏了而落盘。
+    let message = crate::net::redact_text(message);
     let line = format!("{stamp} {level} {message}\n");
     let _ = sink.file.write_all(line.as_bytes());
     let _ = sink.file.flush();

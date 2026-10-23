@@ -56,7 +56,7 @@
   - 做法：成功判据加上非空 + 关键魔数 (`ftyp` / `ID3` / `OggS` 等) 或 ffprobe 一次探测；不合法就当作失败并清理。
   - 验收：假服务器回 200 + 空体 / HTML 时下载报失败，目标文件不留在记录里。
 
-- [ ] **P1-3 错误串脱敏断线，日志与状态栏会漏出签名 URL 与 API Key**
+- [x] **P1-3 错误串脱敏断线，日志与状态栏会漏出签名 URL 与 API Key**
   - 现状：下载器路径过了 `redact_urls` (src/download.rs:1428、1483)，但 yt-dlp stderr 原样进错误 (src/download.rs:1973-1979)、`douyin_fallback_error` 拼入未脱敏的 `original` (src/download.rs:1926-1930)、`ai.rs` 同一次失败里日志脱敏而 `last_error` 不脱敏 (src/ai.rs:85)、`logger::info` 直接记 `config.chat_endpoint()` (src/ai.rs:41)。CHANGELOG.md:13 声称「API Key / cookies / URL 查询参数脱敏」，代码里只有 URL 查询串这一项。
   - 风险：违反项目自己的红线「日志与状态栏不得写入 URL 查询参数 / API Key」；yt-dlp 报错常带签名链接，AI 网关地址常把 key 放 query。
   - 做法：所有进入 `RunError::Failed` / `JobOutcome.error` 的字符串在 `execute` 出口统一过 `redact_urls`，`ai.rs` 两处补齐；把脱敏下沉到 `logger::write` 出口兜底，并把 CHANGELOG 的表述改成实际保障范围。
