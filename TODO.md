@@ -182,7 +182,7 @@
   - 做法：超过 260 字符、结尾点 / 空格、保留名在 [clean_title](src/download.rs#L2108) 与建目录处统一处理；必要时用 `\\?\` 前缀。
   - 验收：构造 300 字符标题仍能落盘。
 
-- [ ] **P2-7 API Key 与日志脱敏**
+- [x] **P2-7 API Key 与日志脱敏**
   - 现状：API Key 明文存 `config.json`；日志会记完整视频 URL 与查询参数。
   - 做法：README 明示明文存储；可选 DPAPI；日志去掉 query 中的签名 / tracking 参数与 cookie 值。
   - 验收：日志 grep 不到 key、cookie 与签名参数。

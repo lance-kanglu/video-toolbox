@@ -77,7 +77,11 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
-                crate::logger::warn(format!("请求 {url} 失败 (第 {} 次)：{error}", attempt + 1));
+                crate::logger::warn(format!(
+                    "请求 {} 失败 (第 {} 次)：{error}",
+                    crate::net::redact_urls(&url),
+                    attempt + 1
+                ));
                 last_error = Some(format!("请求 {url} 失败：{error}"));
                 continue;
             }

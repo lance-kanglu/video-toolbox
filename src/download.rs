@@ -9,7 +9,7 @@
 
 use crate::ai;
 use crate::config::{AiConfig, WhisperConfig};
-use crate::net::{host_matches, host_of};
+use crate::net::{host_matches, host_of, redact_urls};
 use crate::session::{ProgressSignal, SessionCore};
 use crate::tools;
 use crate::whisper::WhisperService;
@@ -449,14 +449,24 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
 /// 日志里给任务起的一个能检索的名字。
 fn describe_task(task: &JobTask) -> String {
     match task {
-        JobTask::Download { url, action, .. } => format!("下载 ({action:?}) {url}"),
+        JobTask::Download { url, action, .. } => {
+            format!("下载 ({action:?}) {}", redact_urls(url))
+        }
         JobTask::Retranscribe { record } => format!("重新转写 {}", record.title),
         JobTask::Resummarize { record } => format!("重新总结 {}", record.title),
         JobTask::RedownloadVideo { record } => {
-            format!("重新下载视频 {} ({})", record.title, record.url)
+            format!(
+                "重新下载视频 {} ({})",
+                record.title,
+                redact_urls(&record.url)
+            )
         }
         JobTask::RedownloadAudio { record } => {
-            format!("重新下载音频 {} ({})", record.title, record.url)
+            format!(
+                "重新下载音频 {} ({})",
+                record.title,
+                redact_urls(&record.url)
+            )
         }
     }
 }
@@ -1415,7 +1425,7 @@ async fn download_stream_crate(
             Some(DownloadStatus::Failed { reason }) => {
                 // 每一次重试都记一条：403 这类失败只有第一次的原始状态码有用。
                 // 裁剪查询串，签名直链不能原样落盘。
-                let reason = sanitize_urls(&reason);
+                let reason = redact_urls(&reason);
                 crate::logger::warn(format!(
                     "下载{kind}失败 (第 {} 次)：{reason} · 格式 {} · 主机 {host}",
                     attempt + 1,
@@ -1470,7 +1480,7 @@ impl FetchFailure {
         match self {
             Self::Status { code, .. } => format!("HTTP {code}"),
             // 错误里可能带着签名直链，落日志前先把查询串砍掉。
-            Self::Message(message) => sanitize_urls(message),
+            Self::Message(message) => redact_urls(message),
         }
     }
 
@@ -1651,20 +1661,6 @@ fn part_path(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_os_string();
     part.push(".part");
     PathBuf::from(part)
-}
-
-/// 错误文本里可能带签名直链：把 URL 的查询串砍掉再落日志 / 状态栏。
-fn sanitize_urls(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            if token.contains("://") {
-                token.split(['?', '#']).next().unwrap_or(token)
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// HTTP 流下载的重试策略：指数退避，429 的 `Retry-After` 优先且封顶。
@@ -2624,7 +2620,7 @@ mod tests {
         JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamLane, StreamProgress,
         clean_title, cleanup_partial_download, douyin_fallback_error, download_progress,
         is_direct_url, js_runtime_args, load_records, parse_content_range, parse_retry_after,
-        report_download_progress, sanitize_urls, save_records, stream_lane, stream_referer,
+        redact_urls, report_download_progress, save_records, stream_lane, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -2818,15 +2814,35 @@ mod tests {
     }
 
     #[test]
+    fn task_labels_do_not_carry_query_parameters() {
+        let task = super::JobTask::Download {
+            url: "https://www.bilibili.com/video/BV1?upsig=secret&e=123".to_string(),
+            cookies: None,
+            action: DownloadAction::AudioOnly,
+            quality: DownloadQuality::Best,
+        };
+        let label = super::describe_task(&task);
+        assert!(
+            label.contains("https://www.bilibili.com/video/BV1"),
+            "{label}"
+        );
+        assert!(!label.contains("upsig="), "任务名不能带签名参数：{label}");
+        assert!(
+            !label.contains("e=123"),
+            "任务名不能带 tracking 参数：{label}"
+        );
+    }
+
+    #[test]
     fn signed_query_strings_are_stripped_from_errors() {
         let text = "request http://cdn.example/x.m4s?upsig=secret&e=123 failed";
-        let cleaned = sanitize_urls(text);
+        let cleaned = redact_urls(text);
         assert_eq!(cleaned, "request http://cdn.example/x.m4s failed");
         assert!(!cleaned.contains("upsig="));
         assert!(!cleaned.contains("e=123"));
         // 没有 URL 的普通错误原样保留。
         assert_eq!(
-            sanitize_urls("读取响应体失败：连接重置"),
+            redact_urls("读取响应体失败：连接重置"),
             "读取响应体失败：连接重置"
         );
     }
