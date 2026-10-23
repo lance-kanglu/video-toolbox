@@ -551,9 +551,9 @@ pub(crate) fn download_page(
 
 /// 第一节：链接、cookies、执行操作、按钮与进度条。
 fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixels) -> AnyElement {
-    // 任务收尾期间 (`download_session` 还占着) 也不能再起一个：终止后旧线程可能仍在
-    // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
-    // 收尾期间先收掉。
+    // 任务收尾期间 (`session.active()` 还占着) 也不能再起一个：终止后旧线程可能仍在
+    // 转写 / 总结，两个任务会共用同一个 Whisper 服务与下载目录。进度条与阶段文案
+    // 一起留到结果抵达，由 `finish_job` 统一收掉。
     let start = if state.session.active().is_some() {
         state.start_disabled.clone()
     } else {
@@ -750,8 +750,9 @@ impl AppView {
 
     /// 当前是否已经有任务占着 Whisper / 下载目录；返回 `false` 时已写好状态栏提示。
     ///
-    /// 终止之后旧线程可能还在收尾 (转写或总结不可中断)，必须等它把结果交回来，
-    /// 否则新任务会和它抢同一个 Whisper 服务，旧任务的记录也会丢。
+    /// 终止之后旧线程可能还在收尾 (转写或总结不可中断)，会话要等它把结果交回来才释放：
+    /// 提前放行会让新任务和它抢同一个 Whisper 服务，旧任务已经落盘的记录也会丢。
+    /// 因此「终止中」同样算占用，提示语不能写成「可开始新任务」。
     fn idle_for_new_job(&mut self, cx: &mut Context<Self>) -> bool {
         if self.download.session.active().is_none() {
             return true;
@@ -942,9 +943,19 @@ impl AppView {
         match self.download.session.poll(job_id, result) {
             // 已被新任务取代：这一轮之后不再更新界面。
             PollAction::Ignore => return false,
-            // 点了「终止」：阶段与进度都不再采纳，但必须继续轮询到 result 出现。
+            // 点了「终止」：进度不再采纳，但必须继续轮询到 result 出现。
             // 后台线程可能还在转写 / 总结，提前退出轮询会把它的部分记录一起丢掉。
-            PollAction::WaitForResult => return true,
+            //
+            // 阶段仍要跟进：点终止时界面快照可能还是「下载中」，等它真的进入转写，
+            // 这里补一次 `abort()` 关掉本进程启动的 Whisper 服务，让已经发出去的
+            // HTTP 请求随连接断开而尽快失败。
+            PollAction::WaitForResult => {
+                if phase == Phase::Transcribing && self.download.phase != Phase::Transcribing {
+                    self.whisper_service.abort();
+                }
+                self.download.phase = phase;
+                return true;
+            }
             PollAction::Finish { outcome, cancelled } => {
                 self.absorb_outcome(*outcome, cx);
                 self.finish_job(cx);

@@ -44,7 +44,7 @@
 
 ## P1 架构与并发
 
-- [ ] **P1-1 终止即释放会话，新任务与旧线程并发抢目录与 Whisper**
+- [x] **P1-1 终止即释放会话，新任务与旧线程并发抢目录与 Whisper**
   - 现状：`idle_for_new_job` 的注释写「必须等它把结果交回来，否则新任务会和它抢同一个 Whisper 服务」，实现却是 `session.active().is_none()` 就放行 (src/pages/download.rs:755-766)，`finish()` 之后恒真，「正在终止上一个任务」分支不可达；`form_section` 注释引用的字段名 `download_session` 根本不存在 (src/pages/download.rs:553-556)。
   - 风险：旧线程 (转写最长 900 秒、元数据 600 秒、工具安装无超时) 与新任务并发：写同一个 `downloads\<标题>\` 目录、共用 `Arc<WhisperService>` (新任务 `ensure_server` 可能杀掉旧任务正在用的服务)、并发装同一个 `bin_dir`；`whisper_service.abort()` 还只在 UI 快照 `phase == Transcribing` 时触发，且 `try_lock` 失败即静默放弃。
   - 做法：要么把释放会话推迟到旧线程交回结果，要么给旧任务的输出目录与 Whisper 实例做隔离；注释改成与实现一致。
