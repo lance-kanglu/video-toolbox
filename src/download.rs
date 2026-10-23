@@ -10,6 +10,7 @@
 use crate::ai;
 use crate::config::{AiConfig, WhisperConfig};
 use crate::net::{host_matches, host_of};
+use crate::session::SessionCore;
 use crate::tools;
 use crate::whisper::WhisperService;
 use serde::{Deserialize, Serialize};
@@ -324,9 +325,7 @@ impl From<String> for RunError {
 /// 纯状态机，不碰 GPUI 控件；页面只把 [`JobSession::poll`] 的返回值映射成画面。
 #[derive(Default)]
 pub struct JobSession {
-    next_id: u64,
-    active: Option<u64>,
-    cancel_requested: bool,
+    core: SessionCore,
 }
 
 /// 一次轮询快照该怎样处理。
@@ -347,42 +346,34 @@ pub enum PollAction {
 impl JobSession {
     /// 开始一次新任务：分配新编号并清掉上一次的终止标记。
     pub fn start(&mut self) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1);
-        self.active = Some(self.next_id);
-        self.cancel_requested = false;
-        self.next_id
+        self.core.start()
     }
 
     pub fn active(&self) -> Option<u64> {
-        self.active
+        self.core.active()
     }
 
     pub fn cancel_requested(&self) -> bool {
-        self.cancel_requested
+        self.core.is_terminating()
     }
 
     /// 点「终止」：已经在终止中或没有任务时返回 `false`。
     pub fn request_cancel(&mut self) -> bool {
-        if self.active.is_none() || self.cancel_requested {
-            return false;
-        }
-        self.cancel_requested = true;
-        true
+        self.core.request_cancel()
     }
 
     /// 收一次轮询结果；旧编号与结束后的重复轮询都返回 [`PollAction::Ignore`]。
     pub fn poll(&mut self, id: u64, result: Option<JobOutcome>) -> PollAction {
-        if self.active != Some(id) {
+        if self.core.active() != Some(id) {
             return PollAction::Ignore;
         }
-        if self.cancel_requested && result.is_none() {
+        if self.core.is_terminating() && result.is_none() {
             return PollAction::WaitForResult;
         }
         match result {
             Some(outcome) => {
-                let cancelled = self.cancel_requested;
-                self.active = None;
-                self.cancel_requested = false;
+                let cancelled = self.core.is_terminating();
+                self.core.finish();
                 PollAction::Finish {
                     outcome: Box::new(outcome),
                     cancelled,
@@ -394,8 +385,7 @@ impl JobSession {
 
     /// 收尾兜底：任务号与终止标记一起清掉；重复调用无副作用。
     pub fn finish(&mut self) {
-        self.active = None;
-        self.cancel_requested = false;
+        self.core.finish();
     }
 }
 

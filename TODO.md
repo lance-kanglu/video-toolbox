@@ -86,7 +86,7 @@
   - 做法：阶段 A 搬设置页 (依赖最少)，B 信息页，C 下载页，D 转换页；每页持有自己的控件与局部状态，`AppView` 只留页面枚举、顶栏、状态栏、`Config`、`WhisperService`、`Palette`。
   - 验收：每页 render 接收 `&mut PageState`；`AppView` 字段降到 40 以下；页面状态可单独构造。
 
-- [ ] **P1-3 统一任务生命周期**
+- [x] **P1-3 统一任务生命周期**
   - 现状：`download_job` / `download_cancelled` / `convert_active_job` / `convert_pausing` 等状态散落，语义靠注释维持。
   - 做法：抽 `JobSession { id, state, control }`，提供 `start` / `poll` / `cancel` / `finish`，下载与转换共用；「终止中」成为显式状态。
   - 验收：取消后拒绝新任务、旧结果不覆盖新任务、完成只收尾一次，均有单测。

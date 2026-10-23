@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::session::SessionCore;
+
 /// 预设下拉菜单的文字，顺序与 [`PRESETS`] 一致。
 pub const PRESET_LABELS: [&str; 3] = ["SVT-AV1 压制", "H.264 压制", "H.265 压制"];
 /// 音频下拉菜单的文字：第一项是 AAC 重编码，第二项是复制原音轨。
@@ -236,10 +238,8 @@ pub struct BatchState {
 /// 纯状态机，不碰 GPUI 控件；页面只把 [`ConvertSession::poll`] 的返回值映射成画面。
 #[derive(Default)]
 pub struct ConvertSession {
-    next_id: u64,
-    active: Option<u64>,
+    core: SessionCore,
     pausing: bool,
-    cancelled: bool,
 }
 
 /// 一次转换轮询快照该怎样处理。
@@ -255,15 +255,12 @@ pub enum BatchPoll {
 impl ConvertSession {
     /// 开始新一批：分配新编号，暂停 / 中止标记归零。
     pub fn start(&mut self) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1);
-        self.active = Some(self.next_id);
         self.pausing = false;
-        self.cancelled = false;
-        self.next_id
+        self.core.start()
     }
 
     pub fn running(&self) -> bool {
-        self.active.is_some()
+        self.core.active().is_some()
     }
 
     pub fn pausing(&self) -> bool {
@@ -272,12 +269,12 @@ impl ConvertSession {
 
     #[cfg(test)]
     pub fn cancelled(&self) -> bool {
-        self.cancelled
+        self.core.is_terminating()
     }
 
     /// 点「暂停」：没有任务、已在暂停中或已中止时返回 `false`。
     pub fn request_pause(&mut self) -> bool {
-        if self.active.is_none() || self.pausing || self.cancelled {
+        if self.core.active().is_none() || self.pausing || self.core.is_terminating() {
             return false;
         }
         self.pausing = true;
@@ -286,33 +283,27 @@ impl ConvertSession {
 
     /// 点「中止」：没有任务或已经中止时返回 `false`。
     pub fn request_abort(&mut self) -> bool {
-        if self.active.is_none() || self.cancelled {
-            return false;
-        }
-        self.cancelled = true;
-        true
+        self.core.request_cancel()
     }
 
     /// 收一次轮询结果；旧编号与结束后的重复轮询都返回 [`BatchPoll::Ignore`]。
     pub fn poll(&mut self, id: u64, finished: bool) -> BatchPoll {
-        if self.active != Some(id) {
+        if self.core.active() != Some(id) {
             return BatchPoll::Ignore;
         }
         if !finished {
             return BatchPoll::Continue;
         }
-        let cancelled = self.cancelled;
-        self.active = None;
+        let cancelled = self.core.is_terminating();
+        self.core.finish();
         self.pausing = false;
-        self.cancelled = false;
         BatchPoll::Finish { cancelled }
     }
 
     /// 收尾兜底：任务号与暂停 / 中止标记一起清掉；重复调用无副作用。
     pub fn finish(&mut self) {
-        self.active = None;
+        self.core.finish();
         self.pausing = false;
-        self.cancelled = false;
     }
 }
 

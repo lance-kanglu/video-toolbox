@@ -21,6 +21,7 @@ mod pages;
 mod platform;
 mod probe;
 mod providers;
+mod session;
 mod theme;
 mod tools;
 mod whisper;
