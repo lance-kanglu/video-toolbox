@@ -16,7 +16,7 @@
 | FFmpeg | ≥4.4 | 提供 `ffprobe` 与 `ffmpeg`；下载合流、转换压制与字幕烧录都用它 (AV1 预设需要带 `libsvtav1` 的构建) |
 | MediaInfo | ≥24.01 | 兜底分析工具；也可在设置界面手动指定 |
 | Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
-| yt-dlp | — | 首次下载时由 `yt-dlp` crate 自动装到配置目录的 `bin` 下，无需手动安装 |
+| yt-dlp | — | 首次下载时由 `yt-dlp` crate 自动装到配置目录的 `bin` 下；程序不自动升级，升级方式见「常见问题」 |
 | Node.js | ≥22 | yt-dlp 解 YouTube 签名用的 JS 运行时；设置里解析到的路径会通过 `--js-runtimes` 交给 yt-dlp |
 | 7-Zip | ≥26.00 | 打包时压 `Setup.7z`、安装时解压；`7za.exe` 在 `Path` 上，或用完整版 7-Zip 的 `7z.exe` |
 | Gen-InstallScript3 | ≥3.2 | 生成 `Setup.ps1` 与 `Setup.cmd` 安装器，实测 v3.3 |
@@ -265,6 +265,7 @@ VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" cargo test 
 - **YouTube 提示需要登录**：在浏览器里导出 Netscape 格式的 `cookies.txt`，填到「cookies.txt 路径」。
 - **抖音提示 `Fresh cookies ... are needed`**：这是 yt-dlp 抖音提取器在 web 详情接口返回 403 时的固定报错，并不一定代表 cookies 过期；程序会自动改用移动分享页兜底。若兜底也失败，确认 `cookies.txt` 里含有 `iesdouyin.com` 或 `douyin.com` 的 `ttwid`，再重新导出一次。
 - **YouTube 只给 360p**：YouTube 的 SABR 实验下，部分视频只提供音视频合流的低清格式 (实测 `DgsOLovpJ-w` 只剩 360p 的 18)，程序会退回保存这份合流文件，画质没有更高可选。
+- **想升级 yt-dlp / 提取器失效**：程序不会自动升级 yt-dlp。托管副本在 `%APPDATA%\video-toolbox\bin\yt-dlp.exe`，执行 `yt-dlp.exe -U` 即可原地更新；设置里手动指定的副本请用对应包管理器或官方发布页更新。日志在每次任务开始时会记 `yt-dlp 版本：... · 路径 ...`，先对比版本再判断是不是提取器本身的故障。
 - **转写结果是空的**：Whisper-Server 默认开启 VAD，纯音乐或没有人声的音频会被过滤成空文本，此时不会生成总结。
 - **Whisper 启动失败 (退出码 1)**：多半是端口被占用，或选的模型本地没有缓存又处于离线环境；换端口或先用 `Whisper-Server.exe --model <名称>` 单独启动一次让它下载权重。
 - **下载很慢或中途失败**：部分 CDN 会中途断开连接，程序会把同一路流重试两次；仍然失败时状态栏会给出具体原因。

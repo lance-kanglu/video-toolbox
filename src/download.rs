@@ -2505,7 +2505,60 @@ async fn ensure_binaries(
         },
     };
 
+    // 版本只记一次：日志里能看出这次跑的是哪个 yt-dlp，升级策略见 README。
+    log_ytdlp_version(&ytdlp).await;
+
     Ok((ytdlp, ffmpeg))
+}
+
+/// 读一次本次运行用的 yt-dlp 版本；15 秒没回就放弃，别把启动拖住。
+async fn read_ytdlp_version(ytdlp: &Path) -> Result<String, String> {
+    use std::process::Stdio;
+
+    let mut command = tokio::process::Command::new(ytdlp);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "读取 yt-dlp 版本超时 (15 秒)".to_string())?
+        .map_err(|error| format!("无法运行 yt-dlp --version：{error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "yt-dlp --version 退出码 {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// 进程内只记一次版本；拿不到也只写一条 WARN，不影响下载。
+async fn log_ytdlp_version(ytdlp: &Path) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if LOGGED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    match read_ytdlp_version(ytdlp).await {
+        Ok(version) if version.is_empty() => {
+            crate::logger::warn(format!("yt-dlp 版本：未输出 · 路径 {}", ytdlp.display()));
+        }
+        Ok(version) => {
+            crate::logger::info(format!("yt-dlp 版本：{version} · 路径 {}", ytdlp.display()));
+        }
+        Err(error) => crate::logger::warn(format!(
+            "读取 yt-dlp 版本失败：{error} · 路径 {}",
+            ytdlp.display()
+        )),
+    }
 }
 
 /// 进程内只校验一次：上次运行若在下载中途被关掉，`bin` 下会留一个残缺的可执行文件，
@@ -3410,6 +3463,26 @@ mod tests {
         assert!(!super::part_path(&path).exists(), ".part 应当改名走");
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_fake_ytdlp_reports_its_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-ytdlp-version-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fake-yt-dlp.cmd");
+        std::fs::write(&exe, "@echo off\r\necho 2026.10.23\r\nexit /b 0\r\n").unwrap();
+
+        let version = block_on(super::read_ytdlp_version(&exe)).expect("读取版本");
+        assert_eq!(version, "2026.10.23");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
