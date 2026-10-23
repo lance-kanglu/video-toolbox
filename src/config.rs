@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 /// 改配置目录的启动参数。
 pub const CONFIG_DIR_ARG: &str = "--config-dir";
 const FILE_NAME: &str = "config.json";
+/// 当前配置 schema 版本；改字段时递增，并在 [`ConfigFile::migrate`] 里逐级迁移。
+const CONFIG_VERSION: u32 = 1;
 
 /// Whisper 的转写参数：模型、语言、设备与本地服务端口。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,10 +147,11 @@ impl Config {
         };
         if let Ok(text) = std::fs::read_to_string(config.path()) {
             // 整份反序列化失败时退到逐字段读取：某个字段类型不对不该让其它设置一起复位。
-            match serde_json::from_str::<ConfigFile>(&text) {
-                Ok(file) => config.apply(file),
-                Err(_) => config.apply(ConfigFile::salvage(&text)),
-            }
+            let file = match serde_json::from_str::<ConfigFile>(&text) {
+                Ok(file) => file,
+                Err(_) => ConfigFile::salvage(&text),
+            };
+            config.apply(ConfigFile::prepare(file));
         }
         config
     }
@@ -192,6 +195,7 @@ impl Config {
     /// 失败把原因交回调用方：配置写不进去时界面要提示一次，不能只进日志。
     pub fn save(&self) -> Result<(), String> {
         let file = ConfigFile {
+            version: CONFIG_VERSION,
             ffmpeg: self.ffmpeg.clone(),
             ffprobe: self.ffprobe.clone(),
             mediainfo: self.mediainfo.clone(),
@@ -257,6 +261,9 @@ impl Default for Config {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ConfigFile {
+    /// 老文件没有这一项，按当前版本读；新文件写入 [`CONFIG_VERSION`]。
+    #[serde(default = "current_config_version")]
+    version: u32,
     ffmpeg: Option<String>,
     ffprobe: Option<String>,
     mediainfo: Option<String>,
@@ -269,13 +276,42 @@ struct ConfigFile {
     ai: AiConfig,
 }
 
+fn current_config_version() -> u32 {
+    CONFIG_VERSION
+}
+
 impl ConfigFile {
+    /// 读入前的版本处理：更高版本只提示，低版本按当前版本补齐。
+    fn prepare(mut file: Self) -> Self {
+        if file.version > CONFIG_VERSION {
+            crate::logger::warn(format!(
+                "配置版本 {} 高于本程序支持的 {CONFIG_VERSION}，未知字段将被忽略",
+                file.version
+            ));
+        }
+        file.migrate();
+        file
+    }
+
+    /// 迁移点：以后加字段时按 `file.version` 逐级升级，再统一写回当前版本。
+    fn migrate(&mut self) {
+        if self.version == 0 {
+            self.version = 1;
+        }
+        self.version = self.version.max(CONFIG_VERSION);
+    }
+
     /// 整份反序列化失败时逐字段抢救：坏的字段退回默认值，好的照常读出来。
     fn salvage(text: &str) -> Self {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return Self::default();
         };
         let mut file = Self::default();
+        file.version = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok())
+            .unwrap_or(CONFIG_VERSION);
         if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffmpeg"))
         {
             file.ffmpeg = normalize_optional(text);
@@ -447,6 +483,7 @@ mod tests {
     #[test]
     fn missing_fields_fall_back_to_defaults() {
         let config: ConfigFile = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.version, 1, "老文件没有 version，按 v1 读");
         assert!(config.ffprobe.is_none());
         assert_eq!(config.whisper.model, WhisperConfig::default().model);
         assert_eq!(config.whisper.port, 8000);
@@ -474,6 +511,13 @@ mod tests {
     }
 
     #[test]
+    fn old_config_without_version_salvages_as_v1() {
+        let file = ConfigFile::salvage(r#"{"ffprobe": "/tools/ffprobe"}"#);
+        assert_eq!(file.version, 1);
+        assert_eq!(file.ffprobe.as_deref(), Some("/tools/ffprobe"));
+    }
+
+    #[test]
     fn config_is_written_atomically_and_reports_failures() {
         let dir = std::env::temp_dir().join(format!(
             "video-toolbox-config-{}",
@@ -492,6 +536,7 @@ mod tests {
 
         let text = std::fs::read_to_string(config.path()).unwrap();
         assert!(text.contains("test-model"));
+        assert!(text.contains("\"version\": 1"), "新配置要带 schema 版本");
         assert!(!dir.join("config.json.tmp").exists(), "临时文件不能残留");
 
         // 第二次写盘要在已有文件上原子替换，Windows 上同样不能失败。

@@ -174,7 +174,7 @@
 
 ## P2 数据与边界
 
-- [ ] **P2-5 config / downloads 加 schema 版本**
+- [x] **P2-5 config / downloads 加 schema 版本**
   - 做法：文件顶层加 `version`，读旧文件走迁移，写新文件带版本；不认识的版本给出提示。
   - 验收：旧配置能读；未来改字段有明确迁移点。
 

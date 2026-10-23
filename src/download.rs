@@ -2428,26 +2428,75 @@ pub fn load_records(path: &Path) -> Vec<DownloadRecord> {
             return Vec::new();
         }
     };
-    match serde_json::from_str::<Vec<DownloadRecord>>(&text) {
-        Ok(records) => records,
-        Err(error) => {
-            let backup = preserve_corrupt_records(path);
-            let records = salvage_records(&text);
-            match &backup {
-                Some(backup) => crate::logger::error(format!(
-                    "下载记录解析失败：{error}；原文件已留档为 {}，抢救出 {} 条记录",
-                    backup.display(),
-                    records.len()
-                )),
-                None => crate::logger::error(format!(
-                    "下载记录解析失败：{error}；留档失败，抢救出 {} 条记录",
-                    records.len()
-                )),
+    match serde_json::from_str::<RecordsFile>(&text) {
+        Ok(file) => file.prepare().records,
+        // 老版本是裸数组：读得出来就继续用，下次保存会自动升级成带 version 的对象。
+        Err(primary) => match serde_json::from_str::<Vec<DownloadRecord>>(&text) {
+            Ok(records) => records,
+            Err(_) => {
+                let backup = preserve_corrupt_records(path);
+                let records = salvage_records(&text);
+                match &backup {
+                    Some(backup) => crate::logger::error(format!(
+                        "下载记录解析失败：{primary}；原文件已留档为 {}，抢救出 {} 条记录",
+                        backup.display(),
+                        records.len()
+                    )),
+                    None => crate::logger::error(format!(
+                        "下载记录解析失败：{primary}；留档失败，抢救出 {} 条记录",
+                        records.len()
+                    )),
+                }
+                // 写回抢救结果：坏文件已经留档，原路径继续放一份可用的。
+                save_records(path, &records);
+                records
             }
-            // 写回抢救结果：坏文件已经留档，原路径继续放一份可用的。
-            save_records(path, &records);
-            records
+        },
+    }
+}
+
+/// 当前 downloads.json schema 版本；记录结构变化时递增，并在 [`RecordsFile::migrate`] 里迁移。
+const RECORDS_VERSION: u32 = 1;
+
+/// 记录文件顶层形状：v1 起是 `{version, records}`，老版本是裸数组。
+#[derive(Serialize, Deserialize)]
+struct RecordsFile {
+    #[serde(default = "current_records_version")]
+    version: u32,
+    #[serde(default)]
+    records: Vec<DownloadRecord>,
+}
+
+fn current_records_version() -> u32 {
+    RECORDS_VERSION
+}
+
+impl RecordsFile {
+    fn new(records: Vec<DownloadRecord>) -> Self {
+        Self {
+            version: RECORDS_VERSION,
+            records,
         }
+    }
+
+    /// 读入前的版本处理：更高版本只提示，低版本按当前版本补齐。
+    fn prepare(mut self) -> Self {
+        if self.version > RECORDS_VERSION {
+            crate::logger::warn(format!(
+                "下载记录版本 {} 高于本程序支持的 {RECORDS_VERSION}，未知字段将被忽略",
+                self.version
+            ));
+        }
+        self.migrate();
+        self
+    }
+
+    /// 迁移点：以后改记录结构时按 `version` 逐级升级，再统一写回当前版本。
+    fn migrate(&mut self) {
+        if self.version == 0 {
+            self.version = 1;
+        }
+        self.version = self.version.max(RECORDS_VERSION);
     }
 }
 
@@ -2479,9 +2528,10 @@ fn preserve_corrupt_records(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 从损坏的数组文本里逐个扫出完整的记录对象。
+/// 从损坏的文本里逐个扫出完整的记录对象。
 ///
-/// 只认最外层花括号配平的片段，字符串里的 `{}` 按转义规则跳过；最后一个被截断的
+/// 只认花括号配平的片段，字符串里的 `{}` 按转义规则跳过；外层若是
+/// `{version, records}` 包装，外层解析失败后会继续往里扫。最后一个被截断的
 /// 对象因为配不平会被丢弃，前面的记录仍能救回来。
 fn salvage_records(text: &str) -> Vec<DownloadRecord> {
     let mut records = Vec::new();
@@ -2491,10 +2541,14 @@ fn salvage_records(text: &str) -> Vec<DownloadRecord> {
         let Some(end) = balanced_object_end(text, start) else {
             break;
         };
-        if let Ok(record) = serde_json::from_str::<DownloadRecord>(&text[start..=end]) {
-            records.push(record);
+        match serde_json::from_str::<DownloadRecord>(&text[start..=end]) {
+            Ok(record) => {
+                records.push(record);
+                cursor = end + 1;
+            }
+            // 可能是包装对象：往里走一步，继续找记录对象。
+            Err(_) => cursor = start + 1,
         }
-        cursor = end + 1;
     }
     records
 }
@@ -2532,7 +2586,7 @@ fn balanced_object_end(text: &str, start: usize) -> Option<usize> {
 
 /// 写回下载记录：先写同目录的临时文件，再原子替换，避免写一半留下坏 JSON。
 pub fn save_records(path: &Path, records: &[DownloadRecord]) {
-    let text = match serde_json::to_string_pretty(records) {
+    let text = match serde_json::to_string_pretty(&RecordsFile::new(records.to_vec())) {
         Ok(text) => text,
         Err(error) => {
             crate::logger::error(format!("下载记录序列化失败：{error}"));
@@ -3158,6 +3212,38 @@ mod tests {
     }
 
     #[test]
+    fn old_array_records_still_load_and_upgrade_on_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-legacy-records-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+        let mut record = super::DownloadRecord::new("https://example.com/old");
+        record.title = "旧版数组".to_string();
+        // 老版本直接存裸数组。
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(std::slice::from_ref(&record)).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_records(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "旧版数组");
+
+        save_records(&path, &loaded);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 1"));
+        assert!(text.contains("\"records\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_record_with_only_a_transcript_still_counts_as_downloaded() {
         let mut record = super::DownloadRecord::new("https://example.com/v");
         assert!(!record.has_files(), "空记录不算有效下载");
@@ -3274,7 +3360,11 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1, "坏文件应当留档一次");
         let repaired = std::fs::read_to_string(&path).unwrap();
-        let records: Vec<super::DownloadRecord> = serde_json::from_str(&repaired).unwrap();
+        assert!(
+            repaired.contains("\"version\": 1"),
+            "抢救后应写成带版本的格式"
+        );
+        let records = super::load_records(&path);
         assert_eq!(records.len(), 2);
         assert!(!dir.join("downloads.json.tmp").exists());
 
