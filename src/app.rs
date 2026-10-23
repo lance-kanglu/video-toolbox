@@ -582,6 +582,12 @@ impl AppView {
         let pinned = startup_pinned(window);
 
         let bin_dir = config.bin_dir();
+        // 配置加载时的警告 (版本过高 / 文件损坏 / 只读) 不能只写日志：状态栏要能看到，
+        // 否则用户只会觉得设置「莫名其妙被清空」或「保存没反应」。
+        let status = match config.load_warnings.first() {
+            Some(warning) => SharedString::from(warning.clone()),
+            None => SharedString::from("就绪"),
+        };
         let nav = {
             let weak = weak.clone();
             cx.new(|cx| {
@@ -685,7 +691,7 @@ impl AppView {
             download,
             convert,
             settings,
-            status: SharedString::from("就绪"),
+            status,
             whisper_service: Arc::new(WhisperService::new()),
             tool_generations: [0; 6],
             config_save_generation: 0,
