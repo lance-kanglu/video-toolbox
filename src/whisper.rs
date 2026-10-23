@@ -106,6 +106,23 @@ impl WhisperService {
         Ok(transcript)
     }
 
+    /// 立即放弃当前服务：本进程启动的服务器会被杀掉，正在等待的 HTTP 请求
+    /// 随连接断开而尽快失败；外部启动的服务只清掉复用句柄，不碰别人的进程。
+    ///
+    /// `try_lock` 保证界面线程不会被启动循环里的 2 秒健康检查卡住。
+    pub fn abort(&self) {
+        let handle = match self.server.try_lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => {
+                crate::logger::warn("Whisper 服务正忙，取消信号会在下一个检查点生效");
+                return;
+            }
+        };
+        if handle.is_some() {
+            crate::logger::warn("取消转写：关闭本进程启动的 Whisper 服务");
+        }
+    }
+
     /// 参数与端口都对得上就直接用，否则重启一份。
     fn ensure_server(
         &self,
@@ -339,6 +356,13 @@ mod tests {
         assert!(message.contains("500"));
         assert!(message.contains("没有返回内容"));
     }
+    #[test]
+    fn aborting_without_a_server_is_idempotent() {
+        let service = super::WhisperService::new();
+        service.abort();
+        service.abort();
+    }
+
     #[test]
     fn the_documented_whisper_timeouts_match_the_code() {
         assert_eq!(super::START_TIMEOUT.as_secs(), 300);

@@ -643,7 +643,7 @@ impl AppView {
             return true;
         }
         let message = if self.download.session.cancel_requested() {
-            "正在终止上一个任务，请等它收尾后再开始"
+            "正在终止上一个任务，请稍候"
         } else {
             "已有任务在进行中，请等待完成或点「终止」"
         };
@@ -894,10 +894,11 @@ impl AppView {
         cx.notify();
     }
 
-    /// 终止当前任务：进度条立即消失，后台线程在下一个检查点收尾。
+    /// 终止当前任务：立即释放界面会话，后台线程自行收尾。
     ///
-    /// 这里不清会话：轮询还要靠它把任务收尾，等 result 到了
-    /// `apply_job_progress` 才会调 `finish_job`。
+    /// 转写中的 HTTP 请求无法从 ureq 层取消，所以先关掉本进程启动的 Whisper
+    /// 服务让请求断开；外部服务只清复用句柄。旧线程的 `JobState` 因任务号已换
+    /// 而不会被采纳，新任务可以马上开始。
     pub(crate) fn terminate_download(&mut self, cx: &mut Context<Self>) {
         if self.download.session.active().is_none() {
             self.set_status("当前没有正在进行的任务", cx);
@@ -910,10 +911,20 @@ impl AppView {
         if let Some(control) = &self.download.control {
             control.cancel();
         }
+        if self.download.phase == Phase::Transcribing {
+            self.whisper_service.abort();
+        }
+        self.download.session.finish();
+        self.download.control = None;
         self.download.progress_visible = false;
         self.download.phase = Phase::Idle;
         self.download.detail = SharedString::default();
-        self.set_status("正在终止当前任务…", cx);
+        self.download.progress.update(cx, |bar, cx| {
+            bar.set_loading(false, cx);
+            bar.set_value(0., cx);
+        });
+        self.set_status("已终止当前任务；后台正在收尾，可开始新任务", cx);
+        cx.notify();
     }
 
     /// 重置：两个输入框清空，执行操作回到默认项。

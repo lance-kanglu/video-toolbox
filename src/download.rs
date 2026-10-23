@@ -2746,6 +2746,23 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_session_can_be_replaced_immediately() {
+        let mut session = super::JobSession::default();
+        let first = session.start();
+        assert!(session.request_cancel());
+        // 界面在终止时立刻释放会话，旧任务的结果按旧编号丢弃。
+        session.finish();
+        assert!(session.active().is_none());
+        let second = session.start();
+        assert_ne!(first, second);
+        assert!(
+            matches!(session.poll(first, None), super::PollAction::Ignore),
+            "旧任务不能再改动新会话"
+        );
+        assert_eq!(session.active(), Some(second));
+    }
+
+    #[test]
     fn documented_download_timeouts_match_the_code() {
         assert_eq!(super::METADATA_TIMEOUT.as_secs(), 600);
         assert_eq!(super::EXTRACT_AUDIO_TIMEOUT.as_secs(), 600);
