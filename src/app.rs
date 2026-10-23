@@ -1140,7 +1140,34 @@ impl AppView {
             .into_any_element()
     }
 
-    fn status_bar(&self, cx: &App) -> AnyElement {
+    /// 状态栏「打开日志」：有日志文件就打开文件，否则打开日志目录。
+    pub(crate) fn open_log(&mut self, cx: &mut Context<Self>) {
+        let path = crate::logger::log_file(&self.config.dir);
+        if path.is_file() {
+            cx.open_with_system(&path);
+            self.set_status("已打开日志文件", cx);
+            return;
+        }
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if dir.is_dir() {
+            cx.open_with_system(&dir);
+            self.set_status("日志文件还没有创建，已打开日志目录", cx);
+        } else {
+            self.set_status("日志目录还不存在：先执行一次任务再打开", cx);
+        }
+    }
+
+    /// 状态栏「复制状态」：把完整状态文案放进剪贴板，包含未截断的错误原因。
+    pub(crate) fn copy_status(&mut self, cx: &mut Context<Self>) {
+        let text = self.status.to_string();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_status("已复制状态栏内容", cx);
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         // 状态栏的条数跟着当前页走：下载页报记录数，转换页报待转换文件数，
         // 其它页报分析结果数。
@@ -1161,11 +1188,29 @@ impl AppView {
             .text_color(palette.status_text)
             .border_t_1()
             .border_color(palette.border)
-            .child(div().truncate().child(self.status.clone()))
+            .child(div().flex_1().min_w(px(0.)).truncate().child(self.status.clone()))
             .child(
-                div()
+                h_flex()
                     .flex_shrink_0()
+                    .items_center()
+                    .gap(px(12.))
                     .ml(px(12.))
+                    .child(
+                        div()
+                            .id("status-open-log")
+                            .cursor_pointer()
+                            .text_color(palette.accent_foreground)
+                            .child("打开日志")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_log(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("status-copy-status")
+                            .cursor_pointer()
+                            .text_color(palette.accent_foreground)
+                            .child("复制状态")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_status(cx))),
+                    )
                     .child(format!("共 {count} 条")),
             )
             .into_any_element()

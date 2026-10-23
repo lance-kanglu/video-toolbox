@@ -24,6 +24,11 @@ struct Sink {
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
 
 /// 打开 (必要时创建) 日志文件；目录不存在就补建。重复调用只生效第一次。
+/// 日志文件位置；界面「打开日志」与测试共用。
+pub fn log_file(config_dir: &Path) -> PathBuf {
+    config_dir.join("logs").join(FILE_NAME)
+}
+
 pub fn init(config_dir: &Path) {
     if SINK.get().is_some() {
         return;
