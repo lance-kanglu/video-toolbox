@@ -10,6 +10,7 @@ use crate::icon_toggle::{IconToggle, startup_pinned};
 use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
 use crate::pages::download::DownloadsTable;
+use crate::pages::info::InfoPageState;
 use crate::pages::settings::WhisperChoice;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
@@ -18,7 +19,7 @@ use crate::tools::{self, Tool};
 use crate::whisper::WhisperService;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -278,7 +279,7 @@ pub(crate) struct EntriesTable {
 }
 
 impl EntriesTable {
-    fn new(view: WeakEntity<AppView>, widths: Rc<RefCell<Vec<Pixels>>>) -> Self {
+    pub(crate) fn new(view: WeakEntity<AppView>, widths: Rc<RefCell<Vec<Pixels>>>) -> Self {
         Self {
             entries: Vec::new(),
             order: Vec::new(),
@@ -530,13 +531,8 @@ pub(crate) struct AppView {
     pin: Entity<IconToggle>,
     /// 顶栏左侧的导航栏折叠开关：`on` 表示「下载 / 转换 / 设置」三页的左侧导航已收起。
     nav_toggle: Entity<IconToggle>,
-    /// 信息页表格下方的操作按钮：左侧选择文件与批量操作，右侧撤销。
-    pub(crate) info_pick: Entity<GradientButton>,
-    pub(crate) copy_all: Entity<GradientButton>,
-    pub(crate) clear_all: Entity<GradientButton>,
-    pub(crate) undo: Entity<GradientButton>,
-    pub(crate) table: Entity<TableState<EntriesTable>>,
-    pub(crate) pending: usize,
+    /// 信息页自己的控件与局部状态。
+    pub(crate) info: InfoPageState,
     pub(crate) status: SharedString,
     pub(crate) ffmpeg: ToolField,
     pub(crate) ffprobe: ToolField,
@@ -656,7 +652,6 @@ pub(crate) struct AppView {
     pub(crate) config: Config,
     titlebar: TitlebarAppearance,
     /// 信息页整页滚动位置：最小窗口下固定内容加表格最小高度会超出可视区。
-    pub(crate) info_scroll: ScrollHandle,
     /// 设置页右栏的滚动位置与当前选中节：窗口最小 600 × 400 时几节设置会超出高度。
     pub(crate) settings_sections: SectionScroll,
     _subscriptions: Vec<Subscription>,
@@ -795,62 +790,6 @@ impl AppView {
                 toggle
             })
         };
-
-        let info_pick = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("选择文件")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.pick_info_files(cx)).ok();
-                    })
-            })
-        };
-        let copy_all = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .primary()
-                    .label("全部复制")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.copy_all_tags(cx)).ok();
-                    })
-            })
-        };
-        let clear_all = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("清空列表")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.clear_entries(cx)).ok();
-                    })
-            })
-        };
-        let undo = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("撤销操作")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.undo_last(cx)).ok();
-                    })
-            })
-        };
-
-        let column_widths = Rc::new(RefCell::new(Vec::new()));
-        let table = cx.new(|cx| {
-            TableState::new(
-                EntriesTable::new(weak.clone(), column_widths.clone()),
-                window,
-                cx,
-            )
-            .row_selectable(true)
-            .col_selectable(false)
-            .sortable(true)
-            .col_resizable(true)
-            .col_movable(false)
-        });
 
         // 下拉菜单的宽度按当前窗口三等分；页面每次渲染还会按实际宽度再同步一次。
         let download_width = crate::pages::equal_column_width(window, true, 3, 8.);
@@ -1184,6 +1123,8 @@ impl AppView {
         ];
 
         let mut subscriptions = Vec::new();
+        let (info, info_subs) = InfoPageState::new(weak.clone(), window, cx);
+        subscriptions.extend(info_subs);
         for (tool, input) in [
             (Tool::Ffmpeg, ffmpeg.input(cx)),
             (Tool::Ffprobe, ffprobe.input(cx)),
@@ -1263,15 +1204,6 @@ impl AppView {
         }
 
         // 列宽变化由表格事件回传；存进共享数组，刷新重建列定义时原样写回。
-        {
-            let widths = column_widths.clone();
-            subscriptions.push(cx.subscribe(&table, move |_, _, event: &TableEvent, _| {
-                if let TableEvent::ColumnWidthsChanged(changed) = event {
-                    *widths.borrow_mut() = changed.clone();
-                }
-            }));
-        }
-
         // 跟随系统深浅色：手动选过之后不再跟随。
         let weak_for_appearance = weak.clone();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
@@ -1300,12 +1232,7 @@ impl AppView {
             mode_switch,
             pin,
             nav_toggle,
-            info_pick,
-            copy_all,
-            clear_all,
-            undo,
-            table,
-            pending: 0,
+            info,
             status: SharedString::from("就绪"),
             ffmpeg,
             ffprobe,
@@ -1386,7 +1313,6 @@ impl AppView {
             config_save_message: None,
             config,
             titlebar: TitlebarAppearance::default(),
-            info_scroll: ScrollHandle::new(),
             settings_sections: SectionScroll::default(),
             _subscriptions: subscriptions,
         }
@@ -1530,19 +1456,19 @@ impl AppView {
         result: Result<MediaEntry, String>,
         cx: &mut Context<Self>,
     ) {
-        self.pending = self.pending.saturating_sub(1);
+        self.info.pending = self.info.pending.saturating_sub(1);
         match result {
             Ok(entry) => {
                 let name = entry.file_name.clone();
-                self.table.update(cx, |table, cx| {
+                self.info.table.update(cx, |table, cx| {
                     table.delegate_mut().push(entry);
                     table.refresh(cx);
                     cx.notify();
                 });
-                let count = self.table.read(cx).delegate().len();
-                if self.pending > 0 {
+                let count = self.info.table.read(cx).delegate().len();
+                if self.info.pending > 0 {
                     self.set_status(
-                        format!("已添加 {name}，仍在分析剩余 {} 个文件…", self.pending),
+                        format!("已添加 {name}，仍在分析剩余 {} 个文件…", self.info.pending),
                         cx,
                     );
                 } else {
@@ -1556,7 +1482,7 @@ impl AppView {
     }
 
     pub(crate) fn remove_entry(&mut self, row_ix: usize, cx: &mut Context<Self>) {
-        let removed = self.table.update(cx, |table, cx| {
+        let removed = self.info.table.update(cx, |table, cx| {
             let entry = table.delegate_mut().remove(row_ix);
             table.refresh(cx);
             cx.notify();
@@ -1570,7 +1496,7 @@ impl AppView {
     /// 把当前表格里的信息标签去重后写进剪贴板，一行一条。
     pub(crate) fn copy_all_tags(&mut self, cx: &mut Context<Self>) {
         let (total, tags) = {
-            let table = self.table.read(cx);
+            let table = self.info.table.read(cx);
             let delegate = table.delegate();
             (delegate.len(), delegate.unique_tags())
         };
@@ -1596,7 +1522,7 @@ impl AppView {
 
     /// 清空表格并回显移除的行数。
     pub(crate) fn clear_entries(&mut self, cx: &mut Context<Self>) {
-        let removed = self.table.update(cx, |table, cx| {
+        let removed = self.info.table.update(cx, |table, cx| {
             let removed = table.delegate_mut().clear();
             table.refresh(cx);
             cx.notify();
@@ -1611,7 +1537,7 @@ impl AppView {
 
     /// 撤销上一次删除或清空，结果回显到状态栏。
     pub(crate) fn undo_last(&mut self, cx: &mut Context<Self>) {
-        let message = self.table.update(cx, |table, cx| {
+        let message = self.info.table.update(cx, |table, cx| {
             let message = table.delegate_mut().undo();
             if message.is_some() {
                 table.refresh(cx);
@@ -1628,6 +1554,7 @@ impl AppView {
     /// 把某一行的信息标签写进剪贴板，并把结果回显到状态栏。
     pub(crate) fn copy_entry(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let tag = self
+            .info
             .table
             .read(cx)
             .delegate()
@@ -1860,7 +1787,7 @@ impl AppView {
         let count = match self.page {
             Page::Download => self.download_table.read(cx).delegate().rows().len(),
             Page::Convert => self.convert_table.read(cx).delegate().len(),
-            _ => self.table.read(cx).delegate().len(),
+            _ => self.info.table.read(cx).delegate().len(),
         };
         div()
             .h(px(STATUS_BAR_HEIGHT))
@@ -1892,7 +1819,7 @@ impl Render for AppView {
 
         let palette = self.palette;
         let content = match self.page {
-            Page::Info => self.info_page(window, cx),
+            Page::Info => crate::pages::info::info_page(&mut self.info, self.palette, window, cx),
             Page::Settings => self.settings_page(window, cx),
             Page::Download => self.download_page(window, cx),
             Page::Convert => self.convert_page(window, cx),
