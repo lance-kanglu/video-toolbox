@@ -25,6 +25,7 @@ use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSelect, The
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 导航条目与右栏三节一一对应，文案是同一套说法。
@@ -37,6 +38,9 @@ const NAV: Nav = Nav::new(
 const SUMMARY_MIN_HEIGHT: f32 = 200.;
 /// 下载管理表格的固定高度。
 const TABLE_HEIGHT: f32 = 480.;
+/// 记录写盘的串行化与版本号：后台任务只让最后一次请求真正落盘。
+static RECORD_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static RECORD_SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// 下载管理表格的委托：行数据在这里，右键菜单把动作送回外壳。
 pub(crate) struct DownloadsTable {
     pub(crate) rows: Vec<DownloadRecord>,
@@ -68,7 +72,10 @@ impl DownloadsTable {
         }
     }
 
-    pub(crate) fn set_rows(&mut self, rows: Vec<DownloadRecord>) {
+    pub(crate) fn set_rows(&mut self, mut rows: Vec<DownloadRecord>) {
+        for record in &mut rows {
+            record.refresh_presence();
+        }
         self.rows = rows;
         self.undo.clear();
     }
@@ -80,7 +87,8 @@ impl DownloadsTable {
     /// 同 id 的记录原地替换，否则追加；返回是否替换了已有行。
     ///
     /// 插入 / 替换后按当前排序列重排：否则新记录悬在表尾，而列头仍显示排序图标。
-    pub(crate) fn upsert(&mut self, record: DownloadRecord) -> bool {
+    pub(crate) fn upsert(&mut self, mut record: DownloadRecord) -> bool {
+        record.refresh_presence();
         let replaced = match self.rows.iter().position(|row| row.id == record.id) {
             Some(index) => {
                 self.rows[index] = record;
@@ -165,20 +173,18 @@ impl DownloadsTable {
     }
 }
 
-/// 某一行某一列参与排序的文字；存在性列按「存在 / 缺失」排。
+/// 某一行某一列参与排序的文字；存在性列读记录里的缓存，不再逐格 stat。
 fn cell_text(record: &DownloadRecord, col_ix: usize) -> String {
     match col_ix {
         0 => record.title.clone(),
         1 => record.downloaded_at.clone(),
-        2 => state_text(&record.video),
-        3 => state_text(&record.audio),
-        4 => state_text(&record.transcript),
-        _ => state_text(&record.summary),
+        2..=5 => state_text(record.present[col_ix - 2]).to_string(),
+        _ => "缺失".to_string(),
     }
 }
 
-fn state_text(path: &Option<PathBuf>) -> String {
-    if exists(path) { "存在" } else { "缺失" }.to_string()
+fn state_text(present: bool) -> &'static str {
+    if present { "存在" } else { "缺失" }
 }
 
 fn exists(path: &Option<PathBuf>) -> bool {
@@ -285,12 +291,7 @@ impl TableDelegate for DownloadsTable {
                 .into_any_element();
         }
 
-        let present = exists(match col_ix {
-            2 => &record.video,
-            3 => &record.audio,
-            4 => &record.transcript,
-            _ => &record.summary,
-        });
+        let present = record.present[col_ix - 2];
         // 存在用成功语义色，缺失用警告语义色。
         let theme = cx.theme();
         let color = if present {
@@ -1252,12 +1253,24 @@ impl AppView {
     }
 
     fn save_downloads(&self, cx: &App) {
+        let path = self.config.downloads_index();
         let records = self.download.table.read(cx).delegate().rows().to_vec();
-        download::save_records(&self.config.downloads_index(), &records);
+        // 后台写盘：网络盘上几百条记录的 JSON 不能卡住界面。只让最后一次请求
+        // 真正落盘，避免并发写乱序用旧数据盖掉新数据。
+        let generation = RECORD_SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        cx.background_spawn(async move {
+            let _guard = RECORD_SAVE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if RECORD_SAVE_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            download::save_records(&path, &records);
+        })
+        .detach();
     }
 }
 
-/// 从剪贴板文本里取出第一条 http(s) 链接；普通文本返回 `None`。
 /// 从剪贴板文本里找出第一条 http(s) 链接。
 ///
 /// 抖音的分享文案形如「3.58 复制打开抖音，看看【…】 https://v.douyin.com/xxx/
@@ -1367,6 +1380,7 @@ mod tests {
             audio: None,
             transcript: None,
             summary: None,
+            present: [false; 4],
         }
     }
 
@@ -1424,6 +1438,7 @@ mod tests {
             audio: None,
             transcript: None,
             summary: None,
+            present: [false; 4],
         };
         assert_eq!(
             record_fixes(&record),

@@ -1329,12 +1329,10 @@ impl AppView {
                     .update(cx, |this, cx| {
                         let snapshot = {
                             let guard = state.lock_recovered();
-                            (
-                                guard.finished,
-                                guard.paused,
-                                guard.echo.clone(),
-                                guard.echo_revision,
-                            )
+                            // 回显可能几百 KB：只有版本号变了才克隆，别逐 tick 复制。
+                            let echo = (guard.echo_revision != this.convert.echo_revision)
+                                .then(|| guard.echo.clone());
+                            (guard.finished, guard.paused, echo, guard.echo_revision)
                         };
                         this.apply_convert_snapshot(
                             job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
@@ -1386,7 +1384,7 @@ impl AppView {
         job_id: u64,
         finished: bool,
         paused: bool,
-        echo: String,
+        echo: Option<String>,
         echo_revision: u64,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1395,7 +1393,7 @@ impl AppView {
             return false;
         }
 
-        if echo_revision != self.convert.echo_revision {
+        if let Some(echo) = echo {
             self.convert.echo_revision = echo_revision;
             self.convert.echo = echo.into();
             // 回显区不在表格里，必须让外壳自己重绘，否则要等到任务结束才看得到新内容。

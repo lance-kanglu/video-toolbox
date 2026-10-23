@@ -120,6 +120,7 @@ impl AiConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub dir: PathBuf,
     /// 读取时发现的问题；main 初始化日志后逐条写进去，别在 init 之前静默丢掉。

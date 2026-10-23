@@ -182,6 +182,11 @@ pub struct DownloadRecord {
     pub audio: Option<PathBuf>,
     pub transcript: Option<PathBuf>,
     pub summary: Option<PathBuf>,
+    /// 四个文件当前是否存在的缓存：重绘与排序不再逐格 `is_file()`。
+    ///
+    /// 只在载入、任务收尾与记录变更时刷新；程序外删 / 加文件不实时反映。
+    #[serde(skip)]
+    pub(crate) present: [bool; 4],
 }
 
 impl DownloadRecord {
@@ -197,6 +202,7 @@ impl DownloadRecord {
             audio: None,
             transcript: None,
             summary: None,
+            present: [false; 4],
         }
     }
 
@@ -224,6 +230,17 @@ impl DownloadRecord {
                 *slot = None;
             }
         }
+        self.refresh_presence();
+    }
+
+    /// 重算四个文件的存在性缓存。
+    pub(crate) fn refresh_presence(&mut self) {
+        self.present = [
+            self.video.as_ref().is_some_and(|path| path.is_file()),
+            self.audio.as_ref().is_some_and(|path| path.is_file()),
+            self.transcript.as_ref().is_some_and(|path| path.is_file()),
+            self.summary.as_ref().is_some_and(|path| path.is_file()),
+        ];
     }
 }
 
@@ -2733,6 +2750,15 @@ fn unique_folder(root: &Path, name: &str) -> PathBuf {
 /// 记录对象，救回来多少算多少。**只有留档成功才写回**：留档失败时原文件是用户
 /// 手里唯一的一份，不能被抢救出的子集覆盖。
 pub fn load_records(path: &Path) -> Vec<DownloadRecord> {
+    let mut records = load_records_raw(path);
+    // 存在性在这里算一次，界面重绘与排序直接用缓存。
+    for record in &mut records {
+        record.refresh_presence();
+    }
+    records
+}
+
+fn load_records_raw(path: &Path) -> Vec<DownloadRecord> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -4065,6 +4091,46 @@ exit /b 1
         assert!(!record.has_files(), "空记录不算有效下载");
         record.transcript = Some(std::path::PathBuf::from("C:/videos/transcript.txt"));
         assert!(record.has_files(), "只剩转写文件时记录仍应保留");
+    }
+
+    #[test]
+    fn presence_is_cached_on_load_and_refreshed_on_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-presence-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mp4");
+        let audio = dir.join("audio.m4a");
+        std::fs::write(&video, b"v").unwrap();
+        std::fs::write(&audio, b"a").unwrap();
+        let path = dir.join("downloads.json");
+
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+        record.folder = dir.clone();
+        record.video = Some(video.clone());
+        record.audio = Some(audio);
+        save_records(&path, std::slice::from_ref(&record));
+
+        let mut loaded = load_records(&path);
+        assert_eq!(
+            loaded[0].present,
+            [true, true, false, false],
+            "载入时算一次存在性"
+        );
+
+        std::fs::remove_file(&video).unwrap();
+        loaded[0].refresh_presence();
+        assert_eq!(
+            loaded[0].present,
+            [false, true, false, false],
+            "文件消失后缓存要能刷新"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -132,7 +132,7 @@
   - 风险：开了排序后右键删除可能删错行；排序视图与实际行序不符；拖好的列宽每次下载完成就弹回。
   - 做法：菜单闭包改捕获稳定标识 (`record.id` / `path`) 点击时再解析；`upsert` 后 `apply_sort()`；列宽保存机制抽公共件套到另两张表。
 
-- [ ] **P2-8 UI 线程的同步 IO 与每帧全量克隆**
+- [x] **P2-8 UI 线程的同步 IO 与每帧全量克隆**
   - 现状：下载表每格渲染都做 `path.is_file()`，排序键是带 IO 的 `String` (src/pages/download.rs:175-177、274-279)；每个信号 tick 都 `guard.echo.clone()` 与 `rows().to_vec()` (src/pages/convert.rs:1306、1349)；`save_downloads` / `flush_config_save` / `auto_tool` 的 PATH 扫描都在主线程，而 `on_tool_edited` 特意把同样的工作丢到后台并防抖 (src/app.rs:1003-1014)。
   - 风险：记录多时每次重绘几十次 stat，长批次里回显几百 KB 逐 tick 拷贝呈 O(n²)；网络盘下任务收尾卡顿主线程。
   - 做法：存在性在载入 / 收尾时算一次缓存；先比 `echo_revision` 再 clone；写盘与 PATH 扫描统一走 `background_spawn`。

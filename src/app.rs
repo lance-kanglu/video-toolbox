@@ -27,8 +27,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
@@ -39,6 +39,9 @@ const STATUS_BAR_HEIGHT: f32 = 26.;
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(400);
 /// 工具路径解析的防抖窗口：停手后再扫 PATH，别在每个按键上同步走一遍。
 const TOOL_RESOLVE_DELAY: Duration = Duration::from_millis(300);
+/// 配置写盘的串行化与版本号：后台任务只让最后一次请求真正落盘。
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -144,9 +147,8 @@ impl ToolField {
             cx.new(|_| {
                 GradientButton::new()
                     .label("自动")
-                    .on_click(move |_, window, cx| {
-                        weak.update(cx, |this, cx| this.auto_tool(tool, window, cx))
-                            .ok();
+                    .on_click(move |_, _window, cx| {
+                        weak.update(cx, |this, cx| this.auto_tool(tool, cx)).ok();
                     })
             })
         };
@@ -731,8 +733,8 @@ impl AppView {
         crate::platform::release_instance_window(&self.config.dir);
         crate::logger::info("窗口关闭：已通知后台任务停止");
         self.set_status("正在退出，已通知后台任务停止", cx);
-        // 关窗是最后一次落盘机会：攒着的编辑不能因为没等防抖计时就丢。
-        self.flush_config_save(cx);
+        // 关窗是最后一次落盘机会：后台任务可能来不及完成，这里同步写完。
+        self.save_config_blocking();
     }
 
     pub(crate) fn select_page(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -831,22 +833,67 @@ impl AppView {
     }
 
     /// 立即写盘；没有待写改动时什么都不做，避免重复提示。
+    ///
+    /// 写盘放到后台：配置目录在网络盘上时，几百毫秒的同步写会卡住界面。只让最后
+    /// 一次请求真正落盘，避免并发写乱序用旧快照盖掉新数据。
     fn flush_config_save(&mut self, cx: &mut Context<Self>) {
         if !self.config_save_dirty {
             return;
         }
         self.config_save_dirty = false;
-        match self.config.save() {
-            Ok(()) => {
-                if let Some(message) = self.config_save_message.take() {
-                    self.set_status(message, cx);
+        let config = self.config.clone();
+        let message = self
+            .config_save_message
+            .take()
+            .map(|message| message.to_string());
+        let generation = CONFIG_SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let task = cx.background_spawn(async move {
+            let _guard = CONFIG_SAVE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if CONFIG_SAVE_GENERATION.load(Ordering::SeqCst) != generation {
+                return None;
+            }
+            Some((config.save(), message))
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            this.update(cx, |this, cx| {
+                let Some((result, message)) = outcome else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(message) = message {
+                            this.set_status(message, cx);
+                        }
+                    }
+                    Err(error) => {
+                        crate::logger::error(format!("配置保存失败：{error}"));
+                        this.set_status(format!("设置保存失败：{error}"), cx);
+                    }
                 }
-            }
-            Err(error) => {
-                self.config_save_message = None;
-                crate::logger::error(format!("配置保存失败：{error}"));
-                self.set_status(format!("设置保存失败：{error}"), cx);
-            }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 关窗时的最后一次落盘：同步写，后台任务可能来不及完成。
+    ///
+    /// 先推进代数让在途的后台写跳过；若它正持有写锁，就等它写完再覆盖成最新配置。
+    fn save_config_blocking(&mut self) {
+        if !self.config_save_dirty {
+            return;
+        }
+        self.config_save_dirty = false;
+        self.config_save_message = None;
+        CONFIG_SAVE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let _guard = CONFIG_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = self.config.save() {
+            crate::logger::error(format!("配置保存失败：{error}"));
         }
     }
 
@@ -1090,8 +1137,32 @@ impl AppView {
         self.schedule_config_save(message, cx);
     }
 
-    fn auto_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        let detected = tools::detect(tool);
+    fn auto_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        // 扫 PATH 要逐个目录 stat，放到后台；期间用户又编辑过路径就以新的为准。
+        let generation = self.bump_tool_generation(tool);
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_spawn(async move { tools::detect(tool) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if this.tool_generations[tool.index()] != generation {
+                    return;
+                }
+                this.apply_auto_tool(tool, detected, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 「自动」检测的结果回到界面：写字段、清配置、立即落盘。
+    fn apply_auto_tool(
+        &mut self,
+        tool: Tool,
+        detected: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = detected
             .as_ref()
             .map(|path| display_path(path))
