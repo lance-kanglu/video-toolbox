@@ -1,6 +1,6 @@
 [package]
 name = "video-toolbox"
-version = "1.5.3"
+version = "1.6.0"
 edition = "2024"
 # MSRV：当前依赖树 (gpui-pre) 需要 1.95；代码本身的 let chains 在 1.88 已稳定。
 # 发布工具链由 rust-toolchain.toml 固定为 1.96.1，两者含义不同。
