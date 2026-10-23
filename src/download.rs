@@ -1429,7 +1429,17 @@ async fn download_stream_crate(
 
         check(control)?;
         match status {
-            Some(DownloadStatus::Completed) => return Ok(()),
+            Some(DownloadStatus::Completed) => {
+                // crate 直接把内容写进目标文件：同样核对一次，别把空体 / HTML 记成成品。
+                if let Err(message) = validate_media_file(path) {
+                    let _ = tokio::fs::remove_file(path).await;
+                    return Err(RunError::Failed(format!(
+                        "下载失败：{message} ({kind} · 格式 {} · 主机 {host})",
+                        format.format_id
+                    )));
+                }
+                return Ok(());
+            }
             Some(DownloadStatus::Failed { reason }) => {
                 // 每一次重试都记一条：403 这类失败只有第一次的原始状态码有用。
                 // 裁剪查询串，签名直链不能原样落盘。
@@ -1664,6 +1674,67 @@ fn parse_retry_after(text: &str) -> Option<Duration> {
         .map(|seconds| Duration::from_secs(seconds.min(60)))
 }
 
+/// 下载结果的最小校验：空文件与 HTML / XML 错误页不能算成功。
+///
+/// CDN 的签名失效、防盗链或限流常回 200 + 空体 / XML / HTML；只按字节数判断会把
+/// 这类垃圾 rename 成成品并写进记录。已知容器按魔数核对，陌生容器只挡明显的文本。
+fn validate_media_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("无法读取下载结果 {}：{error}", path.display()))?;
+    if meta.len() == 0 {
+        return Err("下载结果是空文件".to_string());
+    }
+    let mut magic = [0u8; 12];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut magic))
+        .map_err(|error| format!("无法读取下载结果 {}：{error}", path.display()))?;
+    let head = &magic[..read];
+    if media_magic_matches(head) {
+        return Ok(());
+    }
+    if looks_like_text(head) {
+        return Err("下载结果看起来是网页或文本，不是媒体文件".to_string());
+    }
+    // 陌生容器：至少不是空文件，也不是明显的文本，交给后续 ffmpeg / 播放器判断。
+    Ok(())
+}
+
+/// 常见媒体容器的魔数；`mp4` / `m4a` 的 `ftyp` 在偏移 4。
+fn media_magic_matches(head: &[u8]) -> bool {
+    if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        return true;
+    }
+    if head.starts_with(b"OggS")
+        || head.starts_with(b"fLaC")
+        || head.starts_with(b"RIFF")
+        || head.starts_with(b"ID3")
+        || head.starts_with(b"FLV")
+        // Matroska / WebM 的 EBML 头。
+        || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+    {
+        return true;
+    }
+    // MP3 / AAC 的帧同步字。
+    if head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0 {
+        return true;
+    }
+    // MPEG-TS 的同步字节。
+    head.first() == Some(&0x47)
+}
+
+/// 明显是网页 / JSON / XML 的响应头：这些内容再长也不是媒体。
+fn looks_like_text(head: &[u8]) -> bool {
+    if head.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return true;
+    }
+    matches!(
+        head.iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace()),
+        Some(b'<' | b'{' | b'[')
+    )
+}
+
 /// 下载临时文件：与目标同目录，成功后原子改名。
 fn part_path(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_os_string();
@@ -1759,6 +1830,11 @@ async fn download_http_with_retries(
         }
         match outcome {
             Ok(FetchOutcome::Done(bytes)) => {
+                // 200 + 空体 / HTML 错误页不能 rename 成成品：先按魔数核一次。
+                if let Err(message) = validate_media_file(&part) {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(HttpDownloadError::Failed(FetchFailure::Message(message)));
+                }
                 if let Err(error) = tokio::fs::rename(&part, stream.path).await {
                     let _ = tokio::fs::remove_file(&part).await;
                     return Err(HttpDownloadError::Failed(FetchFailure::Message(format!(
@@ -3289,6 +3365,136 @@ mod tests {
         assert_eq!(bytes, 10);
         assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
         assert!(!super::part_path(&path).exists(), ".part 应当改名走");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_magic_check_accepts_containers_and_rejects_text() {
+        assert!(super::media_magic_matches(b"   ftypmp42"));
+        assert!(super::media_magic_matches(&[0x1a, 0x45, 0xdf, 0xa3, 0x01]));
+        assert!(super::media_magic_matches(b"ID3  "));
+        assert!(super::media_magic_matches(b"OggS "));
+        assert!(!super::media_magic_matches(b"<html>"));
+        assert!(super::looks_like_text(
+            b"  
+<!DOCTYPE html>"
+        ));
+        assert!(super::looks_like_text(b"{\"error\":\"denied\"}"));
+        assert!(!super::looks_like_text(b"   ftyp"));
+    }
+
+    #[test]
+    fn media_validation_rejects_empty_and_text_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-media-verify-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(
+            super::validate_media_file(&empty)
+                .unwrap_err()
+                .contains("空文件"),
+            "空文件必须判失败"
+        );
+
+        let html = dir.join("page.mp4");
+        std::fs::write(&html, b"<html>403</html>").unwrap();
+        assert!(
+            super::validate_media_file(&html).is_err(),
+            "HTML 不能算媒体"
+        );
+
+        let mp4 = dir.join("ok.mp4");
+        std::fs::write(&mp4, b"   ftypmp42").unwrap();
+        assert!(super::validate_media_file(&mp4).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_html_error_page_is_not_a_successful_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-html-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video_stream.mp4");
+        let body = "<html>access denied</html>";
+        let (url, server) = serve_once(&format!(
+            "HTTP/1.1 200 OK
+Content-Type: text/html
+Content-Length: {}
+Connection: close
+
+{body}",
+            body.len()
+        ));
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let stream = http_stream(&url, &path, &headers, &control, &state, &progress);
+
+        match download_http(&stream, 1) {
+            Err(HttpDownloadError::Failed(FetchFailure::Message(message))) => assert!(
+                message.contains("网页") || message.contains("文本"),
+                "错误里应说明是网页：{message}"
+            ),
+            other => panic!("200 + HTML 不能算成功：{other:?}"),
+        }
+        assert!(!path.exists(), "HTML 错误页不能留下成品");
+        assert!(!super::part_path(&path).exists(), "失败后不能留下 .part");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_body_is_not_a_successful_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-empty-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio.m4a");
+        let (url, server) = serve_once(
+            "HTTP/1.1 200 OK
+Content-Length: 0
+Connection: close
+
+",
+        );
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let stream = http_stream(&url, &path, &headers, &control, &state, &progress);
+
+        match download_http(&stream, 1) {
+            Err(HttpDownloadError::Failed(FetchFailure::Message(message))) => {
+                assert!(
+                    message.contains("空文件"),
+                    "错误里应说明是空文件：{message}"
+                );
+            }
+            other => panic!("空响应体不能算成功：{other:?}"),
+        }
+        assert!(!path.exists());
+        assert!(!super::part_path(&path).exists());
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
