@@ -175,7 +175,7 @@
   - 风险：图标丢失但 manifest 在时自检假阳性；未来 bump 到 x.0.0 时本地门禁误报版本不一致。
   - 做法：按资源类型查 `RT_GROUP_ICON` 并先校验偏移落在文件长度内；`check.ps1` 复刻 `strip_suffix(".0")` 语义。
 
-- [ ] **P2-17 失败分支测试几乎为零**
+- [x] **P2-17 失败分支测试几乎为零**
   - 现状：假 ffprobe / 假 ffmpeg 只演「回固定输出并 exit 0」的成功路径 (src/convert.rs:1242-1274)；`redownload` (约 200 行、最复杂的状态机)、`fetch_stream` 的取消路径、`subtitles_filter` 的转义 (只有一条 `C:\videos\a.mkv`，没有空格 / 中文 / `[` / `=`) 都没有单测。
   - 风险：拼接、删除、转义这些最容易回归的边角改坏不会被发现。
   - 做法：用 `.cmd` 假 ffmpeg 补「退出码非零、输出垃圾、写 0 字节输出、被 kill」四类用例；`redownload` 照 `a_fake_ffmpeg_merges_streams…` 的路子补一套假服务用例。

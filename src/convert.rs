@@ -674,6 +674,19 @@ impl Drop for ChildGuard {
     }
 }
 
+/// 转换输出必须是有效 MP4：ffmpeg 退出 0 也可能留下垃圾或空文件。
+fn output_looks_like_mp4(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    &head[4..8] == b"ftyp"
+}
+
 /// 等待 ffmpeg 的出口：正常退出、用户中止、看门狗判定停滞、等待本身失败。
 enum WaitExit {
     Exited,
@@ -1000,6 +1013,18 @@ fn run_job(
     let code = status.and_then(|status| status.code()).unwrap_or(-1);
     let part_size = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
     if code == 0 && part_size > 0 {
+        if !output_looks_like_mp4(&part) {
+            let _ = std::fs::remove_file(&part);
+            let message = "FFmpeg 已退出，但输出不是有效的 MP4".to_string();
+            crate::logger::error(format!("转换失败：{name} · {message}"));
+            set_row_and_bump(state, &job.row, |row| {
+                row.status = ConvertStatus::Failed;
+                row.error = message.clone();
+                row.revision += 1;
+            });
+            push_echo(state, format!("失败：{name} · {message}"));
+            return ConvertStatus::Failed;
+        }
         // 编码完整跑完才改名：中途崩溃时输出目录里只会剩 `.part`。
         if let Err(error) = std::fs::rename(&part, &output) {
             let message = format!(
@@ -1397,17 +1422,22 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // 假 ffmpeg：把最后一个参数 (输出路径) 当成文件写出一个字节。
+        // 假 ffmpeg：把最后一个参数 (输出路径) 换成一个带 MP4 魔数的桩文件。
+        let stub = dir.join("stub.mp4");
+        std::fs::write(&stub, b"\0\0\0\x18ftypmp42").unwrap();
         let ffmpeg = dir.join("fake-ffmpeg.cmd");
         std::fs::write(
             &ffmpeg,
-            concat!(
-                "@echo off\r\n",
-                "setlocal enabledelayedexpansion\r\n",
-                "set \"LAST=\"\r\n",
-                "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
-                "if not \"!LAST!\"==\"\" echo x > \"!LAST!\"\r\n",
-                "exit /b 0\r\n",
+            format!(
+                concat!(
+                    "@echo off\r\n",
+                    "setlocal enabledelayedexpansion\r\n",
+                    "set \"LAST=\"\r\n",
+                    "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
+                    "if not \"!LAST!\"==\"\" copy /y \"{}\" \"!LAST!\" >nul\r\n",
+                    "exit /b 0\r\n",
+                ),
+                stub.display()
             ),
         )
         .unwrap();
@@ -1493,6 +1523,173 @@ mod tests {
         assert_eq!(status, ConvertStatus::Failed);
         assert!(!output.exists(), "失败不能留下最终文件");
         assert!(!super::part_path(&output).exists(), "失败后不能留下 .part");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 退出码 0 但输出是文本垃圾：不能改名成成品。
+    #[test]
+    #[cfg(windows)]
+    fn a_garbage_output_is_not_recorded_as_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-garbage-output-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = dir.join("garbage-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            concat!(
+                "@echo off\r\n",
+                "setlocal enabledelayedexpansion\r\n",
+                "set \"LAST=\"\r\n",
+                "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
+                "if not \"!LAST!\"==\"\" echo not a video > \"!LAST!\"\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+        let output = dir.join("out_结果.mp4");
+        let row = Arc::new(Mutex::new(RowState::default()));
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = super::ConvertJob {
+            row: row.clone(),
+            source: dir.join("source.mkv"),
+            output: output.clone(),
+            duration: Some(10.),
+            subtitle: None,
+        };
+
+        let status = super::run_job(
+            &ffmpeg,
+            &params(),
+            job,
+            &state,
+            &cancel,
+            super::STALL_TIMEOUT,
+        );
+        assert_eq!(status, ConvertStatus::Failed);
+        assert!(
+            row.lock().unwrap().error.contains("不是有效的 MP4"),
+            "{}",
+            row.lock().unwrap().error
+        );
+        assert!(!output.exists(), "垃圾输出不能留下成品");
+        assert!(!super::part_path(&output).exists(), "失败后不能留下 .part");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 退出码 0 但写的是 0 字节文件：同样不能算完成。
+    #[test]
+    #[cfg(windows)]
+    fn a_zero_byte_output_is_not_recorded_as_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-empty-output-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = dir.join("empty-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            concat!(
+                "@echo off\r\n",
+                "setlocal enabledelayedexpansion\r\n",
+                "set \"LAST=\"\r\n",
+                "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
+                "if not \"!LAST!\"==\"\" copy /y NUL \"!LAST!\" >nul\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+        let output = dir.join("out_结果.mp4");
+        let row = Arc::new(Mutex::new(RowState::default()));
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = super::ConvertJob {
+            row: row.clone(),
+            source: dir.join("source.mkv"),
+            output: output.clone(),
+            duration: Some(10.),
+            subtitle: None,
+        };
+
+        let status = super::run_job(
+            &ffmpeg,
+            &params(),
+            job,
+            &state,
+            &cancel,
+            super::STALL_TIMEOUT,
+        );
+        assert_eq!(status, ConvertStatus::Failed);
+        assert!(
+            row.lock().unwrap().error.contains("没有生成输出文件"),
+            "{}",
+            row.lock().unwrap().error
+        );
+        assert!(!output.exists());
+        assert!(!super::part_path(&output).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 点中止：ffmpeg 被 kill，行状态是「已中止」，不留下成品或 .part。
+    #[test]
+    #[cfg(windows)]
+    fn aborting_a_running_job_kills_ffmpeg_and_clears_the_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-abort-job-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 只在 cmd 里自旋：kill 后管道立刻关闭。
+        let ffmpeg = dir.join("hang-ffmpeg.cmd");
+        std::fs::write(&ffmpeg, "@echo off\r\n:loop\r\ngoto loop\r\n").unwrap();
+        let output = dir.join("out_结果.mp4");
+        let row = Arc::new(Mutex::new(RowState::default()));
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let job = super::ConvertJob {
+            row: row.clone(),
+            source: dir.join("source.mkv"),
+            output: output.clone(),
+            duration: Some(10.),
+            subtitle: None,
+        };
+
+        let started = Instant::now();
+        let status = super::run_job(
+            &ffmpeg,
+            &params(),
+            job,
+            &state,
+            &cancel,
+            super::STALL_TIMEOUT,
+        );
+        assert_eq!(status, ConvertStatus::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "中止应秒级返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(!output.exists(), "中止不能留下成品");
+        assert!(!super::part_path(&output).exists(), "中止不能留下 .part");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1725,6 +1922,19 @@ goto loop
         );
         let index = args.iter().position(|arg| arg == "-vf").expect("-vf");
         assert_eq!(args[index + 1], filter);
+    }
+
+    #[test]
+    fn subtitle_filter_keeps_spaces_cjk_and_brackets() {
+        // 空格、中文、方括号与等号都是合法文件名：只有 `:` 与 `'` 需要转义。
+        assert_eq!(
+            subtitles_filter(Path::new(r"C:\视频 素材\a[1]=x.mkv"), 2),
+            r"subtitles='C\:/视频 素材/a[1]=x.mkv':si=2"
+        );
+        assert_eq!(
+            subtitles_filter(Path::new(r"C:\it's\a.mkv"), 0),
+            r"subtitles='C\:/it\'s/a.mkv':si=0"
+        );
     }
 
     #[test]
