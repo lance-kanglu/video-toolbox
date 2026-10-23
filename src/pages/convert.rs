@@ -4,20 +4,25 @@
 //! 剩余时间由后台线程写入共享状态，界面每 100 毫秒取一次快照。预设与 ffmpeg 参数口径
 //! 参考 Batch-Encode，详见 [`crate::convert`]。
 
-use crate::app::{AppView, display_name, field_input, field_text};
+use crate::app::{AppView, display_name, field_input, field_text, text_field};
+use crate::config::Config;
 use crate::convert::{
-    self, BatchPoll, BatchState, ConvertJob, ConvertParams, ConvertStatus, RowState, SubtitleTrack,
+    self, BatchPoll, BatchState, ConvertJob, ConvertParams, ConvertSession, ConvertStatus,
+    RowState, SubtitleTrack,
 };
 use crate::pages::{
-    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
+    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
+    page_nav, section,
 };
 use crate::theme::Palette;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{GradientSelect, ThemeProgress};
+use gpui_kit_skeuomorph::{
+    ChoiceCheckbox, DoubleBorderInput, GradientButton, GradientSelect, TextNudge, ThemeProgress,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -219,7 +224,7 @@ impl TableDelegate for ConvertTable {
         let running = self
             .view
             .upgrade()
-            .map(|view| view.read(cx).convert_session.running())
+            .map(|view| view.read(cx).convert.session.running())
             .unwrap_or(false);
         menu.item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
             cx.reveal_path(&path);
@@ -280,268 +285,469 @@ fn text_cell(text: &str) -> AnyElement {
     div().truncate().child(text.to_string()).into_any_element()
 }
 
-impl AppView {
-    pub(crate) fn convert_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let palette = self.palette;
-        let collapsed = self.nav_collapsed(cx);
-        // 四个下拉菜单各自持有状态，宽度与禁用态在渲染前同步到组件上。
-        let column_width = equal_column_width(window, !collapsed, 3, 12.);
-        let running = self.convert_session.running();
-        for select in [
-            &self.convert_preset_select,
-            &self.convert_speed_select,
-            &self.convert_pix_fmt_select,
-            &self.convert_audio_select,
-        ] {
-            select.update(cx, |select, cx| {
-                select.set_width(column_width, cx);
-                select.set_disabled(running, cx);
-            });
-        }
-        let mut page = h_flex().size_full();
-        if !collapsed {
-            page = page.child(page_nav(
-                &NAV,
-                self.convert_sections.selected,
-                palette,
-                self.mode.is_dark(),
-                cx,
-                |this, index, cx| this.convert_sections.select(index, cx),
-            ));
-        }
-        page.child(page_body(
-            "convert-page",
-            &self.convert_sections,
-            [
-                self.convert_input_section(palette, cx),
-                self.convert_preset_section(palette),
-                self.convert_output_section(palette),
-                self.convert_echo_section(palette, cx),
-            ],
-        ))
-        .into_any_element()
-    }
+/// 转换页自己的控件、任务状态与滚动位置。
+pub(crate) struct ConvertPageState {
+    pub(crate) preset_select: Entity<GradientSelect>,
+    pub(crate) speed_select: Entity<GradientSelect>,
+    pub(crate) pix_fmt_select: Entity<GradientSelect>,
+    pub(crate) audio_select: Entity<GradientSelect>,
+    pub(crate) preset: usize,
+    pub(crate) crf: Entity<DoubleBorderInput>,
+    pub(crate) audio_bitrate: Entity<DoubleBorderInput>,
+    pub(crate) output: Entity<DoubleBorderInput>,
+    pub(crate) output_kept: String,
+    pub(crate) source_mode: bool,
+    pub(crate) to_source: Entity<ChoiceCheckbox>,
+    pub(crate) to_source_disabled: Entity<ChoiceCheckbox>,
+    pub(crate) browse: Entity<GradientButton>,
+    pub(crate) browse_disabled: Entity<GradientButton>,
+    pub(crate) open: Entity<GradientButton>,
+    pub(crate) pick: Entity<GradientButton>,
+    pub(crate) start: Entity<GradientButton>,
+    pub(crate) start_disabled: Entity<GradientButton>,
+    pub(crate) pause: Entity<GradientButton>,
+    pub(crate) pause_disabled: Entity<GradientButton>,
+    pub(crate) abort: Entity<GradientButton>,
+    pub(crate) abort_disabled: Entity<GradientButton>,
+    pub(crate) table: Entity<TableState<ConvertTable>>,
+    pub(crate) sections: SectionScroll,
+    pub(crate) echo: SharedString,
+    pub(crate) echo_revision: u64,
+    pub(crate) row_revision: u64,
+    pub(crate) pending: usize,
+    pub(crate) session: ConvertSession,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) pause_signal: Option<Arc<AtomicBool>>,
+}
 
-    /// 第一节：拖放区与输入表格。
-    fn convert_input_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let desc = if self.convert_session.running() {
-            "正在转换，暂时无法添加新视频，右击仍可执行一些操作"
-        } else if self.convert_pending > 0 {
-            "正在分析视频，全部完成后才能开始转换，右击仍可执行一些操作"
-        } else {
-            "请将视频拖到下方，或点「选择文件」等待转换，右击执行更多操作"
+impl ConvertPageState {
+    pub(crate) fn new(
+        view: WeakEntity<AppView>,
+        config: &Config,
+        window: &mut Window,
+        cx: &mut Context<AppView>,
+    ) -> Self {
+        let width = equal_column_width(window, true, 3, 12.);
+        let first = convert::preset(0);
+        let preset_select = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientSelect::new(width, convert::PRESET_LABELS)
+                    .selected(0)
+                    .on_select(move |index, _, cx| {
+                        view.update(cx, |this, cx| this.set_convert_preset(index, cx))
+                            .ok();
+                    })
+            })
         };
-        section("输入视频", desc, palette)
-            .child(
+        let speed_select = cx.new(|_| {
+            GradientSelect::new(width, first.speeds.iter().copied()).selected(first.speed_default)
+        });
+        let pix_fmt_select = cx.new(|_| {
+            GradientSelect::new(width, first.pix_fmt_labels.iter().copied())
+                .selected(first.pix_fmt_default)
+        });
+        let audio_select =
+            cx.new(|_| GradientSelect::new(width, convert::AUDIO_LABELS).selected(0));
+        let crf = text_field(cx, window, &first.crf_default.to_string(), "例如 30", false);
+        let audio_bitrate = text_field(cx, window, "128k", "例如 128k", false);
+        let output = text_field(
+            cx,
+            window,
+            &config.convert_dir().display().to_string(),
+            "选择输出目录",
+            false,
+        );
+        let checkbox_nudge = TextNudge {
+            label: px(0.25),
+            small: px(0.25),
+        };
+        let to_source = {
+            let view = view.clone();
+            cx.new(|cx| {
+                ChoiceCheckbox::new(cx)
+                    .label("输出到源目录")
+                    .text_nudge(checkbox_nudge)
+                    .on_change(move |checked, cx| {
+                        let view = view.clone();
+                        cx.spawn(async move |_, cx| {
+                            view.update_in(cx, |this, window, cx| {
+                                this.toggle_convert_source(checked, window, cx);
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })
+            })
+        };
+        let to_source_disabled = cx.new(|cx| {
+            ChoiceCheckbox::new(cx)
+                .label("输出到源目录")
+                .text_nudge(checkbox_nudge)
+                .disabled(true)
+        });
+        let browse = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.browse_convert_output(cx))
+                            .ok();
+                    })
+            })
+        };
+        let browse_disabled = cx.new(|_| GradientButton::new().label("浏览").disabled(true));
+        let open = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("打开")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.open_convert_output(cx))
+                            .ok();
+                    })
+            })
+        };
+        let pick = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("选择文件")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.pick_convert_files(cx)).ok();
+                    })
+            })
+        };
+        let start = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .primary()
+                    .label("开始")
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.start_convert(window, cx))
+                            .ok();
+                    })
+            })
+        };
+        let start_disabled =
+            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
+        let pause = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("暂停")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.pause_convert(cx)).ok();
+                    })
+            })
+        };
+        let pause_disabled = cx.new(|_| GradientButton::new().label("暂停").disabled(true));
+        let abort = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("中止")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.abort_convert(cx)).ok();
+                    })
+            })
+        };
+        let abort_disabled = cx.new(|_| GradientButton::new().label("中止").disabled(true));
+        let table = cx.new(|cx| {
+            TableState::new(ConvertTable::new(view), window, cx)
+                .row_selectable(true)
+                .col_selectable(false)
+                .col_resizable(true)
+                .col_movable(false)
+        });
+        Self {
+            preset_select,
+            speed_select,
+            pix_fmt_select,
+            audio_select,
+            preset: 0,
+            crf,
+            audio_bitrate,
+            output,
+            output_kept: String::new(),
+            source_mode: false,
+            to_source,
+            to_source_disabled,
+            browse,
+            browse_disabled,
+            open,
+            pick,
+            start,
+            start_disabled,
+            pause,
+            pause_disabled,
+            abort,
+            abort_disabled,
+            table,
+            sections: SectionScroll::default(),
+            echo: SharedString::default(),
+            echo_revision: 0,
+            row_revision: 0,
+            pending: 0,
+            session: ConvertSession::default(),
+            cancel: None,
+            pause_signal: None,
+        }
+    }
+}
+
+pub(crate) fn convert_page(
+    state: &mut ConvertPageState,
+    palette: Palette,
+    mode: ThemeMode,
+    collapsed: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let mut page = h_flex().size_full();
+    if !collapsed {
+        page = page.child(page_nav(
+            &NAV,
+            state.sections.selected,
+            palette,
+            mode.is_dark(),
+            cx,
+            |this, index, cx| this.convert.sections.select(index, cx),
+        ));
+    }
+    page.child(page_body(
+        "convert-page",
+        &state.sections,
+        [
+            convert_input_section(state, palette, cx),
+            convert_preset_section(state, palette),
+            convert_output_section(state, palette),
+            convert_echo_section(state, palette, cx),
+        ],
+    ))
+    .into_any_element()
+}
+
+fn convert_input_section(
+    state: &ConvertPageState,
+    palette: Palette,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let desc = if state.session.running() {
+        "正在转换，暂时无法添加新视频，右击仍可执行一些操作"
+    } else if state.pending > 0 {
+        "正在分析视频，全部完成后才能开始转换，右击仍可执行一些操作"
+    } else {
+        "请将视频拖到下方，或点「选择文件」等待转换，右击执行更多操作"
+    };
+    section("输入视频", desc, palette)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .mt(px(BLOCK_GAP_FIRST))
+                .child(state.pick.clone()),
+        )
+        .child(
+            div()
+                .id("convert-table-drop")
+                .w_full()
+                .h(px(TABLE_HEIGHT))
+                .mt(px(BLOCK_GAP))
+                // 转换期间干脆不接 drop，让系统的「不可放置」光标也体现出来；
+                // handle_convert_drop 里还有一道运行状态兜底。
+                .when(!state.session.running(), |this| {
+                    this.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.handle_convert_drop(paths, window, cx);
+                    }))
+                })
+                .child(DataTable::new(&state.table).stripe(true).bordered(true)),
+        )
+        .into_any_element()
+}
+
+/// 第二节：预设与具体参数；宽度三等分，与设置页同一套算法。
+fn convert_preset_section(state: &ConvertPageState, palette: Palette) -> AnyElement {
+    let preset = state.preset_select.clone();
+    let speed = state.speed_select.clone();
+    let pix_fmt = state.pix_fmt_select.clone();
+    let audio = state.audio_select.clone();
+
+    section(
+        "转换预设",
+        "选择预设后，会重置具体参数选项为预设值",
+        palette,
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .items_end()
+            .gap(px(12.))
+            .mt(px(BLOCK_GAP_FIRST))
+            .child(field_column("预设", palette, preset))
+            .child(field_column("编码速度", palette, speed))
+            .child(field_column("像素格式", palette, pix_fmt)),
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .items_end()
+            .gap(px(12.))
+            .mt(px(BLOCK_GAP))
+            .child(field_column("CRF 画质", palette, state.crf.clone()))
+            .child(field_column("音频处理", palette, audio))
+            .child(field_column(
+                "音频码率",
+                palette,
+                state.audio_bitrate.clone(),
+            )),
+    )
+    .into_any_element()
+}
+
+/// 第三节：输出目录、开始 / 暂停 / 中止。
+fn convert_output_section(state: &ConvertPageState, palette: Palette) -> AnyElement {
+    let running = state.session.running();
+    let browse = if state.source_mode || running {
+        state.browse_disabled.clone()
+    } else {
+        state.browse.clone()
+    };
+    // 探测没跑完就开跑，晚到的行会以「等待中」留在表里却不参与本批转换；
+    // 干脆让「开始」等到 pending 归零。
+    let start = if batch_blocked(running, state.pending) {
+        state.start_disabled.clone()
+    } else {
+        state.start.clone()
+    };
+    // 点过「暂停」后按钮立即禁用，不等当前文件跑完。
+    let pause = if running && !state.session.pausing() {
+        state.pause.clone()
+    } else {
+        state.pause_disabled.clone()
+    };
+    let abort = if running {
+        state.abort.clone()
+    } else {
+        state.abort_disabled.clone()
+    };
+    let to_source = if running {
+        state.to_source_disabled.clone()
+    } else {
+        state.to_source.clone()
+    };
+    section("输出选项", "仅支持输出到文件夹", palette)
+        .child(
+            div().mt(px(BLOCK_GAP_FIRST)).child(field_column(
+                "输出目录",
+                palette,
                 h_flex()
                     .w_full()
                     .items_center()
-                    .mt(px(BLOCK_GAP_FIRST))
-                    .child(self.convert_pick.clone()),
-            )
-            .child(
-                div()
-                    .id("convert-table-drop")
-                    .w_full()
-                    .h(px(TABLE_HEIGHT))
-                    .mt(px(BLOCK_GAP))
-                    // 转换期间干脆不接 drop，让系统的「不可放置」光标也体现出来；
-                    // handle_convert_drop 里还有一道运行状态兜底。
-                    .when(!self.convert_session.running(), |this| {
-                        this.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                            this.handle_convert_drop(paths, window, cx);
-                        }))
-                    })
-                    .child(
-                        DataTable::new(&self.convert_table)
-                            .stripe(true)
-                            .bordered(true),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// 第二节：预设与具体参数；宽度三等分，与设置页同一套算法。
-    fn convert_preset_section(&self, palette: Palette) -> AnyElement {
-        let preset = self.convert_preset_select.clone();
-        let speed = self.convert_speed_select.clone();
-        let pix_fmt = self.convert_pix_fmt_select.clone();
-        let audio = self.convert_audio_select.clone();
-
-        section(
-            "转换预设",
-            "选择预设后，会重置具体参数选项为预设值",
-            palette,
+                    .gap(px(8.))
+                    .child(div().text_sm().child(to_source))
+                    .child(div().flex_1().min_w(px(0.)).child(state.output.clone()))
+                    .child(browse)
+                    .child(state.open.clone()),
+            )),
         )
         .child(
             h_flex()
                 .w_full()
-                .items_end()
-                .gap(px(12.))
-                .mt(px(BLOCK_GAP_FIRST))
-                .child(field_column("预设", palette, preset))
-                .child(field_column("编码速度", palette, speed))
-                .child(field_column("像素格式", palette, pix_fmt)),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .items_end()
-                .gap(px(12.))
+                .items_center()
+                .justify_between()
                 .mt(px(BLOCK_GAP))
-                .child(field_column("CRF 画质", palette, self.convert_crf.clone()))
-                .child(field_column("音频处理", palette, audio))
-                .child(field_column(
-                    "音频码率",
-                    palette,
-                    self.convert_audio_bitrate.clone(),
-                )),
-        )
-        .into_any_element()
-    }
-
-    /// 第三节：输出目录、开始 / 暂停 / 中止。
-    fn convert_output_section(&self, palette: Palette) -> AnyElement {
-        let running = self.convert_session.running();
-        let browse = if self.convert_source_mode || running {
-            self.convert_browse_disabled.clone()
-        } else {
-            self.convert_browse.clone()
-        };
-        // 探测没跑完就开跑，晚到的行会以「等待中」留在表里却不参与本批转换；
-        // 干脆让「开始」等到 pending 归零。
-        let start = if batch_blocked(running, self.convert_pending) {
-            self.convert_start_disabled.clone()
-        } else {
-            self.convert_start.clone()
-        };
-        // 点过「暂停」后按钮立即禁用，不等当前文件跑完。
-        let pause = if running && !self.convert_session.pausing() {
-            self.convert_pause.clone()
-        } else {
-            self.convert_pause_disabled.clone()
-        };
-        let abort = if running {
-            self.convert_abort.clone()
-        } else {
-            self.convert_abort_disabled.clone()
-        };
-        let to_source = if running {
-            self.convert_to_source_disabled.clone()
-        } else {
-            self.convert_to_source.clone()
-        };
-        section("输出选项", "仅支持输出到文件夹", palette)
-            .child(
-                div().mt(px(BLOCK_GAP_FIRST)).child(field_column(
-                    "输出目录",
-                    palette,
+                .child(
                     h_flex()
-                        .w_full()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().text_sm().child(to_source))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.convert_output.clone()),
-                        )
-                        .child(browse)
-                        .child(self.convert_open.clone()),
-                )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .mt(px(BLOCK_GAP))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(start)
-                            .child(pause),
-                    )
-                    .child(abort),
-            )
-            .into_any_element()
-    }
+                        .child(start)
+                        .child(pause),
+                )
+                .child(abort),
+        )
+        .into_any_element()
+}
 
-    /// 第四节：命令回显。圆角框与总结预览同一套外壳，但内容是纯文本的等宽字体。
-    ///
-    /// 高度不固定：有多少回显就长多高，整页由右栏滚动容器负责滚动。
-    fn convert_echo_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let empty = self.convert_echo.is_empty();
-        let running = self.convert_session.running();
-        let weak = cx.entity().downgrade();
-        section("命令回显", "实时显示外部程序运行情况", palette)
-            .child(
-                div()
-                    .id("convert-echo")
-                    .w_full()
-                    .mt(px(BLOCK_GAP_FIRST))
-                    .rounded(palette.radius)
-                    .border_1()
-                    .border_color(palette.border)
-                    .overflow_hidden()
-                    .context_menu(move |menu, _, _| {
-                        let scroll_view = weak.clone();
-                        let reset_view = weak.clone();
-                        let menu =
-                            menu.item(PopupMenuItem::new("滚动到底").on_click(move |_, _, cx| {
-                                scroll_view
-                                    .update(cx, |this, cx| this.scroll_convert_to_bottom(cx))
-                                    .ok();
-                            }));
-                        if running {
-                            menu
+/// 第四节：命令回显。圆角框与总结预览同一套外壳，但内容是纯文本的等宽字体。
+///
+/// 高度不固定：有多少回显就长多高，整页由右栏滚动容器负责滚动。
+fn convert_echo_section(
+    state: &ConvertPageState,
+    palette: Palette,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let mono = cx.theme().mono_font_family.clone();
+    let empty = state.echo.is_empty();
+    let running = state.session.running();
+    let weak = cx.entity().downgrade();
+    section("命令回显", "实时显示外部程序运行情况", palette)
+        .child(
+            div()
+                .id("convert-echo")
+                .w_full()
+                .mt(px(BLOCK_GAP_FIRST))
+                .rounded(palette.radius)
+                .border_1()
+                .border_color(palette.border)
+                .overflow_hidden()
+                .context_menu(move |menu, _, _| {
+                    let scroll_view = weak.clone();
+                    let reset_view = weak.clone();
+                    let menu =
+                        menu.item(PopupMenuItem::new("滚动到底").on_click(move |_, _, cx| {
+                            scroll_view
+                                .update(cx, |this, cx| this.scroll_convert_to_bottom(cx))
+                                .ok();
+                        }));
+                    if running {
+                        menu
+                    } else {
+                        menu.item(PopupMenuItem::new("重置回显").on_click(move |_, _, cx| {
+                            reset_view
+                                .update(cx, |this, cx| this.reset_convert_echo(cx))
+                                .ok();
+                        }))
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(12.))
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(if empty { palette.muted } else { palette.text })
+                        .child(if empty {
+                            SharedString::from("等待开始转换…")
                         } else {
-                            menu.item(PopupMenuItem::new("重置回显").on_click(move |_, _, cx| {
-                                reset_view
-                                    .update(cx, |this, cx| this.reset_convert_echo(cx))
-                                    .ok();
-                            }))
-                        }
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .p(px(12.))
-                            .font_family(mono)
-                            .text_xs()
-                            .text_color(if empty { palette.muted } else { palette.text })
-                            .child(if empty {
-                                SharedString::from("等待开始转换…")
-                            } else {
-                                self.convert_echo.clone()
-                            }),
-                    ),
-            )
-            .into_any_element()
-    }
+                            state.echo.clone()
+                        }),
+                ),
+        )
+        .into_any_element()
+}
 
-    /// 「滚动到底」：把整个右栏滚动容器的位置移到最底部。
+/// 「滚动到底」：把整个右栏滚动容器的位置移到最底部。
+impl AppView {
     pub(crate) fn scroll_convert_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.convert_sections.handle.scroll_to_bottom();
+        self.convert.sections.handle.scroll_to_bottom();
         cx.notify();
     }
 
     /// 「重置回显」：把回显内容恢复成初始的空态；转换进行中不允许。
     pub(crate) fn reset_convert_echo(&mut self, cx: &mut Context<Self>) {
-        if self.convert_session.running() {
+        if self.convert.session.running() {
             return;
         }
-        self.convert_echo = SharedString::default();
-        self.convert_echo_revision = 0;
+        self.convert.echo = SharedString::default();
+        self.convert.echo_revision = 0;
         self.set_status("已重置命令回显", cx);
     }
 
     /// 「选择文件」：文件对话框与拖放走同一条探测链路。
     pub(crate) fn pick_convert_files(&mut self, cx: &mut Context<Self>) {
-        if self.convert_session.running() {
+        if self.convert.session.running() {
             self.set_status("正在转换，暂时无法添加新视频", cx);
             return;
         }
@@ -580,7 +786,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.convert_session.running() {
+        if self.convert.session.running() {
             self.set_status("正在转换，暂时无法添加新视频", cx);
             return;
         }
@@ -603,8 +809,8 @@ impl AppView {
             return;
         }
 
-        self.convert_pending += videos.len();
-        let total = self.convert_pending;
+        self.convert.pending += videos.len();
+        let total = self.convert.pending;
         self.set_status(format!("正在分析 {total} 个文件…"), cx);
 
         for path in videos {
@@ -638,7 +844,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.convert_pending = self.convert_pending.saturating_sub(1);
+        self.convert.pending = self.convert.pending.saturating_sub(1);
         let name = display_name(&path);
         let (duration, subtitles, error) = match result {
             Ok(info) => (info.duration, info.subtitles, None),
@@ -655,10 +861,10 @@ impl AppView {
         // 正常路径下开始按钮会在 pending 归零前保持禁用；这里再兜一道：
         // 万一探测结果还是在批次运行中回来，行照常加入，但字幕下拉菜单先禁用，
         // 等下一批开始前统一下发启用态。
-        let select = new_subtitle_select(cx, &subtitles, Some(0), self.convert_session.running());
+        let select = new_subtitle_select(cx, &subtitles, Some(0), self.convert.session.running());
         let progress = cx.new(|_| ThemeProgress::new());
 
-        self.convert_table.update(cx, |table, cx| {
+        self.convert.table.update(cx, |table, cx| {
             table.delegate_mut().push(ConvertRow {
                 path,
                 file_name: name.clone(),
@@ -672,15 +878,15 @@ impl AppView {
             cx.notify();
         });
 
-        let count = self.convert_table.read(cx).delegate().len();
+        let count = self.convert.table.read(cx).delegate().len();
         match error {
             Some(message) => self.set_status(format!("分析 {name} 失败：{message}"), cx),
             None => {
-                if self.convert_pending > 0 {
+                if self.convert.pending > 0 {
                     self.set_status(
                         format!(
                             "已添加 {name}，仍在分析剩余 {} 个文件…",
-                            self.convert_pending
+                            self.convert.pending
                         ),
                         cx,
                     );
@@ -691,7 +897,7 @@ impl AppView {
         }
 
         // 勾着「输出到源目录」时，输入框要跟着第一条视频的目录走；转换期间不动它。
-        if self.convert_source_mode && !self.convert_session.running() {
+        if self.convert.source_mode && !self.convert.session.running() {
             self.sync_convert_source_path(window, cx);
             cx.notify();
         }
@@ -699,11 +905,11 @@ impl AppView {
 
     /// 移除一行；转换进行中不允许移除，避免后台任务写一个已经消失的行。
     pub(crate) fn remove_convert_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
-        if self.convert_session.running() {
+        if self.convert.session.running() {
             self.set_status("转换进行中，暂不能移除文件", cx);
             return;
         }
-        let removed = self.convert_table.update(cx, |table, cx| {
+        let removed = self.convert.table.update(cx, |table, cx| {
             let removed = table.delegate_mut().remove(row_ix);
             table.refresh(cx);
             cx.notify();
@@ -712,7 +918,7 @@ impl AppView {
         if let Some(row) = removed {
             self.set_status(format!("已移除 {}", row.file_name), cx);
             // 源目录模式下的显示路径跟着第一行走：删掉第一行后要立刻刷新。
-            if self.convert_source_mode {
+            if self.convert.source_mode {
                 cx.spawn(async move |this, cx| {
                     this.update_in(cx, |this, window, cx| {
                         this.sync_convert_source_path(window, cx);
@@ -730,19 +936,19 @@ impl AppView {
     /// 一次 `update_in` 里 (回调没有可用的 `Window` 引用)。
     pub(crate) fn set_convert_preset(&mut self, index: usize, cx: &mut Context<Self>) {
         // 转换期间预设控件是禁用的，状态不应再被改动；这里兜底防一次意外重置。
-        if self.convert_session.running() || index == self.convert_preset {
+        if self.convert.session.running() || index == self.convert.preset {
             return;
         }
         let Some(spec) = convert::PRESETS.get(index) else {
             return;
         };
-        self.convert_preset = index;
+        self.convert.preset = index;
 
-        self.convert_speed_select.update(cx, |select, cx| {
+        self.convert.speed_select.update(cx, |select, cx| {
             select.set_options(spec.speeds.iter().copied(), cx);
             select.set_selected(spec.speed_default, cx);
         });
-        self.convert_pix_fmt_select.update(cx, |select, cx| {
+        self.convert.pix_fmt_select.update(cx, |select, cx| {
             select.set_options(spec.pix_fmt_labels.iter().copied(), cx);
             select.set_selected(spec.pix_fmt_default, cx);
         });
@@ -750,7 +956,7 @@ impl AppView {
         let crf = spec.crf_default.to_string();
         cx.spawn(async move |this, cx| {
             this.update_in(cx, |this, window, cx| {
-                let input = field_input(&this.convert_crf, cx);
+                let input = field_input(&this.convert.crf, cx);
                 input.update(cx, |state, cx| {
                     state.set_value(crf.clone(), window, cx);
                 });
@@ -772,27 +978,31 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if checked == self.convert_source_mode {
+        if checked == self.convert.source_mode {
             return;
         }
-        self.convert_source_mode = checked;
+        self.convert.source_mode = checked;
         // 勾选状态与输入框、按钮同源：即使以后有代码路径直接改这个字段，两个勾选框也跟着。
-        self.convert_to_source
+        self.convert
+            .to_source
             .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
-        self.convert_to_source_disabled
+        self.convert
+            .to_source_disabled
             .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
         if checked {
             // 先记住勾选前的路径，取消勾选时原样恢复。
-            self.convert_output_kept = field_text(&self.convert_output, cx);
-            self.convert_output
+            self.convert.output_kept = field_text(&self.convert.output, cx);
+            self.convert
+                .output
                 .update(cx, |field, cx| field.set_disabled(true, cx));
             self.sync_convert_source_path(window, cx);
             self.set_status("输出目录已固定为源文件所在目录", cx);
         } else {
-            let kept = std::mem::take(&mut self.convert_output_kept);
-            self.convert_output
+            let kept = std::mem::take(&mut self.convert.output_kept);
+            self.convert
+                .output
                 .update(cx, |field, cx| field.set_disabled(false, cx));
-            let input = field_input(&self.convert_output, cx);
+            let input = field_input(&self.convert.output, cx);
             input.update(cx, |state, cx| state.set_value(kept.clone(), window, cx));
             self.set_status("已恢复自定义输出目录", cx);
         }
@@ -802,19 +1012,20 @@ impl AppView {
     /// 把输入框的内容改成第一条视频的源目录 (勾选「输出到源目录」期间)。
     fn sync_convert_source_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
-            .convert_table
+            .convert
+            .table
             .read(cx)
             .delegate()
             .source_dir()
             .map(|dir| dir.display().to_string())
             .unwrap_or_default();
-        let input = field_input(&self.convert_output, cx);
+        let input = field_input(&self.convert.output, cx);
         input.update(cx, |state, cx| state.set_value(text, window, cx));
     }
 
     /// 选择输出目录。
     pub(crate) fn browse_convert_output(&mut self, cx: &mut Context<Self>) {
-        if self.convert_source_mode {
+        if self.convert.source_mode {
             self.set_status("已勾选「输出到源目录」，请先取消勾选再浏览", cx);
             return;
         }
@@ -831,7 +1042,7 @@ impl AppView {
             {
                 let text = path.display().to_string();
                 this.update_in(cx, |this, window, cx| {
-                    let input = field_input(&this.convert_output, cx);
+                    let input = field_input(&this.convert.output, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
                     this.set_status(format!("转换输出目录已设为 {text}"), cx);
                 })
@@ -843,15 +1054,16 @@ impl AppView {
 
     /// 打开当前输出目录 (源目录模式打开第一条视频所在的目录)。
     pub(crate) fn open_convert_output(&mut self, cx: &mut Context<Self>) {
-        let text = if self.convert_source_mode {
-            self.convert_table
+        let text = if self.convert.source_mode {
+            self.convert
+                .table
                 .read(cx)
                 .delegate()
                 .source_dir()
                 .map(|dir| dir.display().to_string())
                 .unwrap_or_default()
         } else {
-            field_text(&self.convert_output, cx).trim().to_string()
+            field_text(&self.convert.output, cx).trim().to_string()
         };
         if text.is_empty() {
             self.set_status("请先选择输出目录", cx);
@@ -868,16 +1080,16 @@ impl AppView {
 
     /// 按界面参数启动一批转换。
     pub(crate) fn start_convert(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.convert_session.running() {
+        if self.convert.session.running() {
             self.set_status("已有转换任务在进行中，请等待完成或点「中止」", cx);
             return;
         }
         // 与按钮的禁用条件同源：探测还没回来时不能开跑，否则这批会漏掉晚到的行。
-        if self.convert_pending > 0 {
+        if self.convert.pending > 0 {
             self.set_status(
                 format!(
                     "仍有 {} 个视频在分析，请等分析完成后开始",
-                    self.convert_pending
+                    self.convert.pending
                 ),
                 cx,
             );
@@ -889,13 +1101,15 @@ impl AppView {
         };
 
         let preset_index = self
-            .convert_preset_select
+            .convert
+            .preset_select
             .read(cx)
             .selected_index()
             .unwrap_or(0);
         let spec = convert::preset(preset_index);
         let speed_index = self
-            .convert_speed_select
+            .convert
+            .speed_select
             .read(cx)
             .selected_index()
             .unwrap_or(spec.speed_default);
@@ -906,7 +1120,8 @@ impl AppView {
             .unwrap_or("medium")
             .to_string();
         let pix_index = self
-            .convert_pix_fmt_select
+            .convert
+            .pix_fmt_select
             .read(cx)
             .selected_index()
             .unwrap_or(spec.pix_fmt_default);
@@ -917,13 +1132,14 @@ impl AppView {
             .unwrap_or("yuv420p")
             .to_string();
         let audio = convert::AudioMode::from_index(
-            self.convert_audio_select
+            self.convert
+                .audio_select
                 .read(cx)
                 .selected_index()
                 .unwrap_or(0),
         );
 
-        let crf_text = field_text(&self.convert_crf, cx).trim().to_string();
+        let crf_text = field_text(&self.convert.crf, cx).trim().to_string();
         let Ok(crf) = crf_text.parse::<u32>() else {
             self.set_status("CRF 需要是整数，请检查「转换预设」里的输入", cx);
             return;
@@ -939,10 +1155,10 @@ impl AppView {
             return;
         }
 
-        let output_dir = if self.convert_source_mode {
+        let output_dir = if self.convert.source_mode {
             None
         } else {
-            let text = field_text(&self.convert_output, cx).trim().to_string();
+            let text = field_text(&self.convert.output, cx).trim().to_string();
             if text.is_empty() {
                 self.set_status("请先选择输出目录，或勾选「输出到源目录」", cx);
                 return;
@@ -961,13 +1177,13 @@ impl AppView {
             speed,
             pix_fmt,
             audio,
-            audio_bitrate: field_text(&self.convert_audio_bitrate, cx)
+            audio_bitrate: field_text(&self.convert.audio_bitrate, cx)
                 .trim()
                 .to_string(),
             faststart: true,
         };
 
-        let rows = self.convert_table.read(cx).delegate().rows().to_vec();
+        let rows = self.convert.table.read(cx).delegate().rows().to_vec();
         if rows.is_empty() {
             self.set_status("请先拖入要转换的视频", cx);
             return;
@@ -1038,7 +1254,7 @@ impl AppView {
             });
         }
 
-        self.convert_table.update(cx, |table, cx| {
+        self.convert.table.update(cx, |table, cx| {
             table.refresh(cx);
             cx.notify();
         });
@@ -1058,19 +1274,21 @@ impl AppView {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
-        let job_id = self.convert_session.start();
-        self.convert_cancel = Some(cancel.clone());
-        self.convert_pause_signal = Some(pause.clone());
+        let job_id = self.convert.session.start();
+        self.convert.cancel = Some(cancel.clone());
+        self.convert.pause_signal = Some(pause.clone());
         self.set_convert_preset_enabled(false, cx);
-        self.convert_output
+        self.convert
+            .output
             .update(cx, |field, cx| field.set_disabled(true, cx));
-        let checked = self.convert_source_mode;
-        self.convert_to_source_disabled
+        let checked = self.convert.source_mode;
+        self.convert
+            .to_source_disabled
             .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
         self.set_subtitle_selects_disabled(true, cx);
-        self.convert_echo = SharedString::default();
-        self.convert_echo_revision = 0;
-        self.convert_row_revision = 0;
+        self.convert.echo = SharedString::default();
+        self.convert.echo_revision = 0;
+        self.convert.row_revision = 0;
         let total = jobs.len();
         self.set_status(format!("开始转换 {total} 个文件…"), cx);
 
@@ -1118,20 +1336,20 @@ impl AppView {
         echo_revision: u64,
         cx: &mut Context<Self>,
     ) -> bool {
-        let action = self.convert_session.poll(job_id, finished);
+        let action = self.convert.session.poll(job_id, finished);
         if matches!(&action, BatchPoll::Ignore) {
             return false;
         }
 
-        if echo_revision != self.convert_echo_revision {
-            self.convert_echo_revision = echo_revision;
-            self.convert_echo = echo.into();
+        if echo_revision != self.convert.echo_revision {
+            self.convert.echo_revision = echo_revision;
+            self.convert.echo = echo.into();
             // 回显区不在表格里，必须让外壳自己重绘，否则要等到任务结束才看得到新内容。
             cx.notify();
         }
 
         // 行状态在共享结构里：进度写进每行的 ThemeProgress，其余文字走表格重绘。
-        let rows = self.convert_table.read(cx).delegate().rows().to_vec();
+        let rows = self.convert.table.read(cx).delegate().rows().to_vec();
         let mut revision = 0u64;
         for row in &rows {
             let (row_revision, progress) = row
@@ -1143,19 +1361,20 @@ impl AppView {
             row.progress
                 .update(cx, |bar, cx| bar.set_value(progress, cx));
         }
-        if revision != self.convert_row_revision {
-            self.convert_row_revision = revision;
-            self.convert_table.update(cx, |_, cx| cx.notify());
+        if revision != self.convert.row_revision {
+            self.convert.row_revision = revision;
+            self.convert.table.update(cx, |_, cx| cx.notify());
         }
 
         if let BatchPoll::Finish { cancelled: aborted } = &action {
             let aborted = *aborted;
-            self.convert_session.finish();
-            self.convert_cancel = None;
-            self.convert_pause_signal = None;
+            self.convert.session.finish();
+            self.convert.cancel = None;
+            self.convert.pause_signal = None;
             self.set_convert_preset_enabled(true, cx);
-            let output_disabled = self.convert_source_mode;
-            self.convert_output
+            let output_disabled = self.convert.source_mode;
+            self.convert
+                .output
                 .update(cx, |field, cx| field.set_disabled(output_disabled, cx));
             self.set_subtitle_selects_disabled(false, cx);
             let (done, failed, cancelled, pending) = self.convert_counts(cx);
@@ -1178,7 +1397,7 @@ impl AppView {
         let mut failed = 0;
         let mut cancelled = 0;
         let mut pending = 0;
-        for row in self.convert_table.read(cx).delegate().rows() {
+        for row in self.convert.table.read(cx).delegate().rows() {
             let Ok(state) = row.state.lock() else {
                 continue;
             };
@@ -1195,14 +1414,14 @@ impl AppView {
 
     /// 暂停：当前文件继续跑完，后台线程在下一个文件边界处停下。
     pub(crate) fn pause_convert(&mut self, cx: &mut Context<Self>) {
-        if !self.convert_session.running() {
+        if !self.convert.session.running() {
             self.set_status("当前没有正在进行的转换", cx);
             return;
         }
-        if !self.convert_session.request_pause() {
+        if !self.convert.session.request_pause() {
             return;
         }
-        if let Some(pause) = &self.convert_pause_signal {
+        if let Some(pause) = &self.convert.pause_signal {
             pause.store(true, Ordering::SeqCst);
         }
         self.set_status("正在完成当前文件，之后暂停…", cx);
@@ -1211,15 +1430,17 @@ impl AppView {
     /// 转换期间禁用预设区，结束后恢复；下拉菜单在渲染时按状态禁用，
     /// 两个输入框由这里切换禁用态。
     fn set_convert_preset_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.convert_crf
+        self.convert
+            .crf
             .update(cx, |field, cx| field.set_disabled(!enabled, cx));
-        self.convert_audio_bitrate
+        self.convert
+            .audio_bitrate
             .update(cx, |field, cx| field.set_disabled(!enabled, cx));
     }
 
     /// 转换期间禁用每行的字幕下拉菜单；重建控件时保留原来的选中项。
     fn set_subtitle_selects_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
-        let rows = self.convert_table.read(cx).delegate().rows().to_vec();
+        let rows = self.convert.table.read(cx).delegate().rows().to_vec();
         let selects: Vec<Entity<GradientSelect>> = rows
             .iter()
             .map(|row| {
@@ -1227,7 +1448,7 @@ impl AppView {
                 new_subtitle_select(cx, &row.subtitles, selected, disabled)
             })
             .collect();
-        self.convert_table.update(cx, |table, cx| {
+        self.convert.table.update(cx, |table, cx| {
             for (row, select) in table.delegate_mut().rows.iter_mut().zip(selects) {
                 row.subtitle_select = select;
             }
@@ -1237,14 +1458,14 @@ impl AppView {
 
     /// 中止当前批次：后台线程在下一次检查点杀掉子进程。
     pub(crate) fn abort_convert(&mut self, cx: &mut Context<Self>) {
-        if !self.convert_session.running() {
+        if !self.convert.session.running() {
             self.set_status("当前没有正在进行的转换", cx);
             return;
         }
-        if !self.convert_session.request_abort() {
+        if !self.convert.session.request_abort() {
             return;
         }
-        if let Some(cancel) = &self.convert_cancel {
+        if let Some(cancel) = &self.convert.cancel {
             cancel.store(true, Ordering::SeqCst);
         }
         self.set_status("正在中止转换…", cx);

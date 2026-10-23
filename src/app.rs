@@ -4,10 +4,8 @@
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
 use crate::config::Config;
-use crate::convert::{self, ConvertSession};
 use crate::icon_toggle::{IconToggle, startup_pinned};
-use crate::pages::SectionScroll;
-use crate::pages::convert::ConvertTable;
+use crate::pages::convert::ConvertPageState;
 use crate::pages::download::DownloadPageState;
 use crate::pages::info::InfoPageState;
 use crate::pages::settings::SettingsPageState;
@@ -23,15 +21,14 @@ use gpui_kit::component::{ActiveTheme as _, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
-    ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientSegmented,
-    GradientSelect, TextNudge,
+    DoubleBorderField, DoubleBorderInput, GradientButton, GradientSegmented,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
@@ -540,52 +537,8 @@ pub(crate) struct AppView {
     pub(crate) download: DownloadPageState,
     pub(crate) whisper_service: Arc<WhisperService>,
 
-    // —— 转换页 ——
-    /// 转换页四个下拉菜单；预设切换时直接 set_options / set_selected。
-    pub(crate) convert_preset_select: Entity<GradientSelect>,
-    pub(crate) convert_speed_select: Entity<GradientSelect>,
-    pub(crate) convert_pix_fmt_select: Entity<GradientSelect>,
-    pub(crate) convert_audio_select: Entity<GradientSelect>,
-    /// 当前预设下标；预设一变就按它重置速度、像素格式与 CRF。
-    pub(crate) convert_preset: usize,
-    pub(crate) convert_crf: Entity<DoubleBorderInput>,
-    pub(crate) convert_audio_bitrate: Entity<DoubleBorderInput>,
-    pub(crate) convert_output: Entity<DoubleBorderInput>,
-    /// 勾选「输出到源目录」之前输入框里的路径，取消勾选时恢复。
-    pub(crate) convert_output_kept: String,
-    pub(crate) convert_source_mode: bool,
-    pub(crate) convert_to_source: Entity<ChoiceCheckbox>,
-    /// 转换进行中替换用的禁用版「输出到源目录」复选框。
-    pub(crate) convert_to_source_disabled: Entity<ChoiceCheckbox>,
-    pub(crate) convert_browse: Entity<GradientButton>,
-    /// 勾上「输出到源目录」时替换用的禁用版「浏览」按钮。
-    pub(crate) convert_browse_disabled: Entity<GradientButton>,
-    pub(crate) convert_open: Entity<GradientButton>,
-    /// 转换页的「选择文件」：不拖放时的键盘 / 触控板入口。
-    pub(crate) convert_pick: Entity<GradientButton>,
-    pub(crate) convert_start: Entity<GradientButton>,
-    /// 转换进行中替换用的禁用版「开始」。
-    pub(crate) convert_start_disabled: Entity<GradientButton>,
-    pub(crate) convert_pause: Entity<GradientButton>,
-    /// 空闲时替换用的禁用版「暂停」。
-    pub(crate) convert_pause_disabled: Entity<GradientButton>,
-    pub(crate) convert_abort: Entity<GradientButton>,
-    /// 空闲时替换用的禁用版「中止」。
-    pub(crate) convert_abort_disabled: Entity<GradientButton>,
-    pub(crate) convert_table: Entity<TableState<ConvertTable>>,
-    /// 转换页右栏的滚动位置与当前选中节。
-    pub(crate) convert_sections: SectionScroll,
-    pub(crate) convert_echo: SharedString,
-    pub(crate) convert_echo_revision: u64,
-    /// 各行的 `revision` 之和：变了才重绘表格，避免空闲时每 100 毫秒白刷一次。
-    pub(crate) convert_row_revision: u64,
-    /// 正在探测字幕的视频数。
-    pub(crate) convert_pending: usize,
-    /// 当前转换会话：任务号、暂停 / 中止标记与「结束只收一次」都由它管。
-    pub(crate) convert_session: ConvertSession,
-    pub(crate) convert_cancel: Option<Arc<AtomicBool>>,
-    /// 用户点了「暂停」：后台线程在下一个文件边界处停下。
-    pub(crate) convert_pause_signal: Option<Arc<AtomicBool>>,
+    /// 转换页自己的控件与任务状态。
+    pub(crate) convert: ConvertPageState,
 
     /// 每个工具的解析代数：只有最新一次编辑对应的后台结果会生效。
     tool_generations: [u64; 6],
@@ -684,148 +637,8 @@ impl AppView {
             })
         };
 
-        // 下拉菜单的宽度按当前窗口三等分；页面每次渲染还会按实际宽度再同步一次。
-        let three_column_width = crate::pages::equal_column_width(window, true, 3, 12.);
         let download = DownloadPageState::new(weak.clone(), &config, window, cx);
-
-        // —— 转换页 ——
-        let first_preset = convert::preset(0);
-        let convert_preset_select = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientSelect::new(three_column_width, convert::PRESET_LABELS)
-                    .selected(0)
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| this.set_convert_preset(index, cx))
-                            .ok();
-                    })
-            })
-        };
-        let convert_speed_select = cx.new(|_| {
-            GradientSelect::new(three_column_width, first_preset.speeds.iter().copied())
-                .selected(first_preset.speed_default)
-        });
-        let convert_pix_fmt_select = cx.new(|_| {
-            GradientSelect::new(
-                three_column_width,
-                first_preset.pix_fmt_labels.iter().copied(),
-            )
-            .selected(first_preset.pix_fmt_default)
-        });
-        let convert_audio_select =
-            cx.new(|_| GradientSelect::new(three_column_width, convert::AUDIO_LABELS).selected(0));
-        let crf_default = first_preset.crf_default.to_string();
-        let convert_crf = text_field(cx, window, &crf_default, "例如 30", false);
-        let convert_audio_bitrate = text_field(cx, window, "128k", "例如 128k", false);
-        let output_default = config.convert_dir().display().to_string();
-        let convert_output = text_field(cx, window, &output_default, "选择输出目录", false);
-        // 标签是 text_sm，但复选框方框 16px；实测 200% 缩放下 1px 上抬会让文字偏高，
-        // 0.25px 时墨迹中心与方框中心基本重合。
-        let checkbox_nudge = TextNudge {
-            label: px(0.25),
-            small: px(0.25),
-        };
-        let convert_to_source = {
-            let weak = weak.clone();
-            cx.new(|cx| {
-                ChoiceCheckbox::new(cx)
-                    .label("输出到源目录")
-                    .text_nudge(checkbox_nudge)
-                    .on_change(move |checked, cx| {
-                        let weak = weak.clone();
-                        cx.spawn(async move |_, cx| {
-                            weak.update_in(cx, |this, window, cx| {
-                                this.toggle_convert_source(checked, window, cx);
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    })
-            })
-        };
-        let convert_to_source_disabled = cx.new(|cx| {
-            ChoiceCheckbox::new(cx)
-                .label("输出到源目录")
-                .text_nudge(checkbox_nudge)
-                .disabled(true)
-        });
-        let convert_browse = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("浏览")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.browse_convert_output(cx))
-                            .ok();
-                    })
-            })
-        };
-        let convert_browse_disabled =
-            cx.new(|_| GradientButton::new().label("浏览").disabled(true));
-        let convert_open = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("打开")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.open_convert_output(cx))
-                            .ok();
-                    })
-            })
-        };
-        let convert_pick = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("选择文件")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.pick_convert_files(cx)).ok();
-                    })
-            })
-        };
-        let convert_start = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .primary()
-                    .label("开始")
-                    .on_click(move |_, window, cx| {
-                        weak.update(cx, |this, cx| this.start_convert(window, cx))
-                            .ok();
-                    })
-            })
-        };
-        let convert_start_disabled =
-            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
-        let convert_pause = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("暂停")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.pause_convert(cx)).ok();
-                    })
-            })
-        };
-        let convert_pause_disabled = cx.new(|_| GradientButton::new().label("暂停").disabled(true));
-        let convert_abort = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("中止")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.abort_convert(cx)).ok();
-                    })
-            })
-        };
-        let convert_abort_disabled = cx.new(|_| GradientButton::new().label("中止").disabled(true));
-        let convert_table = cx.new(|cx| {
-            TableState::new(ConvertTable::new(weak.clone()), window, cx)
-                .row_selectable(true)
-                .col_selectable(false)
-                .col_resizable(true)
-                .col_movable(false)
-        });
+        let convert = ConvertPageState::new(weak.clone(), &config, window, cx);
 
         let mut subscriptions = Vec::new();
         let (info, info_subs) = InfoPageState::new(weak.clone(), window, cx);
@@ -865,40 +678,10 @@ impl AppView {
             nav_toggle,
             info,
             download,
+            convert,
             settings,
             status: SharedString::from("就绪"),
             whisper_service: Arc::new(WhisperService::new()),
-            convert_preset_select,
-            convert_speed_select,
-            convert_pix_fmt_select,
-            convert_audio_select,
-            convert_preset: 0,
-            convert_crf,
-            convert_audio_bitrate,
-            convert_output,
-            convert_output_kept: String::new(),
-            convert_source_mode: false,
-            convert_to_source,
-            convert_to_source_disabled,
-            convert_browse,
-            convert_browse_disabled,
-            convert_open,
-            convert_pick,
-            convert_start,
-            convert_start_disabled,
-            convert_pause,
-            convert_pause_disabled,
-            convert_abort,
-            convert_abort_disabled,
-            convert_table,
-            convert_sections: SectionScroll::default(),
-            convert_echo: SharedString::default(),
-            convert_echo_revision: 0,
-            convert_row_revision: 0,
-            convert_pending: 0,
-            convert_session: ConvertSession::default(),
-            convert_cancel: None,
-            convert_pause_signal: None,
             tool_generations: [0; 6],
             config_save_generation: 0,
             config_save_dirty: false,
@@ -914,11 +697,11 @@ impl AppView {
         if let Some(control) = &self.download.control {
             control.cancel();
         }
-        if let Some(cancel) = &self.convert_cancel {
+        if let Some(cancel) = &self.convert.cancel {
             cancel.store(true, Ordering::SeqCst);
         }
         // 转换线程在文件边界上检查 pause，先置位让它别开始下一个文件。
-        if let Some(pause) = &self.convert_pause_signal {
+        if let Some(pause) = &self.convert.pause_signal {
             pause.store(true, Ordering::SeqCst);
         }
         crate::logger::info("窗口关闭：已通知后台任务停止");
@@ -1363,7 +1146,7 @@ impl AppView {
         // 其它页报分析结果数。
         let count = match self.page {
             Page::Download => self.download.table.read(cx).delegate().rows().len(),
-            Page::Convert => self.convert_table.read(cx).delegate().len(),
+            Page::Convert => self.convert.table.read(cx).delegate().len(),
             _ => self.info.table.read(cx).delegate().len(),
         };
         div()
@@ -1409,7 +1192,13 @@ impl Render for AppView {
                 window,
                 cx,
             ),
-            Page::Convert => self.convert_page(window, cx),
+            Page::Convert => crate::pages::convert::convert_page(
+                &mut self.convert,
+                self.palette,
+                self.mode,
+                collapsed,
+                cx,
+            ),
         };
 
         v_flex()

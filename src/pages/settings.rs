@@ -626,14 +626,14 @@ impl AppView {
         let previous_default = self.config.convert_dir().display().to_string();
         self.config.convert_dir = stored;
         let new_default = self.config.convert_dir().display().to_string();
-        let current = field_text(&self.convert_output, cx).trim().to_string();
-        let follow = !self.convert_session.running()
-            && !self.convert_source_mode
+        let current = field_text(&self.convert.output, cx).trim().to_string();
+        let follow = !self.convert.session.running()
+            && !self.convert.source_mode
             && (current.is_empty() || current == previous_default);
         if follow {
             cx.spawn(async move |this, cx| {
                 this.update_in(cx, |this, window, cx| {
-                    let input = field_input(&this.convert_output, cx);
+                    let input = field_input(&this.convert.output, cx);
                     input.update(cx, |state, cx| {
                         state.set_value(new_default.clone(), window, cx);
                     });
@@ -667,10 +667,10 @@ impl AppView {
                     this.config.convert_dir = Some(text.clone());
                     let input = field_input(&this.settings.convert_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    if !this.convert_session.running() && !this.convert_source_mode {
-                        let current = field_text(&this.convert_output, cx).trim().to_string();
+                    if !this.convert.session.running() && !this.convert.source_mode {
+                        let current = field_text(&this.convert.output, cx).trim().to_string();
                         if current.is_empty() || current == previous_default {
-                            let output = field_input(&this.convert_output, cx);
+                            let output = field_input(&this.convert.output, cx);
                             output.update(cx, |state, cx| {
                                 state.set_value(text.clone(), window, cx);
                             });

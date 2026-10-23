@@ -81,7 +81,7 @@
   - 做法：生产端发 `JobEvent { id, kind, phase, progress, detail, result }`，高频进度用 `watch` 合并，完成事件只发一次；UI 侧一个 await 循环，事件到达才更新。
   - 验收：空闲时没有定时器唤醒；取消 / 完成 / 失败三条路径都有状态机单测；旧任务事件按 id 丢弃。
 
-- [ ] **P1-2 抽页面状态：先设置，再信息、下载、转换**
+- [x] **P1-2 抽页面状态：先设置，再信息、下载、转换**
   - 现状：[AppView](src/app.rs#L515-L657) 近 100 个字段，四页控件实体、任务状态、配置、主题全混在一起；`pages/*.rs` 只是 `impl AppView` 的分文件。
   - 做法：阶段 A 搬设置页 (依赖最少)，B 信息页，C 下载页，D 转换页；每页持有自己的控件与局部状态，`AppView` 只留页面枚举、顶栏、状态栏、`Config`、`WhisperService`、`Palette`。
   - 验收：每页 render 接收 `&mut PageState`；`AppView` 字段降到 40 以下；页面状态可单独构造。
