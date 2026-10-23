@@ -74,7 +74,7 @@
   - 做法：读取失败 / 整体解析失败时写 `load_warnings` 并把坏文件改名留档 (如 `config.json.bak-<时间>`) 再谈保存。
   - 验收：手工截断 config.json 后启动，界面有提示、坏文件留档、默认配置不自动覆盖原件。
 
-- [ ] **P1-6 损坏记录留档失败时仍被抢救结果覆盖，未救回的部分永久丢失**
+- [x] **P1-6 损坏记录留档失败时仍被抢救结果覆盖，未救回的部分永久丢失**
   - 现状：`let backup = preserve_corrupt_records(path);` 之后无论 `backup` 是否为 `None` 都执行 `save_records(path, &records)` (src/download.rs:2469-2484)，注释却写「坏文件已经留档」。
   - 风险：改名失败 (文件被占用 / 权限) 时原始损坏文件被抢救出的子集直接覆盖，`salvage_records` 救不回的记录连同原件一起消失。
   - 做法：`backup == None` 时跳过写回 (或先复制一份再覆盖)。

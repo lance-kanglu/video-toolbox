@@ -2463,7 +2463,8 @@ fn unique_folder(root: &Path, name: &str) -> PathBuf {
 ///
 /// 记录是用户唯一能看见「下过什么」的地方，不能因为一处截断就整份丢掉：
 /// 先把坏文件改名成 `downloads.corrupt-<时间>.json`，再从原文里逐个扫出完整的
-/// 记录对象，救回来多少算多少，最后把抢救结果写回原路径，避免下次启动重复报错。
+/// 记录对象，救回来多少算多少。**只有留档成功才写回**：留档失败时原文件是用户
+/// 手里唯一的一份，不能被抢救出的子集覆盖。
 pub fn load_records(path: &Path) -> Vec<DownloadRecord> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -2479,24 +2480,52 @@ pub fn load_records(path: &Path) -> Vec<DownloadRecord> {
         Err(primary) => match serde_json::from_str::<Vec<DownloadRecord>>(&text) {
             Ok(records) => records,
             Err(_) => {
-                let backup = preserve_corrupt_records(path);
-                let records = salvage_records(&text);
-                match &backup {
-                    Some(backup) => crate::logger::error(format!(
-                        "下载记录解析失败：{primary}；原文件已留档为 {}，抢救出 {} 条记录",
-                        backup.display(),
-                        records.len()
-                    )),
-                    None => crate::logger::error(format!(
-                        "下载记录解析失败：{primary}；留档失败，抢救出 {} 条记录",
-                        records.len()
-                    )),
+                let recovery = recover_corrupt_records(path, &text, &primary);
+                if !recovery.written {
+                    crate::logger::error("下载记录保持原样：留档失败，抢救结果只保留在本次运行");
                 }
-                // 写回抢救结果：坏文件已经留档，原路径继续放一份可用的。
-                save_records(path, &records);
-                records
+                recovery.records
             }
         },
+    }
+}
+
+/// 一次损坏记录的抢救结果。
+struct CorruptRecovery {
+    records: Vec<DownloadRecord>,
+    /// 抢救结果是否真的写回了原路径；留档失败时为 `false`。
+    written: bool,
+}
+
+/// 留档 → 抢救 → 视情况写回。留档失败时跳过写回，原件保持不动。
+fn recover_corrupt_records(
+    path: &Path,
+    text: &str,
+    parse_error: &serde_json::Error,
+) -> CorruptRecovery {
+    let backup = preserve_corrupt_records(path);
+    let records = salvage_records(text);
+    match &backup {
+        Some(backup) => {
+            crate::logger::error(format!(
+                "下载记录解析失败：{parse_error}；原文件已留档为 {}，抢救出 {} 条记录",
+                backup.display(),
+                records.len()
+            ));
+            // 坏文件已经留档，原路径继续放一份可用的。
+            let written = save_records(path, &records);
+            CorruptRecovery { records, written }
+        }
+        None => {
+            crate::logger::error(format!(
+                "下载记录解析失败：{parse_error}；留档失败，未写回，抢救出 {} 条记录仍保留在内存里",
+                records.len()
+            ));
+            CorruptRecovery {
+                records,
+                written: false,
+            }
+        }
     }
 }
 
@@ -2637,7 +2666,9 @@ fn existing_records_version(path: &Path) -> Option<u32> {
 }
 
 /// 写回下载记录：先写同目录的临时文件，再原子替换，避免写一半留下坏 JSON。
-pub fn save_records(path: &Path, records: &[DownloadRecord]) {
+///
+/// 返回是否真的写成功：损坏记录的抢救流程要靠它决定「原件是否已被安全留档」。
+pub fn save_records(path: &Path, records: &[DownloadRecord]) -> bool {
     // 更高版本的记录文件保留它原来的版本号：降级写回会让新版本程序认不出
     // 自己写过什么，也会掩盖「未知字段已经丢了」这件事。
     let version = existing_records_version(path)
@@ -2648,26 +2679,28 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
             Ok(text) => text,
             Err(error) => {
                 crate::logger::error(format!("下载记录序列化失败：{error}"));
-                return;
+                return false;
             }
         };
     if let Some(parent) = path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
     {
         crate::logger::error(format!("无法创建目录 {}：{error}", parent.display()));
-        return;
+        return false;
     }
     // 临时文件与目标同目录，`rename` 才是同卷的原子替换。
     let temp = path.with_extension("json.tmp");
     if let Err(error) = std::fs::write(&temp, text) {
         crate::logger::error(format!("写入 {} 失败：{error}", temp.display()));
         let _ = std::fs::remove_file(&temp);
-        return;
+        return false;
     }
     if let Err(error) = std::fs::rename(&temp, path) {
         crate::logger::error(format!("替换下载记录 {} 失败：{error}", path.display()));
         let _ = std::fs::remove_file(&temp);
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -3566,6 +3599,53 @@ mod tests {
         );
         let records = super::load_records(&path);
         assert_eq!(records.len(), 2);
+        assert!(!dir.join("downloads.json.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 留档失败时不能写回：原文件是用户唯一的一份，抢救结果只留在内存里。
+    #[test]
+    #[cfg(windows)]
+    fn a_locked_corrupt_records_file_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-locked-records-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let mut first = super::DownloadRecord::new("https://example.com/1");
+        first.title = "第一条".to_string();
+        // 第二条只写了个开头：整份解析失败，第一条可以抢救出来。
+        let text = format!("[{},{{\"id\":2", serde_json::to_string(&first).unwrap());
+        std::fs::write(&path, &text).unwrap();
+        let parse_error = match serde_json::from_str::<super::RecordsFile>(&text) {
+            Ok(_) => panic!("这份文本不该解析成功"),
+            Err(error) => error,
+        };
+
+        // 只共享读、不共享删除：留档改名与写回替换都会失败。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&path)
+            .unwrap();
+        let recovery = super::recover_corrupt_records(&path, &text, &parse_error);
+        drop(lock);
+
+        assert_eq!(recovery.records.len(), 1, "第一条应当被抢救出来");
+        assert!(!recovery.written, "留档失败时不能再写回原路径");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "原件必须一字未改"
+        );
         assert!(!dir.join("downloads.json.tmp").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
