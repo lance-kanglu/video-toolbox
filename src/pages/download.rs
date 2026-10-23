@@ -3,22 +3,25 @@
 //! 「执行操作 / 画质」下拉菜单是逐实例组件，宽度在渲染前按窗口三等分同步进去。
 //! 导航、右栏滚动容器与每一节的骨架都与设置页共用 `pages` 里的同一套构件。
 
-use crate::app::{AppView, field_input, field_text};
+use crate::app::{AppView, cleanable_text_field, field_input, field_text, text_field};
+use crate::config::Config;
 use crate::download::{
     self, DownloadAction, DownloadQuality, DownloadRecord, JobControl, JobOutcome, JobRequest,
-    JobState, JobTask, Phase, PollAction,
+    JobSession, JobState, JobTask, Phase, PollAction,
 };
 use crate::pages::{
-    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
+    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
+    page_nav, section,
 };
 use crate::session::ProgressSignal;
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSelect, ThemeProgress};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -270,237 +273,364 @@ impl TableDelegate for DownloadsTable {
     }
 }
 
-impl AppView {
-    pub(crate) fn download_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let palette = self.palette;
-        // 任务收尾期间 (`download_session` 还占着) 也不让改选项，避免看起来像能起新任务。
-        let busy = self.download_session.active().is_some();
-        // 顶栏的折叠开关收起左侧导航时，右栏按整宽分配等分控件。
-        let collapsed = self.nav_collapsed(cx);
-        // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
-        let column_width = equal_column_width(window, !collapsed, 3, 8.);
-        for select in [&self.download_action, &self.download_quality] {
-            select.update(cx, |select, cx| {
-                select.set_width(column_width, cx);
-                select.set_disabled(busy, cx);
-            });
-        }
+/// 下载页自己的控件、任务状态与滚动位置。
+pub(crate) struct DownloadPageState {
+    pub(crate) url: Entity<DoubleBorderInput>,
+    pub(crate) cookies: Entity<DoubleBorderInput>,
+    pub(crate) cookies_browse: Entity<GradientButton>,
+    pub(crate) paste: Entity<GradientButton>,
+    pub(crate) action: Entity<GradientSelect>,
+    pub(crate) quality: Entity<GradientSelect>,
+    pub(crate) start: Entity<GradientButton>,
+    pub(crate) start_disabled: Entity<GradientButton>,
+    pub(crate) reset: Entity<GradientButton>,
+    pub(crate) terminate: Entity<GradientButton>,
+    pub(crate) terminate_disabled: Entity<GradientButton>,
+    pub(crate) table: Entity<TableState<DownloadsTable>>,
+    pub(crate) sections: SectionScroll,
+    pub(crate) phase: Phase,
+    pub(crate) progress: Entity<ThemeProgress>,
+    pub(crate) progress_visible: bool,
+    pub(crate) session: JobSession,
+    pub(crate) control: Option<Arc<JobControl>>,
+    pub(crate) task: &'static str,
+    pub(crate) detail: SharedString,
+    pub(crate) summary: SharedString,
+}
 
-        let mut page = h_flex().size_full();
-        if !collapsed {
-            page = page.child(page_nav(
-                &NAV,
-                self.download_sections.selected,
-                palette,
-                self.mode.is_dark(),
-                cx,
-                |this, index, cx| this.download_sections.select(index, cx),
-            ));
+impl DownloadPageState {
+    pub(crate) fn new(
+        view: WeakEntity<AppView>,
+        config: &Config,
+        window: &mut Window,
+        cx: &mut Context<AppView>,
+    ) -> Self {
+        let width = equal_column_width(window, true, 3, 8.);
+        let action = cx.new(|_| {
+            GradientSelect::new(width, DownloadAction::LABELS)
+                .selected(DownloadAction::DEFAULT_INDEX)
+        });
+        let quality = cx.new(|_| GradientSelect::new(width, DownloadQuality::LABELS).selected(0));
+        let url = cleanable_text_field(cx, window, "", "例如 https://www.bilibili.com/video/BV...");
+        let cookies = text_field(cx, window, "", "可留空", false);
+        let cookies_browse = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.browse_cookies(cx)).ok();
+                    })
+            })
+        };
+        let paste = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("粘贴")
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.paste_link(window, cx)).ok();
+                    })
+            })
+        };
+        let start = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .primary()
+                    .label("开始")
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.start_download(window, cx))
+                            .ok();
+                    })
+            })
+        };
+        let start_disabled =
+            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
+        let reset = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("重置")
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.reset_download_form(window, cx))
+                            .ok();
+                    })
+            })
+        };
+        let terminate = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("终止")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.terminate_download(cx)).ok();
+                    })
+            })
+        };
+        let terminate_disabled = cx.new(|_| GradientButton::new().label("终止").disabled(true));
+        let progress = cx.new(|_| ThemeProgress::new());
+        let table = cx.new(|cx| {
+            TableState::new(DownloadsTable::new(view), window, cx)
+                .row_selectable(true)
+                .col_selectable(false)
+                .sortable(true)
+                .col_resizable(true)
+                .col_movable(false)
+        });
+        table.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .set_rows(download::load_records(&config.downloads_index()));
+            table.refresh(cx);
+        });
+        Self {
+            url,
+            cookies,
+            cookies_browse,
+            paste,
+            action,
+            quality,
+            start,
+            start_disabled,
+            reset,
+            terminate,
+            terminate_disabled,
+            table,
+            sections: SectionScroll::default(),
+            phase: Phase::Idle,
+            progress,
+            progress_visible: false,
+            session: JobSession::default(),
+            control: None,
+            task: "",
+            detail: SharedString::default(),
+            summary: SharedString::default(),
         }
-        page.child(page_body(
-            "download-page",
-            &self.download_sections,
-            [
-                self.form_section(palette, column_width),
-                self.summary_section(palette, cx),
-                self.manage_section(palette),
-            ],
-        ))
-        .into_any_element()
+    }
+}
+
+pub(crate) fn download_page(
+    state: &mut DownloadPageState,
+    palette: Palette,
+    mode: ThemeMode,
+    collapsed: bool,
+    window: &Window,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    // 任务收尾期间 (`session` 还占着) 也不让改选项，避免看起来像能起新任务。
+    let busy = state.session.active().is_some();
+    // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
+    let column_width = equal_column_width(window, !collapsed, 3, 8.);
+    for select in [&state.action, &state.quality] {
+        select.update(cx, |select, cx| {
+            select.set_width(column_width, cx);
+            select.set_disabled(busy, cx);
+        });
     }
 
-    /// 第一节：链接、cookies、执行操作、按钮与进度条。
-    fn form_section(&self, palette: Palette, column_width: Pixels) -> AnyElement {
-        // 任务收尾期间 (`download_session` 还占着) 也不能再起一个：终止后旧线程可能仍在
-        // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
-        // 收尾期间先收掉。
-        let start = if self.download_session.active().is_some() {
-            self.download_start_disabled.clone()
-        } else {
-            self.download_start.clone()
-        };
-        let terminate = if self.download_progress_visible {
-            self.download_terminate.clone()
-        } else {
-            self.download_terminate_disabled.clone()
-        };
-        section(
-            "下载视频",
-            "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
+    let mut page = h_flex().size_full();
+    if !collapsed {
+        page = page.child(page_nav(
+            &NAV,
+            state.sections.selected,
             palette,
-        )
-        .child(
-            h_flex()
+            mode.is_dark(),
+            cx,
+            |this, index, cx| this.download.sections.select(index, cx),
+        ));
+    }
+    page.child(page_body(
+        "download-page",
+        &state.sections,
+        [
+            form_section(state, palette, column_width),
+            summary_section(state, palette, cx),
+            manage_section(state, palette),
+        ],
+    ))
+    .into_any_element()
+}
+
+/// 第一节：链接、cookies、执行操作、按钮与进度条。
+fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixels) -> AnyElement {
+    // 任务收尾期间 (`download_session` 还占着) 也不能再起一个：终止后旧线程可能仍在
+    // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
+    // 收尾期间先收掉。
+    let start = if state.session.active().is_some() {
+        state.start_disabled.clone()
+    } else {
+        state.start.clone()
+    };
+    let terminate = if state.progress_visible {
+        state.terminate.clone()
+    } else {
+        state.terminate_disabled.clone()
+    };
+    section(
+        "下载视频",
+        "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
+        palette,
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .items_end()
+            .gap(px(8.))
+            .mt(px(BLOCK_GAP_FIRST))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(4.))
+                    .child(div().text_sm().text_color(palette.text).child("视频链接"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(state.url.clone()))
+                            .child(state.paste.clone())
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
+            )
+            .child(field_column(
+                "cookies.txt 路径",
+                palette,
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).child(state.cookies.clone()))
+                    .child(state.cookies_browse.clone())
+                    .into_any_element(),
+            ))
+            .child(field_column("执行操作", palette, state.action.clone())),
+    )
+    .child(
+        h_flex().w_full().items_end().mt(px(BLOCK_GAP)).child(
+            div()
+                .w(column_width)
+                .child(field_column("画质", palette, state.quality.clone())),
+        ),
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .mt(px(BLOCK_GAP))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(start)
+                    .child(state.reset.clone()),
+            )
+            .child(terminate),
+    )
+    // 进度条只在任务运行期间挂上：用 when 而不是零高度的空 div 占位，否则那个
+    // 空 div 也会吃走一节内部的 6px 间距，把「总结预览」顶上多撑出一道留白。
+    .when(state.progress_visible, |this| {
+        this.child(
+            div()
                 .w_full()
-                .items_end()
-                .gap(px(8.))
-                .mt(px(BLOCK_GAP_FIRST))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(4.))
-                        .child(div().text_sm().text_color(palette.text).child("视频链接"))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .child(self.download_url.clone()),
-                                )
-                                .child(self.download_paste.clone())
-                                .into_any_element(),
-                        )
-                        .into_any_element(),
-                )
-                .child(field_column(
-                    "cookies.txt 路径",
-                    palette,
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.download_cookies.clone()),
-                        )
-                        .child(self.download_cookies_browse.clone())
-                        .into_any_element(),
-                ))
-                .child(field_column(
-                    "执行操作",
-                    palette,
-                    self.download_action.clone(),
-                )),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .items_end()
                 .mt(px(BLOCK_GAP))
-                .child(
-                    div()
-                        .w(column_width)
-                        .child(field_column("画质", palette, self.download_quality.clone())),
-                ),
+                .child(state.progress.clone()),
         )
-        .child(
-            h_flex()
-                .w_full()
+    })
+    .into_any_element()
+}
+
+/// 第二节：总结预览。
+fn summary_section(
+    state: &DownloadPageState,
+    palette: Palette,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    section(
+        "总结预览",
+        "当前视频/音频下载完毕后，若选择了总结，可在下方预览",
+        palette,
+    )
+    .child(summary_preview(state, palette, cx))
+    .into_any_element()
+}
+
+/// 第三节：下载管理表格。
+fn manage_section(state: &DownloadPageState, palette: Palette) -> AnyElement {
+    section(
+        "下载管理",
+        "已下载的记录可以在下面进行管理，右击执行更多操作",
+        palette,
+    )
+    .child(
+        div()
+            .w_full()
+            .h(px(TABLE_HEIGHT))
+            .mt(px(BLOCK_GAP_FIRST))
+            .child(DataTable::new(&state.table).stripe(true).bordered(true)),
+    )
+    .into_any_element()
+}
+
+/// 总结预览：高度随内容长高，最矮与空态一致。
+fn summary_preview(
+    state: &DownloadPageState,
+    palette: Palette,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let markdown = summary_body(&state.summary);
+    let empty = markdown.is_empty();
+    div()
+        .w_full()
+        .min_h(px(SUMMARY_MIN_HEIGHT))
+        .mt(px(BLOCK_GAP_FIRST))
+        .rounded(palette.radius)
+        .border_1()
+        .border_color(palette.border)
+        .overflow_hidden()
+        .when(empty, |this| {
+            // 空态与数据表格的口径一致：居中的大号图标，颜色压到六成。
+            this.h(px(SUMMARY_MIN_HEIGHT))
+                .flex()
                 .items_center()
-                .justify_between()
-                .mt(px(BLOCK_GAP))
+                .justify_center()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(start)
-                        .child(self.download_reset.clone()),
+                    Icon::new(IconName::FileText)
+                        .size_12()
+                        .text_color(palette.muted.opacity(0.6)),
                 )
-                .child(terminate),
-        )
-        // 进度条只在任务运行期间挂上：用 when 而不是零高度的空 div 占位，否则那个
-        // 空 div 也会吃走一节内部的 6px 间距，把「总结预览」顶上多撑出一道留白。
-        .when(self.download_progress_visible, |this| {
+        })
+        .when(!empty, |this| {
+            // 有内容时才挂右键菜单：空态没有可重置的东西。
+            let view = cx.entity().downgrade();
             this.child(
                 div()
+                    .id("summary-preview")
                     .w_full()
-                    .mt(px(BLOCK_GAP))
-                    .child(self.download_progress.clone()),
+                    .context_menu(move |menu, _, _| {
+                        // 菜单每次重绘都重建，闭包要能反复调用，所以在这里再克隆一次。
+                        let view = view.clone();
+                        menu.item(PopupMenuItem::new("重置预览").on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| this.reset_summary_preview(cx))
+                                .ok();
+                        }))
+                    })
+                    .child(summary_text_view(markdown, cx)),
             )
         })
         .into_any_element()
-    }
+}
 
-    /// 第二节：总结预览。
-    fn summary_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            "总结预览",
-            "当前视频/音频下载完毕后，若选择了总结，可在下方预览",
-            palette,
-        )
-        .child(self.summary_preview(palette, cx))
-        .into_any_element()
-    }
-
-    /// 第三节：下载管理表格。
-    fn manage_section(&self, palette: Palette) -> AnyElement {
-        section(
-            "下载管理",
-            "已下载的记录可以在下面进行管理，右击执行更多操作",
-            palette,
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(TABLE_HEIGHT))
-                .mt(px(BLOCK_GAP_FIRST))
-                .child(
-                    DataTable::new(&self.download_table)
-                        .stripe(true)
-                        .bordered(true),
-                ),
-        )
-        .into_any_element()
-    }
-
-    /// 总结预览：高度随内容长高，最矮与空态一致。
-    fn summary_preview(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let markdown = summary_body(&self.download_summary);
-        let empty = markdown.is_empty();
-        div()
-            .w_full()
-            .min_h(px(SUMMARY_MIN_HEIGHT))
-            .mt(px(BLOCK_GAP_FIRST))
-            .rounded(palette.radius)
-            .border_1()
-            .border_color(palette.border)
-            .overflow_hidden()
-            .when(empty, |this| {
-                // 空态与数据表格的口径一致：居中的大号图标，颜色压到六成。
-                this.h(px(SUMMARY_MIN_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::FileText)
-                            .size_12()
-                            .text_color(palette.muted.opacity(0.6)),
-                    )
-            })
-            .when(!empty, |this| {
-                // 有内容时才挂右键菜单：空态没有可重置的东西。
-                let view = cx.entity().downgrade();
-                this.child(
-                    div()
-                        .id("summary-preview")
-                        .w_full()
-                        .context_menu(move |menu, _, _| {
-                            // 菜单每次重绘都重建，闭包要能反复调用，所以在这里再克隆一次。
-                            let view = view.clone();
-                            menu.item(PopupMenuItem::new("重置预览").on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| this.reset_summary_preview(cx))
-                                    .ok();
-                            }))
-                        })
-                        .child(summary_text_view(markdown, cx)),
-                )
-            })
-            .into_any_element()
-    }
-
+impl AppView {
     /// 「重置预览」：把预览区恢复成空态，磁盘上的 `summary.md` 不动。
     pub(crate) fn reset_summary_preview(&mut self, cx: &mut Context<Self>) {
-        if self.download_summary.is_empty() {
+        if self.download.summary.is_empty() {
             return;
         }
-        self.download_summary = SharedString::default();
+        self.download.summary = SharedString::default();
         self.set_status("已重置总结预览", cx);
     }
 
@@ -509,10 +639,10 @@ impl AppView {
     /// 终止之后旧线程可能还在收尾 (转写或总结不可中断)，必须等它把结果交回来，
     /// 否则新任务会和它抢同一个 Whisper 服务，旧任务的记录也会丢。
     fn idle_for_new_job(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.download_session.active().is_none() {
+        if self.download.session.active().is_none() {
             return true;
         }
-        let message = if self.download_session.cancel_requested() {
+        let message = if self.download.session.cancel_requested() {
             "正在终止上一个任务，请等它收尾后再开始"
         } else {
             "已有任务在进行中，请等待完成或点「终止」"
@@ -532,7 +662,7 @@ impl AppView {
             return;
         };
 
-        let input = field_input(&self.download_url, cx);
+        let input = field_input(&self.download.url, cx);
         input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -545,13 +675,13 @@ impl AppView {
             return;
         }
 
-        let url = field_text(&self.download_url, cx).trim().to_string();
+        let url = field_text(&self.download.url, cx).trim().to_string();
         if url.is_empty() {
             self.set_status("请先填写视频链接", cx);
             return;
         }
 
-        let cookies_text = field_text(&self.download_cookies, cx).trim().to_string();
+        let cookies_text = field_text(&self.download.cookies, cx).trim().to_string();
         let cookies = if cookies_text.is_empty() {
             None
         } else {
@@ -564,13 +694,14 @@ impl AppView {
         };
 
         let action = DownloadAction::from_index(
-            self.download_action
+            self.download
+                .action
                 .read(cx)
                 .selected_index()
                 .unwrap_or(DownloadAction::DEFAULT_INDEX),
         );
         let quality = DownloadQuality::from_index(
-            self.download_quality.read(cx).selected_index().unwrap_or(0),
+            self.download.quality.read(cx).selected_index().unwrap_or(0),
         );
 
         self.start_job(
@@ -636,13 +767,13 @@ impl AppView {
         let control = Arc::new(JobControl::new());
 
         // 任务号自增：旧任务即使还在收尾，它的轮询也会因为对不上号而退出。
-        let job_id = self.download_session.start();
-        self.download_control = Some(control.clone());
-        self.download_progress_visible = true;
-        self.download_phase = Phase::Preparing;
-        self.download_task = label;
-        self.download_detail = SharedString::default();
-        self.download_progress.update(cx, |bar, cx| {
+        let job_id = self.download.session.start();
+        self.download.control = Some(control.clone());
+        self.download.progress_visible = true;
+        self.download.phase = Phase::Preparing;
+        self.download.task = label;
+        self.download.detail = SharedString::default();
+        self.download.progress.update(cx, |bar, cx| {
             bar.set_value(0., cx);
             bar.set_loading(false, cx);
         });
@@ -694,7 +825,7 @@ impl AppView {
         result: Option<JobOutcome>,
         cx: &mut Context<Self>,
     ) -> bool {
-        match self.download_session.poll(job_id, result) {
+        match self.download.session.poll(job_id, result) {
             // 已被新任务取代：这一轮之后不再更新界面。
             PollAction::Ignore => return false,
             // 点了「终止」：阶段与进度都不再采纳，但必须继续轮询到 result 出现。
@@ -711,13 +842,13 @@ impl AppView {
             PollAction::Continue => {}
         }
 
-        self.download_phase = phase;
-        self.download_progress.update(cx, |bar, cx| {
+        self.download.phase = phase;
+        self.download.progress.update(cx, |bar, cx| {
             bar.set_value(progress, cx);
             bar.set_loading(phase.is_indeterminate() || indeterminate, cx);
         });
-        if self.download_detail.as_ref() != detail {
-            self.download_detail = detail.clone().into();
+        if self.download.detail.as_ref() != detail {
+            self.download.detail = detail.clone().into();
             if !detail.is_empty() && phase.is_busy() {
                 self.status = detail.into();
             }
@@ -729,7 +860,7 @@ impl AppView {
     /// 收下任务产出：记录、总结预览、状态栏文案。
     fn absorb_outcome(&mut self, outcome: JobOutcome, cx: &mut Context<Self>) {
         if let Some(record) = outcome.record {
-            self.download_table.update(cx, |table, cx| {
+            self.download.table.update(cx, |table, cx| {
                 table.delegate_mut().upsert(record);
                 table.refresh(cx);
                 cx.notify();
@@ -737,13 +868,13 @@ impl AppView {
             self.save_downloads(cx);
         }
         if let Some(summary) = outcome.summary {
-            self.download_summary = summary.into();
+            self.download.summary = summary.into();
         }
 
         if outcome.cancelled {
             return;
         }
-        let label = self.download_task;
+        let label = self.download.task;
         match outcome.error {
             Some(error) => self.status = format!("{label}失败：{error}").into(),
             None => self.status = format!("{label}完成").into(),
@@ -752,11 +883,11 @@ impl AppView {
 
     /// 收尾：进度条消失、任务号清空。
     fn finish_job(&mut self, cx: &mut Context<Self>) {
-        self.download_session.finish();
-        self.download_control = None;
-        self.download_progress_visible = false;
-        self.download_phase = Phase::Idle;
-        self.download_progress.update(cx, |bar, cx| {
+        self.download.session.finish();
+        self.download.control = None;
+        self.download.progress_visible = false;
+        self.download.phase = Phase::Idle;
+        self.download.progress.update(cx, |bar, cx| {
             bar.set_loading(false, cx);
             bar.set_value(0., cx);
         });
@@ -768,33 +899,34 @@ impl AppView {
     /// 这里不清会话：轮询还要靠它把任务收尾，等 result 到了
     /// `apply_job_progress` 才会调 `finish_job`。
     pub(crate) fn terminate_download(&mut self, cx: &mut Context<Self>) {
-        if self.download_session.active().is_none() {
+        if self.download.session.active().is_none() {
             self.set_status("当前没有正在进行的任务", cx);
             return;
         }
-        if !self.download_session.request_cancel() {
+        if !self.download.session.request_cancel() {
             self.set_status("正在终止当前任务，请稍候", cx);
             return;
         }
-        if let Some(control) = &self.download_control {
+        if let Some(control) = &self.download.control {
             control.cancel();
         }
-        self.download_progress_visible = false;
-        self.download_phase = Phase::Idle;
-        self.download_detail = SharedString::default();
+        self.download.progress_visible = false;
+        self.download.phase = Phase::Idle;
+        self.download.detail = SharedString::default();
         self.set_status("正在终止当前任务…", cx);
     }
 
     /// 重置：两个输入框清空，执行操作回到默认项。
     pub(crate) fn reset_download_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = field_input(&self.download_url, cx);
+        let url = field_input(&self.download.url, cx);
         url.update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        let cookies = field_input(&self.download_cookies, cx);
+        let cookies = field_input(&self.download.cookies, cx);
         cookies.update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        self.download_action.update(cx, |select, cx| {
+        self.download.action.update(cx, |select, cx| {
             select.set_selected(DownloadAction::DEFAULT_INDEX, cx);
         });
-        self.download_quality
+        self.download
+            .quality
             .update(cx, |select, cx| select.set_selected(0, cx));
         self.set_status("已重置下载表单", cx);
     }
@@ -814,7 +946,7 @@ impl AppView {
             {
                 let text = path.display().to_string();
                 this.update_in(cx, |this, window, cx| {
-                    let input = field_input(&this.download_cookies, cx);
+                    let input = field_input(&this.download.cookies, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
                     this.set_status(format!("cookies.txt 已设为 {text}"), cx);
                 })
@@ -827,7 +959,8 @@ impl AppView {
     /// 把已存在的总结文件读出来渲染到预览区。
     pub(crate) fn preview_summary(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let path = self
-            .download_table
+            .download
+            .table
             .read(cx)
             .delegate()
             .rows()
@@ -838,8 +971,8 @@ impl AppView {
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
-                self.download_summary = text.into();
-                self.download_sections.select(1, cx);
+                self.download.summary = text.into();
+                self.download.sections.select(1, cx);
                 self.set_status(format!("已载入 {}", path.display()), cx);
             }
             Err(error) => self.set_status(format!("读取总结失败：{error}"), cx),
@@ -893,7 +1026,8 @@ impl AppView {
     }
 
     fn record_at(&self, row_ix: usize, cx: &App) -> Option<DownloadRecord> {
-        self.download_table
+        self.download
+            .table
             .read(cx)
             .delegate()
             .rows()
@@ -903,7 +1037,7 @@ impl AppView {
 
     /// 只删除记录，磁盘上的文件原样保留。
     pub(crate) fn remove_download(&mut self, row_ix: usize, cx: &mut Context<Self>) {
-        let removed = self.download_table.update(cx, |table, cx| {
+        let removed = self.download.table.update(cx, |table, cx| {
             let removed = table.delegate_mut().remove(row_ix);
             table.refresh(cx);
             cx.notify();
@@ -916,7 +1050,7 @@ impl AppView {
     }
 
     fn save_downloads(&self, cx: &App) {
-        let records = self.download_table.read(cx).delegate().rows().to_vec();
+        let records = self.download.table.read(cx).delegate().rows().to_vec();
         download::save_records(&self.config.downloads_index(), &records);
     }
 }

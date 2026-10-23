@@ -5,11 +5,10 @@
 
 use crate::config::Config;
 use crate::convert::{self, ConvertSession};
-use crate::download::{self, DownloadAction, DownloadQuality, JobControl, JobSession, Phase};
 use crate::icon_toggle::{IconToggle, startup_pinned};
 use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
-use crate::pages::download::DownloadsTable;
+use crate::pages::download::DownloadPageState;
 use crate::pages::info::InfoPageState;
 use crate::pages::settings::SettingsPageState;
 use crate::platform::TitlebarAppearance;
@@ -25,7 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{
     ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientSegmented,
-    GradientSelect, TextNudge, ThemeProgress,
+    GradientSelect, TextNudge,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -537,38 +536,8 @@ pub(crate) struct AppView {
     /// 设置页自己的控件与局部状态。
     pub(crate) settings: SettingsPageState,
 
-    // —— 下载页 ——
-    pub(crate) download_url: Entity<DoubleBorderInput>,
-    pub(crate) download_cookies: Entity<DoubleBorderInput>,
-    pub(crate) download_cookies_browse: Entity<GradientButton>,
-    /// 视频链接输入框后面的「粘贴」按钮。
-    pub(crate) download_paste: Entity<GradientButton>,
-    /// 下载页的两个下拉菜单：状态在组件自己身上，选中项直接从实体读。
-    pub(crate) download_action: Entity<GradientSelect>,
-    pub(crate) download_quality: Entity<GradientSelect>,
-    pub(crate) download_start: Entity<GradientButton>,
-    /// 任务进行中替换用的禁用版「开始」。
-    pub(crate) download_start_disabled: Entity<GradientButton>,
-    pub(crate) download_reset: Entity<GradientButton>,
-    pub(crate) download_terminate: Entity<GradientButton>,
-    /// 没有任务时替换用的禁用版「终止」。
-    pub(crate) download_terminate_disabled: Entity<GradientButton>,
-    pub(crate) download_table: Entity<TableState<DownloadsTable>>,
-    /// 下载页右栏的滚动位置与当前选中节：窗口最小 600 × 400 时几节内容会超出高度。
-    pub(crate) download_sections: SectionScroll,
-    pub(crate) download_phase: Phase,
-    /// 主题色进度条只在任务运行期间挂在页面上。
-    pub(crate) download_progress: Entity<ThemeProgress>,
-    pub(crate) download_progress_visible: bool,
-    /// 当前下载会话：任务号、终止标记与「结果只收一次」都由它管。
-    pub(crate) download_session: JobSession,
-    pub(crate) download_control: Option<Arc<JobControl>>,
-    /// 当前任务的短名：下载 / 转写 / 总结，用来拼状态栏文案。
-    pub(crate) download_task: &'static str,
-    /// 当前阶段的说明文字，只用于状态栏，进度条本身不带标签。
-    pub(crate) download_detail: SharedString,
-    pub(crate) download_summary: SharedString,
-    /// 本进程启动的 Whisper 服务；窗口关闭时随实体一起 kill。
+    /// 下载页自己的控件与任务状态。
+    pub(crate) download: DownloadPageState,
     pub(crate) whisper_service: Arc<WhisperService>,
 
     // —— 转换页 ——
@@ -716,91 +685,8 @@ impl AppView {
         };
 
         // 下拉菜单的宽度按当前窗口三等分；页面每次渲染还会按实际宽度再同步一次。
-        let download_width = crate::pages::equal_column_width(window, true, 3, 8.);
         let three_column_width = crate::pages::equal_column_width(window, true, 3, 12.);
-
-        // —— 下载页 ——
-        let download_action = cx.new(|_| {
-            GradientSelect::new(download_width, DownloadAction::LABELS)
-                .selected(DownloadAction::DEFAULT_INDEX)
-        });
-        let download_quality =
-            cx.new(|_| GradientSelect::new(download_width, DownloadQuality::LABELS).selected(0));
-        let download_url =
-            cleanable_text_field(cx, window, "", "例如 https://www.bilibili.com/video/BV...");
-        let download_cookies = text_field(cx, window, "", "可留空", false);
-        let download_cookies_browse = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("浏览")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.browse_cookies(cx)).ok();
-                    })
-            })
-        };
-        let download_paste = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("粘贴")
-                    .on_click(move |_, window, cx| {
-                        weak.update(cx, |this, cx| this.paste_link(window, cx)).ok();
-                    })
-            })
-        };
-        let download_start = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .primary()
-                    .label("开始")
-                    .on_click(move |_, window, cx| {
-                        weak.update(cx, |this, cx| this.start_download(window, cx))
-                            .ok();
-                    })
-            })
-        };
-        let download_start_disabled =
-            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
-        let download_reset = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("重置")
-                    .on_click(move |_, window, cx| {
-                        weak.update(cx, |this, cx| this.reset_download_form(window, cx))
-                            .ok();
-                    })
-            })
-        };
-        let download_terminate = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("终止")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.terminate_download(cx)).ok();
-                    })
-            })
-        };
-        let download_terminate_disabled =
-            cx.new(|_| GradientButton::new().label("终止").disabled(true));
-        let download_progress = cx.new(|_| ThemeProgress::new());
-        let download_table = cx.new(|cx| {
-            TableState::new(DownloadsTable::new(weak.clone()), window, cx)
-                .row_selectable(true)
-                .col_selectable(false)
-                .sortable(true)
-                .col_resizable(true)
-                .col_movable(false)
-        });
-        download_table.update(cx, |table, cx| {
-            table
-                .delegate_mut()
-                .set_rows(download::load_records(&config.downloads_index()));
-            table.refresh(cx);
-        });
+        let download = DownloadPageState::new(weak.clone(), &config, window, cx);
 
         // —— 转换页 ——
         let first_preset = convert::preset(0);
@@ -978,29 +864,9 @@ impl AppView {
             pin,
             nav_toggle,
             info,
+            download,
             settings,
             status: SharedString::from("就绪"),
-            download_url,
-            download_cookies,
-            download_cookies_browse,
-            download_paste,
-            download_action,
-            download_quality,
-            download_start,
-            download_start_disabled,
-            download_reset,
-            download_terminate,
-            download_terminate_disabled,
-            download_table,
-            download_sections: SectionScroll::default(),
-            download_phase: Phase::Idle,
-            download_progress,
-            download_progress_visible: false,
-            download_session: JobSession::default(),
-            download_control: None,
-            download_task: "",
-            download_detail: SharedString::default(),
-            download_summary: SharedString::default(),
             whisper_service: Arc::new(WhisperService::new()),
             convert_preset_select,
             convert_speed_select,
@@ -1045,7 +911,7 @@ impl AppView {
 
     /// 窗口关闭：通知正在跑的任务收尾，别让 ffmpeg / Whisper 继续写盘。
     fn cancel_running_jobs(&mut self, cx: &mut Context<Self>) {
-        if let Some(control) = &self.download_control {
+        if let Some(control) = &self.download.control {
             control.cancel();
         }
         if let Some(cancel) = &self.convert_cancel {
@@ -1496,7 +1362,7 @@ impl AppView {
         // 状态栏的条数跟着当前页走：下载页报记录数，转换页报待转换文件数，
         // 其它页报分析结果数。
         let count = match self.page {
-            Page::Download => self.download_table.read(cx).delegate().rows().len(),
+            Page::Download => self.download.table.read(cx).delegate().rows().len(),
             Page::Convert => self.convert_table.read(cx).delegate().len(),
             _ => self.info.table.read(cx).delegate().len(),
         };
@@ -1535,7 +1401,14 @@ impl Render for AppView {
             Page::Settings => self
                 .settings
                 .render(self.palette, self.mode, collapsed, window, cx),
-            Page::Download => self.download_page(window, cx),
+            Page::Download => crate::pages::download::download_page(
+                &mut self.download,
+                self.palette,
+                self.mode,
+                collapsed,
+                window,
+                cx,
+            ),
             Page::Convert => self.convert_page(window, cx),
         };
 
