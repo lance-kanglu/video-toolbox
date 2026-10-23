@@ -201,7 +201,7 @@
   - 迁出：内部设计与踩坑档案 -> `docs/internals.md`；完整历史 -> `CHANGELOG.md`；新增 `AGENTS.md` (构建、`check.ps1`、截图核对、下载双轨、版本 bump)。
   - 验收：README 小于 20 KB；AGENTS 能让新 agent 直接开工；链接无死链。
 
-- [ ] **P2-10 版本号单一来源校验**
+- [x] **P2-10 版本号单一来源校验**
   - 现状：`Cargo.toml` 是唯一来源，但 README 的「当前版本」靠人工同步。
   - 做法：`check.ps1` 比对 `Cargo.toml` 的 version 与 README「当前版本」；不一致直接失败。
   - 验收：只改 `Cargo.toml` 不改 README 时 check 失败。

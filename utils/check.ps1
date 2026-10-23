@@ -34,7 +34,7 @@ if ($Cargo.Count -eq 0) {
 $Failed = $false
 
 Write-Host ''
-Write-Host '==> 1/3 格式检查 (cargo fmt --all -- --check)'
+Write-Host '==> 1/4 格式检查 (cargo fmt --all -- --check)'
 & cargo fmt --all -- --check
 if ($LASTEXITCODE -ne 0) {
     Write-Host "格式检查未通过 (退出码 $LASTEXITCODE)。可先运行 cargo fmt --all 自动格式化。"
@@ -42,7 +42,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host ''
-Write-Host '==> 2/3 Clippy (cargo clippy --all-targets -- -D warnings)'
+Write-Host '==> 2/4 Clippy (cargo clippy --all-targets -- -D warnings)'
 & cargo clippy --all-targets -- -D warnings
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Clippy 未通过 (退出码 $LASTEXITCODE)。"
@@ -50,11 +50,33 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host ''
-Write-Host '==> 3/3 测试 (cargo test)'
+Write-Host '==> 3/4 测试 (cargo test)'
 & cargo test
 if ($LASTEXITCODE -ne 0) {
     Write-Host "测试未通过 (退出码 $LASTEXITCODE)。"
     $Failed = $true
+}
+
+Write-Host ''
+Write-Host '==> 4/4 文档版本 (Cargo.toml 与 README 当前版本)'
+$CargoVersion = $null
+$VersionMatch = Select-String -LiteralPath 'Cargo.toml' -Pattern '(?m)^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if ($null -ne $VersionMatch) { $CargoVersion = $VersionMatch.Matches[0].Groups[1].Value }
+$ReadmeVersion = $null
+$ReadmeMatch = Select-String -LiteralPath 'README.md' -Pattern '当前版本：\*\*v([0-9.]+)\*\*' | Select-Object -First 1
+if ($null -ne $ReadmeMatch) { $ReadmeVersion = $ReadmeMatch.Matches[0].Groups[1].Value }
+if ([string]::IsNullOrEmpty($CargoVersion) -or [string]::IsNullOrEmpty($ReadmeVersion)) {
+    Write-Host '没能从 Cargo.toml 或 README.md 读到版本号。'
+    $Failed = $true
+} else {
+    # README 与 tag 一样省略版本号末位的 0：1.6.0 写作 v1.6。
+    $DisplayVersion = $CargoVersion -replace '(\.0)+$', ''
+    if ($DisplayVersion -ne $ReadmeVersion) {
+        Write-Host "版本不一致：Cargo.toml = $CargoVersion (README 应写 v$DisplayVersion)，README = v$ReadmeVersion。"
+        $Failed = $true
+    } else {
+        Write-Host "版本一致：v$DisplayVersion"
+    }
 }
 
 Write-Host ''

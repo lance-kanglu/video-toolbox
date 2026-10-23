@@ -47,13 +47,13 @@ cargo run
 
 ### 本地检查
 
-提交前跑一次三件套 (格式检查、Clippy、测试)，逐项打印并按退出码汇总：
+提交前跑一次四项检查 (格式检查、Clippy、测试、Cargo.toml 与 README 的版本一致性)，逐项打印并按退出码汇总：
 
 ```powershell
 pwsh -NoProfile -File .\utils\check.ps1
 ```
 
-三项都会跑完再汇总，任意一项失败就以非 0 退出。**不装 pre-push hook**，由开发者手动执行。
+四项都会跑完再汇总，任意一项失败就以非 0 退出。**不装 pre-push hook**，由开发者手动执行。
 
 ### 打包与安装
 
