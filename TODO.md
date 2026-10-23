@@ -22,7 +22,7 @@
   - 做法：终止时**不要**调 `finish()`，保持 `terminating` 走 `PollAction::WaitForResult`，等 result 抵达后由 `absorb_outcome` 收下 record 再收尾——这正是 `WaitForResult` (src/download.rs:371-374) 与 `absorb_outcome` 的 `outcome.cancelled` 分支 (src/pages/download.rs:988) 的本意。
   - 验收：在「正在总结」阶段点终止，下载管理里仍有该条记录，音视频文件与记录字段一致；`WaitForResult` 与 `absorb_outcome` 的 cancelled 分支在产品路径可达 (补一条假服务用例)。
 
-- [ ] **P0-2 失败清理会删掉「已完整下载、尚未入账」的产物**
+- [x] **P0-2 失败清理会删掉「已完整下载、尚未入账」的产物**
   - 现状：`record.audio = audio_path.clone()` 直到所有下载步骤结束之后才赋值 (src/download.rs:1013)，而合流在它之前 (src/download.rs:985-1002)；失败收尾按记录反推保留：`keep = [record.video, record.audio, transcript, summary]`，不在 keep 里的一律 `remove_file` (src/download.rs:2370-2401)。
   - 风险：① 合流失败时已下完的 `audio.*` 一并被删；② 合流格式任务里音频步骤失败或取消时，已下完的 `video_stream.*` 被删；用户只能整单重下，白烧带宽。P0-1 叠加后「记录与磁盘一致」这条自我承诺并不成立。
   - 做法：每完成一步立刻写 `record.*` (或给 `cleanup_partial_download` 一份「本次已完成产物」清单)，让清理边界与真实产物对齐。

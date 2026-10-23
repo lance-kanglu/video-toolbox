@@ -928,6 +928,9 @@ async fn download_with(
                     .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
                 let path = folder.join(format!("video.{}", format.download_info.ext.as_str()));
                 download_stream(&target, format, &path).await?;
+                // 合流文件自带音频，下完就是完整成品：立刻写进记录，后面抽音频失败 /
+                // 取消时 `cleanup_partial_download` 才不会把它当中间件删掉。
+                record.video = Some(path.clone());
                 muxed_video = Some(path);
             }
         }
@@ -971,6 +974,8 @@ async fn download_with(
             }
         }
     }
+    // 音频落到最终文件名就算完成：先入账，再去做可能失败的合流。
+    record.audio = audio_path.clone();
     check(control)?;
 
     if let Some(stream) = video_stream {
@@ -1000,17 +1005,18 @@ async fn download_with(
         if !action.wants_audio() {
             let _ = tokio::fs::remove_file(audio).await;
             audio_path = None;
+            record.audio = None;
         }
     } else if let Some(path) = muxed_video {
         // 合流文件自带音频，直接就是成品。
         record.video = Some(path);
-        if !action.wants_audio()
-            && let Some(audio) = audio_path.take()
-        {
-            let _ = tokio::fs::remove_file(&audio).await;
+        if !action.wants_audio() {
+            if let Some(audio) = audio_path.take() {
+                let _ = tokio::fs::remove_file(&audio).await;
+            }
+            record.audio = None;
         }
     }
-    record.audio = audio_path.clone();
     check(control)?;
 
     let mut transcript = None;
@@ -2365,8 +2371,10 @@ fn avoid_reserved_device_name(name: String) -> String {
 /// 下载失败或取消后的收尾：删掉新目录里没写进记录的文件，再删掉空目录。
 ///
 /// 目录由 [`unique_folder`] 新建，里面的文件只可能来自本次任务，所以可以按记录
-/// 反推「该留哪些」：合成失败时半截的 `video.mp4` 会被清掉，转写失败时已在记录里的
-/// `audio.*` 则会保留。`remove_dir` 只在目录已经空了时才成功，不会误删别人的东西。
+/// 反推「该留哪些」。前提是「每完成一步就立刻入账」：下载 / 抽出的音频一落到最终
+/// 文件名就写进 `record.audio`，合流成功的视频也马上写进 `record.video`。这样合成
+/// 失败时半截的 `video.mp4` 会被清掉，而已经下完的 `audio.*` 与合流成品会保留。
+/// `remove_dir` 只在目录已经空了时才成功，不会误删别人的东西。
 fn cleanup_partial_download(record: &DownloadRecord) {
     let folder = &record.folder;
     if folder.as_os_str().is_empty() {
@@ -3649,6 +3657,121 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].video.as_deref(), Some(output.as_path()));
         assert_eq!(loaded[0].audio.as_deref(), Some(audio_path.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 假 yt-dlp 吐一份最小元数据、假 ffmpeg 在合流时失败：已经下完的 `audio.m4a`
+    /// 必须同时留在磁盘与记录里，不能因为后面一步失败被清理掉。
+    #[test]
+    #[cfg(windows)]
+    fn a_failed_merge_keeps_the_completed_audio() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-failed-merge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let video_bytes = "fake-video-bytes";
+        let audio_bytes = "fake-audio-bytes";
+        let (video_url, video_server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{video_bytes}",
+            video_bytes.len()
+        ));
+        let (audio_url, audio_server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{audio_bytes}",
+            audio_bytes.len()
+        ));
+
+        // 最小可解析的 yt-dlp 输出：video 只带视频编码、audio 只带音频编码。
+        let json = format!(
+            concat!(
+                "{{\"id\":\"fake\",\"title\":\"failed merge topic\",",
+                "\"webpage_url\":\"https://www.bilibili.com/video/BV1fake\",\"formats\":[",
+                "{{\"format\":\"137 - video\",\"format_id\":\"137\",\"url\":\"{video_url}\",",
+                "\"ext\":\"mp4\",\"vcodec\":\"avc1\",\"acodec\":\"none\",",
+                "\"http_headers\":{{\"User-Agent\":\"video-toolbox-test\",\"Accept\":\"*/*\"}}}},",
+                "{{\"format\":\"140 - audio\",\"format_id\":\"140\",\"url\":\"{audio_url}\",",
+                "\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a\",",
+                "\"http_headers\":{{\"User-Agent\":\"video-toolbox-test\",\"Accept\":\"*/*\"}}}}",
+                "]}}"
+            ),
+            video_url = video_url,
+            audio_url = audio_url,
+        );
+        let ytdlp = dir.join("fake-yt-dlp.cmd");
+        std::fs::write(
+            &ytdlp,
+            format!(
+                concat!(
+                    "@echo off\r\n",
+                    "if \"%1\"==\"--version\" (\r\n",
+                    "  echo 2026.10.23\r\n",
+                    "  exit /b 0\r\n",
+                    ")\r\n",
+                    "echo {json}\r\n",
+                    "exit /b 0\r\n",
+                ),
+                json = json,
+            ),
+        )
+        .unwrap();
+        // 合流永远失败：这是 P0-2 要覆盖的「音频已完成、视频未完成」现场。
+        let ffmpeg = dir.join("fake-ffmpeg.cmd");
+        std::fs::write(&ffmpeg, "@echo off\r\nexit /b 1\r\n").unwrap();
+
+        let request = super::JobRequest {
+            task: super::JobTask::Download {
+                url: "https://www.bilibili.com/video/BV1fake".to_string(),
+                cookies: None,
+                action: DownloadAction::VideoOnly,
+                quality: DownloadQuality::Best,
+            },
+            downloads_dir: dir.join("downloads"),
+            bin_dir: dir.join("bin"),
+            ffmpeg: Some(ffmpeg),
+            ytdlp: Some(ytdlp),
+            node: None,
+            whisper_exe: dir.join("unused.exe"),
+            whisper: crate::config::WhisperConfig::default(),
+            ai: crate::config::AiConfig::default(),
+            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
+        };
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let control = Arc::new(JobControl::new());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let outcome = runtime.block_on(super::execute(request, &state, &control));
+
+        video_server.join().unwrap();
+        audio_server.join().unwrap();
+
+        let error = outcome.error.expect("合流失败必须报错");
+        assert!(error.contains("合成视频失败"), "{error}");
+        let record = outcome.record.expect("已下完的音频应当留在记录里");
+        let folder = record.folder.clone();
+        let audio = record.audio.expect("音频路径");
+        assert!(
+            audio.is_file(),
+            "失败清理不能删掉已下完的音频：{}",
+            audio.display()
+        );
+        assert_eq!(std::fs::read(&audio).unwrap(), audio_bytes.as_bytes());
+        assert!(record.video.is_none(), "合流失败不能记成有视频");
+        assert!(
+            !folder.join("video_stream.mp4").exists(),
+            "纯视频中间流不是成品，应当清掉"
+        );
+        assert!(
+            !folder.join("video.mp4").exists(),
+            "半成品视频不能留在目录里"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
