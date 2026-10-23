@@ -52,7 +52,7 @@
   - 做法：加入 `transcript`，并补一条「只有 transcript」的单测。
   - 验收：删掉音视频后重跑转写，记录仍保留。
 
-- [ ] **P0-7 clean_title 处理 Windows 保留名与截断后的尾随点**
+- [x] **P0-7 clean_title 处理 Windows 保留名与截断后的尾随点**
   - 现状：[clean_title](src/download.rs#L2108) 没处理 `CON` / `NUL` / `AUX` / `COM1` / `LPT1` 等保留设备名；先 trim 再截 80 字符，截断后可能以点或空格结尾。
   - 做法：保留名加 `_` 前缀；截断后再次 trim 尾随点 / 空格；补单测。
   - 验收：标题为 `CON` / `NUL` / `COM1` / 末尾带点的用例都能成功建目录。

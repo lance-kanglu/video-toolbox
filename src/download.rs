@@ -2130,7 +2130,7 @@ fn describe(error: &yt_dlp::error::Error) -> String {
     text
 }
 
-/// Windows 文件名不允许的字符与结尾点 / 空格都换成安全形式。
+/// Windows 文件名不允许的字符、结尾点 / 空格与保留设备名都换成安全形式。
 fn clean_title(title: &str, fallback: &str) -> String {
     const INVALID: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     let replaced: String = title
@@ -2146,7 +2146,9 @@ fn clean_title(title: &str, fallback: &str) -> String {
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim_end_matches(['.', ' ']).trim();
     let limited: String = trimmed.chars().take(80).collect();
-    if limited.trim().is_empty() {
+    // 截断可能正好落在点或空格上，收尾一次再交给建目录。
+    let limited = limited.trim_end_matches(['.', ' ']).trim();
+    let name = if limited.is_empty() {
         let fallback = fallback.trim();
         if fallback.is_empty() {
             "未命名视频".to_string()
@@ -2154,7 +2156,28 @@ fn clean_title(title: &str, fallback: &str) -> String {
             fallback.to_string()
         }
     } else {
-        limited
+        limited.to_string()
+    };
+    avoid_reserved_device_name(name)
+}
+
+/// Windows 的保留设备名 (CON / NUL / COM1 …) 不能直接当目录名。
+///
+/// 大小写不敏感，且带扩展名也照样是设备 (`NUL.txt` 同样打不开)；命中时加 `_` 前缀，
+/// 既保留原标题的可读性，又不会再被系统解释成设备。
+fn avoid_reserved_device_name(name: String) -> String {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or(&name).trim_end();
+    if RESERVED
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        format!("_{name}")
+    } else {
+        name
     }
 }
 
@@ -2564,6 +2587,49 @@ mod tests {
         assert_eq!(clean_title("   ", "abc123"), "abc123");
         assert_eq!(clean_title("trailing dots...", "id"), "trailing dots");
         assert_eq!(clean_title("", ""), "未命名视频");
+    }
+
+    #[test]
+    fn reserved_device_names_get_a_prefix() {
+        assert_eq!(clean_title("CON", "id"), "_CON");
+        assert_eq!(clean_title("nul", "id"), "_nul");
+        // 带扩展名同样会被系统当设备，前缀后保留完整标题。
+        assert_eq!(clean_title("NUL.txt", "id"), "_NUL.txt");
+        assert_eq!(clean_title("COM1", "id"), "_COM1");
+        assert_eq!(clean_title("LPT9.2024", "id"), "_LPT9.2024");
+        // 只是名字里包含保留词的不受影响。
+        assert_eq!(clean_title("console", "id"), "console");
+        assert_eq!(clean_title("COM10", "id"), "COM10");
+    }
+
+    #[test]
+    fn truncation_does_not_leave_a_trailing_dot_or_space() {
+        let dotted = format!("{}..rest", "a".repeat(79));
+        let cleaned = clean_title(&dotted, "id");
+        assert_eq!(cleaned, "a".repeat(79));
+        assert!(!cleaned.ends_with(['.', ' ']));
+
+        let spaced = format!("{} tail", "a".repeat(79));
+        assert_eq!(clean_title(&spaced, "id"), "a".repeat(79));
+    }
+
+    #[test]
+    fn cleaned_titles_can_actually_be_created_as_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-titles-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for title in ["CON", "NUL", "COM1", "trailing dots...", "..."] {
+            let name = clean_title(title, "id");
+            let folder = dir.join(&name);
+            std::fs::create_dir(&folder)
+                .unwrap_or_else(|error| panic!("{title:?} 清洗成 {name:?} 后建目录失败：{error}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
