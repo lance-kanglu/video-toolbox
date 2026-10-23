@@ -40,6 +40,17 @@ pub(crate) struct DownloadsTable {
     pub(crate) rows: Vec<DownloadRecord>,
     sort: Option<(usize, ColumnSort)>,
     view: WeakEntity<AppView>,
+    undo: Vec<DownloadUndoAction>,
+}
+
+enum DownloadUndoAction {
+    Delete {
+        index: usize,
+        record: Box<DownloadRecord>,
+    },
+    Clear {
+        rows: Vec<DownloadRecord>,
+    },
 }
 
 impl DownloadsTable {
@@ -48,11 +59,13 @@ impl DownloadsTable {
             rows: Vec::new(),
             sort: None,
             view,
+            undo: Vec::new(),
         }
     }
 
     pub(crate) fn set_rows(&mut self, rows: Vec<DownloadRecord>) {
         self.rows = rows;
+        self.undo.clear();
     }
 
     pub(crate) fn rows(&self) -> &[DownloadRecord] {
@@ -77,7 +90,69 @@ impl DownloadsTable {
         if row_ix >= self.rows.len() {
             return None;
         }
-        Some(self.rows.remove(row_ix))
+        let record = self.rows.remove(row_ix);
+        self.undo.push(DownloadUndoAction::Delete {
+            index: row_ix,
+            record: Box::new(record.clone()),
+        });
+        Some(record)
+    }
+
+    /// 清空下载列表并记一个撤销点；返回移除的记录数。
+    pub(crate) fn clear(&mut self) -> usize {
+        let count = self.rows.len();
+        if count == 0 {
+            return 0;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        self.undo.push(DownloadUndoAction::Clear { rows });
+        count
+    }
+
+    /// 现在有没有可撤销的删除或清空；没有时「撤销删除」显示禁用态。
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// 撤销最近一次删除或清空；返回给状态栏的一句话。
+    pub(crate) fn undo(&mut self) -> Option<String> {
+        match self.undo.pop()? {
+            DownloadUndoAction::Delete { index, record } => {
+                let title = record.title.clone();
+                let at = index.min(self.rows.len());
+                self.rows.insert(at, *record);
+                self.apply_sort();
+                Some(format!("已撤销删除 {title}"))
+            }
+            DownloadUndoAction::Clear { rows } => {
+                let existing: std::collections::HashSet<u64> =
+                    self.rows.iter().map(|row| row.id).collect();
+                let mut restored: Vec<DownloadRecord> = rows
+                    .into_iter()
+                    .filter(|row| !existing.contains(&row.id))
+                    .collect();
+                let count = restored.len();
+                // 先放回清空前的旧记录，再保留清空后新增的记录。
+                restored.append(&mut self.rows);
+                self.rows = restored;
+                self.apply_sort();
+                Some(format!("已撤销清空，恢复 {count} 条记录"))
+            }
+        }
+    }
+
+    /// 按当前排序列重排；没有排序时保持插入位置。
+    fn apply_sort(&mut self) {
+        let Some((col_ix, sort)) = self.sort else {
+            return;
+        };
+        match sort {
+            ColumnSort::Ascending => self.rows.sort_by_key(|row| cell_text(row, col_ix)),
+            ColumnSort::Descending => self
+                .rows
+                .sort_by_key(|row| std::cmp::Reverse(cell_text(row, col_ix))),
+            ColumnSort::Default => self.rows.sort_by_key(|record| record.id),
+        }
     }
 }
 
@@ -175,14 +250,8 @@ impl TableDelegate for DownloadsTable {
             ColumnSort::Default => None,
             _ => Some((col_ix, sort)),
         };
-        match sort {
-            ColumnSort::Ascending => self.rows.sort_by_key(|row| cell_text(row, col_ix)),
-            ColumnSort::Descending => self
-                .rows
-                .sort_by_key(|row| std::cmp::Reverse(cell_text(row, col_ix))),
-            // 恢复默认顺序 = 按插入顺序，也就是下载完成的先后。
-            ColumnSort::Default => self.rows.sort_by_key(|record| record.id),
-        }
+        // 恢复默认顺序 = 按插入顺序，也就是下载完成的先后。
+        self.apply_sort();
     }
 
     fn render_td(
@@ -287,6 +356,10 @@ pub(crate) struct DownloadPageState {
     pub(crate) terminate: Entity<GradientButton>,
     pub(crate) terminate_disabled: Entity<GradientButton>,
     pub(crate) table: Entity<TableState<DownloadsTable>>,
+    pub(crate) clear_all: Entity<GradientButton>,
+    pub(crate) undo: Entity<GradientButton>,
+    /// 没有可撤销的删除时顶上的禁用版「撤销删除」。
+    pub(crate) undo_disabled: Entity<GradientButton>,
     pub(crate) sections: SectionScroll,
     pub(crate) phase: Phase,
     pub(crate) progress: Entity<ThemeProgress>,
@@ -370,6 +443,27 @@ impl DownloadPageState {
         };
         let terminate_disabled = cx.new(|_| GradientButton::new().label("终止").disabled(true));
         let progress = cx.new(|_| ThemeProgress::new());
+        let clear_all = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("清空列表")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.clear_downloads(cx)).ok();
+                    })
+            })
+        };
+        let undo = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("撤销删除")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.undo_download(cx)).ok();
+                    })
+            })
+        };
+        let undo_disabled = cx.new(|_| GradientButton::new().label("撤销删除").disabled(true));
         let table = cx.new(|cx| {
             TableState::new(DownloadsTable::new(view), window, cx)
                 .row_selectable(true)
@@ -397,6 +491,9 @@ impl DownloadPageState {
             terminate,
             terminate_disabled,
             table,
+            clear_all,
+            undo,
+            undo_disabled,
             sections: SectionScroll::default(),
             phase: Phase::Idle,
             progress,
@@ -446,7 +543,7 @@ pub(crate) fn download_page(
         [
             form_section(state, palette, column_width),
             summary_section(state, palette, cx),
-            manage_section(state, palette),
+            manage_section(state, palette, cx),
         ],
     ))
     .into_any_element()
@@ -559,7 +656,11 @@ fn summary_section(
 }
 
 /// 第三节：下载管理表格。
-fn manage_section(state: &DownloadPageState, palette: Palette) -> AnyElement {
+fn manage_section(
+    state: &DownloadPageState,
+    palette: Palette,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
     section(
         "下载管理",
         "已下载的记录可以在下面进行管理，右击执行更多操作",
@@ -571,6 +672,19 @@ fn manage_section(state: &DownloadPageState, palette: Palette) -> AnyElement {
             .h(px(TABLE_HEIGHT))
             .mt(px(BLOCK_GAP_FIRST))
             .child(DataTable::new(&state.table).stripe(true).bordered(true)),
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .mt(px(BLOCK_GAP))
+            .child(state.clear_all.clone())
+            .child(if state.table.read(cx).delegate().can_undo() {
+                state.undo.clone()
+            } else {
+                state.undo_disabled.clone()
+            }),
     )
     .into_any_element()
 }
@@ -1046,6 +1160,41 @@ impl AppView {
             .cloned()
     }
 
+    /// 清空下载记录列表；磁盘上的文件原样保留。
+    pub(crate) fn clear_downloads(&mut self, cx: &mut Context<Self>) {
+        let removed = self.download.table.update(cx, |table, cx| {
+            let removed = table.delegate_mut().clear();
+            table.refresh(cx);
+            cx.notify();
+            removed
+        });
+        if removed == 0 {
+            self.set_status("下载列表已经是空的", cx);
+        } else {
+            self.save_downloads(cx);
+            self.set_status(format!("已清空下载列表，共移除 {removed} 条记录"), cx);
+        }
+    }
+
+    /// 撤销最近一次删除或清空，并写回下载记录文件。
+    pub(crate) fn undo_download(&mut self, cx: &mut Context<Self>) {
+        let message = self.download.table.update(cx, |table, cx| {
+            let message = table.delegate_mut().undo();
+            if message.is_some() {
+                table.refresh(cx);
+                cx.notify();
+            }
+            message
+        });
+        match message {
+            Some(message) => {
+                self.save_downloads(cx);
+                self.set_status(message, cx);
+            }
+            None => self.set_status("没有可撤销的删除", cx),
+        }
+    }
+
     /// 只删除记录，磁盘上的文件原样保留。
     pub(crate) fn remove_download(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let removed = self.download.table.update(cx, |table, cx| {
@@ -1115,6 +1264,54 @@ fn summary_text_view(markdown: String, cx: &mut Context<AppView>) -> AnyElement 
 #[cfg(test)]
 mod tests {
     use super::{DownloadRecord, RecordFix, clipboard_link, record_fixes, summary_body};
+
+    fn download_record(id: u64, title: &str) -> DownloadRecord {
+        DownloadRecord {
+            id,
+            title: title.to_string(),
+            url: "https://example.com/v".to_string(),
+            cookies: None,
+            folder: std::env::temp_dir(),
+            downloaded_at: "2026-10-18 09:00".to_string(),
+            video: None,
+            audio: None,
+            transcript: None,
+            summary: None,
+        }
+    }
+
+    #[test]
+    fn download_list_undoes_remove_and_clear() {
+        let mut table = super::DownloadsTable::new(gpui_kit::WeakEntity::new_invalid());
+        table.set_rows(vec![
+            download_record(1, "第一条"),
+            download_record(2, "第二条"),
+        ]);
+        assert!(!table.can_undo(), "初始没有可撤销的删除");
+        assert!(table.remove(0).is_some());
+        assert!(table.can_undo(), "删除后应启用撤销");
+        assert_eq!(
+            table.undo().as_deref(),
+            Some("已撤销删除 第一条"),
+            "撤销后应恢复删除的记录"
+        );
+        assert_eq!(table.rows().len(), 2);
+        assert!(!table.can_undo(), "撤销掉最后一条后应禁用");
+
+        assert_eq!(table.clear(), 2);
+        assert!(table.can_undo());
+        table.upsert(download_record(3, "清空后新增"));
+        assert_eq!(
+            table.undo().as_deref(),
+            Some("已撤销清空，恢复 2 条记录"),
+            "清空后新增的记录不能被撤销覆盖"
+        );
+        assert_eq!(table.rows().len(), 3);
+        assert_eq!(
+            table.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
 
     #[test]
     fn only_missing_files_get_a_fix_item() {
