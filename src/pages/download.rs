@@ -11,7 +11,7 @@ use crate::download::{
 };
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
-    page_nav, section,
+    page_nav, section, track_column_widths,
 };
 use crate::session::{LockExt as _, ProgressSignal};
 use crate::theme::Palette;
@@ -22,7 +22,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, ThemeMode, h_flex, v
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSelect, ThemeProgress};
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// 导航条目与右栏三节一一对应，文案是同一套说法。
@@ -41,6 +43,8 @@ pub(crate) struct DownloadsTable {
     sort: Option<(usize, ColumnSort)>,
     view: WeakEntity<AppView>,
     undo: Vec<DownloadUndoAction>,
+    /// 用户拖出来的列宽；刷新重建列定义时写回，免得每次下载完成都弹回默认。
+    widths: Rc<RefCell<Vec<Pixels>>>,
 }
 
 enum DownloadUndoAction {
@@ -54,12 +58,13 @@ enum DownloadUndoAction {
 }
 
 impl DownloadsTable {
-    pub(crate) fn new(view: WeakEntity<AppView>) -> Self {
+    pub(crate) fn new(view: WeakEntity<AppView>, widths: Rc<RefCell<Vec<Pixels>>>) -> Self {
         Self {
             rows: Vec::new(),
             sort: None,
             view,
             undo: Vec::new(),
+            widths,
         }
     }
 
@@ -73,8 +78,10 @@ impl DownloadsTable {
     }
 
     /// 同 id 的记录原地替换，否则追加；返回是否替换了已有行。
+    ///
+    /// 插入 / 替换后按当前排序列重排：否则新记录悬在表尾，而列头仍显示排序图标。
     pub(crate) fn upsert(&mut self, record: DownloadRecord) -> bool {
-        match self.rows.iter().position(|row| row.id == record.id) {
+        let replaced = match self.rows.iter().position(|row| row.id == record.id) {
             Some(index) => {
                 self.rows[index] = record;
                 true
@@ -83,7 +90,9 @@ impl DownloadsTable {
                 self.rows.push(record);
                 false
             }
-        }
+        };
+        self.apply_sort();
+        replaced
     }
 
     pub(crate) fn remove(&mut self, row_ix: usize) -> Option<DownloadRecord> {
@@ -232,6 +241,11 @@ impl TableDelegate for DownloadsTable {
             4 => Column::new("transcript", "转写").width(px(76.)),
             _ => Column::new("summary", "总结").width(px(76.)),
         };
+        // 用户拖过列宽就以拖出来的为准；表格刷新会重建列定义，不写回来宽度就会弹回默认。
+        let column = match self.widths.borrow().get(col_ix).copied() {
+            Some(width) => column.width(width),
+            None => column,
+        };
         let column = column.resizable(true).movable(false).sortable();
         match self.sort {
             Some((active_col, sort)) if active_col == col_ix => column.sort(sort),
@@ -304,6 +318,8 @@ impl TableDelegate for DownloadsTable {
         let danger = cx.theme().danger;
         let folder = record.folder.clone();
         let url = record.url.clone();
+        // 菜单弹出后表格可能已经排序 / 增删：动作一律按记录 id 重新定位这一行。
+        let id = record.id;
         // 链接排在最上面：它是这条记录的来源，比打开目录更接近用户的下一步。
         let mut menu = menu
             .item(PopupMenuItem::new("打开链接").on_click(move |_, _, cx| {
@@ -318,16 +334,24 @@ impl TableDelegate for DownloadsTable {
         if exists(&record.summary) {
             let view = view.clone();
             menu = menu.item(PopupMenuItem::new("预览总结").on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.preview_summary(row_ix, cx))
-                    .ok();
+                view.update(cx, |this, cx| {
+                    if let Some(row_ix) = this.download_row_of(id, cx) {
+                        this.preview_summary(row_ix, cx);
+                    }
+                })
+                .ok();
             }));
         }
         // 缺什么补什么：视频、音频、转写、总结各有一个补做入口。
         for fix in record_fixes(&record) {
             let view = view.clone();
             menu = menu.item(PopupMenuItem::new(fix.label()).on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.apply_record_fix(row_ix, fix, cx))
-                    .ok();
+                view.update(cx, |this, cx| {
+                    if let Some(row_ix) = this.download_row_of(id, cx) {
+                        this.apply_record_fix(row_ix, fix, cx);
+                    }
+                })
+                .ok();
             }));
         }
 
@@ -335,8 +359,12 @@ impl TableDelegate for DownloadsTable {
         menu.separator().item(
             PopupMenuItem::element(move |_, _| div().text_color(danger).child("删除记录"))
                 .on_click(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.remove_download(row_ix, cx))
-                        .ok();
+                    view.update(cx, |this, cx| {
+                        if let Some(row_ix) = this.download_row_of(id, cx) {
+                            this.remove_download(row_ix, cx);
+                        }
+                    })
+                    .ok();
                 }),
         )
     }
@@ -464,14 +492,16 @@ impl DownloadPageState {
             })
         };
         let undo_disabled = cx.new(|_| GradientButton::new().label("撤销删除").disabled(true));
+        let column_widths = Rc::new(RefCell::new(Vec::new()));
         let table = cx.new(|cx| {
-            TableState::new(DownloadsTable::new(view), window, cx)
+            TableState::new(DownloadsTable::new(view, column_widths.clone()), window, cx)
                 .row_selectable(true)
                 .col_selectable(false)
                 .sortable(true)
                 .col_resizable(true)
                 .col_movable(false)
         });
+        track_column_widths(cx, &table, column_widths);
         table.update(cx, |table, cx| {
             table
                 .delegate_mut()
@@ -1342,7 +1372,10 @@ mod tests {
 
     #[test]
     fn download_list_undoes_remove_and_clear() {
-        let mut table = super::DownloadsTable::new(gpui_kit::WeakEntity::new_invalid());
+        let mut table = super::DownloadsTable::new(
+            gpui_kit::WeakEntity::new_invalid(),
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        );
         table.set_rows(vec![
             download_record(1, "第一条"),
             download_record(2, "第二条"),

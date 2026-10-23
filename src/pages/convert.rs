@@ -12,7 +12,7 @@ use crate::convert::{
 };
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
-    page_nav, section,
+    page_nav, section, track_column_widths,
 };
 use crate::session::LockExt as _;
 use crate::theme::Palette;
@@ -24,8 +24,10 @@ use gpui_kit::*;
 use gpui_kit_skeuomorph::{
     ChoiceCheckbox, DoubleBorderInput, GradientButton, GradientSelect, TextNudge, ThemeProgress,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -97,13 +99,16 @@ pub(crate) struct ConvertRow {
 pub(crate) struct ConvertTable {
     pub(crate) rows: Vec<ConvertRow>,
     view: WeakEntity<AppView>,
+    /// 用户拖出来的列宽；刷新重建列定义时写回。
+    widths: Rc<RefCell<Vec<Pixels>>>,
 }
 
 impl ConvertTable {
-    pub(crate) fn new(view: WeakEntity<AppView>) -> Self {
+    pub(crate) fn new(view: WeakEntity<AppView>, widths: Rc<RefCell<Vec<Pixels>>>) -> Self {
         Self {
             rows: Vec::new(),
             view,
+            widths,
         }
     }
 
@@ -151,6 +156,11 @@ impl TableDelegate for ConvertTable {
             3 => Column::new("progress", "进度").width(px(130.)),
             4 => Column::new("speed", "速度").width(px(80.)),
             _ => Column::new("remaining", "剩余时间").width(px(100.)),
+        };
+        // 用户拖过列宽就以拖出来的为准；表格刷新会重建列定义，不写回来宽度就会弹回默认。
+        let column = match self.widths.borrow().get(col_ix).copied() {
+            Some(width) => column.width(width),
+            None => column,
         };
         column.resizable(true).movable(false)
     }
@@ -216,6 +226,7 @@ impl TableDelegate for ConvertTable {
             return menu;
         };
         let path = row.path.clone();
+        let path_for_remove = path.clone();
         let view = self.view.clone();
         let danger = cx.theme().danger;
         let running = self
@@ -240,8 +251,13 @@ impl TableDelegate for ConvertTable {
             })
             .disabled(running)
             .on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.remove_convert_row(row_ix, cx))
-                    .ok();
+                view.update(cx, |this, cx| {
+                    // 菜单弹出后表格可能已经增删：按路径重新定位这一行。
+                    if let Some(row_ix) = this.convert_row_of(&path_for_remove, cx) {
+                        this.remove_convert_row(row_ix, cx);
+                    }
+                })
+                .ok();
             }),
         )
     }
@@ -452,13 +468,15 @@ impl ConvertPageState {
             })
         };
         let abort_disabled = cx.new(|_| GradientButton::new().label("中止").disabled(true));
+        let column_widths = Rc::new(RefCell::new(Vec::new()));
         let table = cx.new(|cx| {
-            TableState::new(ConvertTable::new(view), window, cx)
+            TableState::new(ConvertTable::new(view, column_widths.clone()), window, cx)
                 .row_selectable(true)
                 .col_selectable(false)
                 .col_resizable(true)
                 .col_movable(false)
         });
+        track_column_widths(cx, &table, column_widths);
         Self {
             preset_select,
             speed_select,

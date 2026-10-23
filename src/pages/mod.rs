@@ -10,8 +10,11 @@ pub mod settings;
 
 use crate::app::AppView;
 use crate::theme::Palette;
+use gpui_kit::component::table::{TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// 左侧导航宽度；页面主体按它扣掉自己的可用宽度。
 pub(crate) const NAV_WIDTH: f32 = 208.;
@@ -104,6 +107,22 @@ pub(crate) fn equal_column_width(
 fn split_width(available: Pixels, count: usize, gap: f32) -> Pixels {
     let gaps = px(gap * count.saturating_sub(1) as f32);
     ((available - gaps).max(px(0.)) / count.max(1) as f32).max(px(1.))
+}
+
+/// 表格列宽的共享存储：订阅 `ColumnWidthsChanged`，刷新重建列定义时原样写回。
+///
+/// 订阅随表格实体存续；表格与应用同寿，不需要额外持有句柄。
+pub(crate) fn track_column_widths<T: TableDelegate>(
+    cx: &mut Context<AppView>,
+    table: &Entity<TableState<T>>,
+    widths: Rc<RefCell<Vec<Pixels>>>,
+) {
+    cx.subscribe(table, move |_, _, event: &TableEvent, _| {
+        if let TableEvent::ColumnWidthsChanged(changed) = event {
+            *widths.borrow_mut() = changed.clone();
+        }
+    })
+    .detach();
 }
 
 /// 带导航页面的右栏状态：滚动位置与当前选中节。

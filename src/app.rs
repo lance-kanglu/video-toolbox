@@ -492,7 +492,9 @@ impl TableDelegate for EntriesTable {
             return menu;
         };
         let path = entry.path.clone();
-        let view = self.view.clone();
+        let path_for_copy = path.clone();
+        let path_for_delete = path.clone();
+        let view_for_copy = self.view.clone();
         let view_for_delete = self.view.clone();
         // 删除是不可逆操作：用主题的语义色 (danger) 标出来，菜单项本身不带图标。
         let danger = cx.theme().danger;
@@ -503,7 +505,14 @@ impl TableDelegate for EntriesTable {
         }))
         .item(
             PopupMenuItem::new("复制信息标签").on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.copy_entry(row_ix, cx)).ok();
+                view_for_copy
+                    .update(cx, |this, cx| {
+                        // 菜单弹出后表格可能已经排序 / 增删：按路径重新定位这一行。
+                        if let Some(row_ix) = this.info_row_of(&path_for_copy, cx) {
+                            this.copy_entry(row_ix, cx);
+                        }
+                    })
+                    .ok();
             }),
         )
         // 删除项单独隔开，避免和上面的普通操作挨在一起被误点。
@@ -512,7 +521,11 @@ impl TableDelegate for EntriesTable {
             PopupMenuItem::element(move |_, _| div().text_color(danger).child("删除条目"))
                 .on_click(move |_, _, cx| {
                     view_for_delete
-                        .update(cx, |this, cx| this.remove_entry(row_ix, cx))
+                        .update(cx, |this, cx| {
+                            if let Some(row_ix) = this.info_row_of(&path_for_delete, cx) {
+                                this.remove_entry(row_ix, cx);
+                            }
+                        })
                         .ok();
                 }),
         )
@@ -652,8 +665,7 @@ impl AppView {
         let convert = ConvertPageState::new(weak.clone(), &config, window, cx);
 
         let mut subscriptions = Vec::new();
-        let (info, info_subs) = InfoPageState::new(weak.clone(), window, cx);
-        subscriptions.extend(info_subs);
+        let info = InfoPageState::new(weak.clone(), window, cx);
         let (settings, settings_subs) =
             SettingsPageState::new(weak.clone(), &config, &bin_dir, window, cx);
         subscriptions.extend(settings_subs);
@@ -938,6 +950,38 @@ impl AppView {
     }
 
     /// 把某一行的信息标签写进剪贴板，并把结果回显到状态栏。
+    /// 按稳定标识找当前行：右键菜单弹出后表格可能已经排序 / 增删，
+    /// 不能再用弹出瞬间的行下标。
+    fn info_row_of(&self, path: &std::path::Path, cx: &App) -> Option<usize> {
+        self.info
+            .table
+            .read(cx)
+            .delegate()
+            .entries
+            .iter()
+            .position(|entry| entry.path == path)
+    }
+
+    pub(crate) fn download_row_of(&self, id: u64, cx: &App) -> Option<usize> {
+        self.download
+            .table
+            .read(cx)
+            .delegate()
+            .rows()
+            .iter()
+            .position(|record| record.id == id)
+    }
+
+    pub(crate) fn convert_row_of(&self, path: &std::path::Path, cx: &App) -> Option<usize> {
+        self.convert
+            .table
+            .read(cx)
+            .delegate()
+            .rows()
+            .iter()
+            .position(|row| row.path == path)
+    }
+
     pub(crate) fn copy_entry(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let tag = self
             .info

@@ -5,11 +5,11 @@
 //! 一致 —— 单个文件的解析耗时相差很大。
 
 use crate::app::{AppView, EntriesTable, display_name};
-use crate::pages::{BLOCK_GAP, BLOCK_GAP_FIRST, section_desc, section_title};
+use crate::pages::{BLOCK_GAP, BLOCK_GAP_FIRST, section_desc, section_title, track_column_widths};
 use crate::probe;
 use crate::theme::Palette;
 use crate::tools;
-use gpui_kit::component::table::{DataTable, TableEvent, TableState};
+use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{h_flex, v_flex};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ impl InfoPageState {
         view: WeakEntity<AppView>,
         window: &mut Window,
         cx: &mut Context<AppView>,
-    ) -> (Self, Vec<Subscription>) {
+    ) -> Self {
         let info_pick = {
             let view = view.clone();
             cx.new(|_| {
@@ -93,17 +93,9 @@ impl InfoPageState {
             .col_resizable(true)
             .col_movable(false)
         });
-        let mut subscriptions = Vec::new();
-        {
-            let widths = column_widths.clone();
-            subscriptions.push(cx.subscribe(&table, move |_, _, event: &TableEvent, _| {
-                if let TableEvent::ColumnWidthsChanged(changed) = event {
-                    *widths.borrow_mut() = changed.clone();
-                }
-            }));
-        }
+        track_column_widths(cx, &table, column_widths);
 
-        let state = Self {
+        Self {
             info_pick,
             copy_all,
             clear_all,
@@ -112,8 +104,7 @@ impl InfoPageState {
             table,
             pending: 0,
             scroll: ScrollHandle::new(),
-        };
-        (state, subscriptions)
+        }
     }
 }
 
