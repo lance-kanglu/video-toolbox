@@ -33,9 +33,6 @@ pub(crate) const SECTION_ITEM_GAP: f32 = 6.;
 pub(crate) const BLOCK_GAP_FIRST: f32 = 12.;
 /// 一节内部：同组后续块，以及按钮 ↔ 表格 / 预览等强关联的留白 (叠加后为 12px)。
 pub(crate) const BLOCK_GAP: f32 = 6.;
-/// 等分一行的控件最窄宽度。
-const MIN_COLUMN_WIDTH: f32 = 120.;
-
 pub(crate) fn section_title(text: impl Into<SharedString>, palette: Palette) -> AnyElement {
     div()
         .text_base()
@@ -97,8 +94,16 @@ pub(crate) fn equal_column_width(
     count: usize,
     gap: f32,
 ) -> Pixels {
+    split_width(content_width(window, nav_visible), count, gap)
+}
+
+/// 把一段可用宽度等分为 `count` 列。
+///
+/// 不设「每列至少 120」这类下限：窄窗口下 3 列的下限之和会超过可用宽度，把控件
+/// 裁掉。空间不够时按实际可用宽度等比收缩，只保留 1px 防止零宽。
+fn split_width(available: Pixels, count: usize, gap: f32) -> Pixels {
     let gaps = px(gap * count.saturating_sub(1) as f32);
-    ((content_width(window, nav_visible) - gaps) / count.max(1) as f32).max(px(MIN_COLUMN_WIDTH))
+    ((available - gaps).max(px(0.)) / count.max(1) as f32).max(px(1.))
 }
 
 /// 带导航页面的右栏状态：滚动位置与当前选中节。
@@ -266,4 +271,25 @@ pub(crate) fn nav_entry(
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_width;
+    use gpui_kit::px;
+
+    #[test]
+    fn narrow_windows_shrink_columns_instead_of_overflowing() {
+        // 宽窗口：可用宽度扣掉两道 8px 间隙再三等分。
+        let wide = split_width(px(600.), 3, 8.).as_f32();
+        assert!((wide - (584. / 3.)).abs() < 0.01, "{wide}");
+
+        // 窄窗口：每列必须小于旧下限 120，否则三列之和会撑破可用宽度。
+        let narrow = split_width(px(100.), 3, 8.).as_f32();
+        assert!(narrow < 120., "窄窗口不能拿下限撑破整行：{narrow}");
+        assert!(narrow > 0.);
+
+        // 极窄时仍保留 1px，避免 0 宽控件。
+        assert_eq!(split_width(px(0.), 3, 8.).as_f32(), 1.);
+    }
 }

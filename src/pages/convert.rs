@@ -1392,13 +1392,17 @@ impl AppView {
                 .output
                 .update(cx, |field, cx| field.set_disabled(output_disabled, cx));
             self.set_subtitle_selects_disabled(false, cx);
-            let (done, failed, cancelled, pending) = self.convert_counts(cx);
+            let (done, failed, cancelled, skipped, pending) = self.convert_counts(cx);
             let message = if paused {
-                format!("转换已暂停：完成 {done} 个，失败 {failed} 个，剩余 {pending} 个等待继续")
+                format!(
+                    "转换已暂停：完成 {done} 个，失败 {failed} 个，跳过 {skipped} 个，剩余 {pending} 个等待继续"
+                )
             } else if aborted || cancelled > 0 {
-                format!("转换已中止：完成 {done} 个，失败 {failed} 个，中止 {cancelled} 个")
+                format!(
+                    "转换已中止：完成 {done} 个，失败 {failed} 个，跳过 {skipped} 个，中止 {cancelled} 个"
+                )
             } else {
-                format!("转换完成：成功 {done} 个，失败 {failed} 个")
+                format!("转换完成：成功 {done} 个，失败 {failed} 个，跳过 {skipped} 个")
             };
             self.set_status(message, cx);
             return false;
@@ -1406,11 +1410,15 @@ impl AppView {
         true
     }
 
-    /// 统计表格里各种状态的数量。
-    fn convert_counts(&self, cx: &App) -> (usize, usize, usize, usize) {
+    /// 统计表格里各种状态的数量：(完成, 失败, 中止, 跳过, 等待)。
+    ///
+    /// 「跳过」也要进文案：一批 10 个文件里 3 个已存在时，只报完成 / 失败会让总数
+    /// 对不上，用户以为有文件没处理。
+    fn convert_counts(&self, cx: &App) -> (usize, usize, usize, usize, usize) {
         let mut done = 0;
         let mut failed = 0;
         let mut cancelled = 0;
+        let mut skipped = 0;
         let mut pending = 0;
         for row in self.convert.table.read(cx).delegate().rows() {
             let state = row.state.lock_recovered();
@@ -1418,11 +1426,12 @@ impl AppView {
                 ConvertStatus::Done => done += 1,
                 ConvertStatus::Failed => failed += 1,
                 ConvertStatus::Cancelled => cancelled += 1,
+                ConvertStatus::Skipped => skipped += 1,
                 ConvertStatus::Pending => pending += 1,
-                ConvertStatus::Running | ConvertStatus::Skipped => {}
+                ConvertStatus::Running => {}
             }
         }
-        (done, failed, cancelled, pending)
+        (done, failed, cancelled, skipped, pending)
     }
 
     /// 暂停：当前文件继续跑完，后台线程在下一个文件边界处停下。
