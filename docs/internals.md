@@ -1,0 +1,64 @@
+# 内部设计与踩坑档案
+
+本文件放 README 里放不下的实现决策与排障结论。面向后来维护者，不面向普通用户。
+
+## 下载的双轨：自研通道与 yt-dlp crate
+
+### 结论
+
+| 站点 / 格式 | 通道 | 原因 |
+| --- | --- | --- |
+| B 站 (`bilibili.com` / `b23.tv`) | 自研 HTTP 下载器 + `Referer: https://www.bilibili.com/` | crate 的 `HttpHeaders` 没有 Referer 字段，源站稳定 403 |
+| 抖音 (`douyin.com` / `iesdouyin.com`) | 自研 HTTP 下载器 + `Referer: https://www.douyin.com/` | yt-dlp 的 Douyin 提取器在 web detail JSON 处被反爬挡住 |
+| m3u8 / mpd 清单 | yt-dlp crate | 需要按分片下载，自研下载器只处理单文件直链 |
+| 其它站点 | yt-dlp crate | 不需要额外防盗链头，交给 crate 更省事 |
+
+分派规则集中在 `src/download.rs` 的 `SITE_RULES` 表与 `StreamLane`，新增站点只改表。
+
+### 抖音为什么不用 yt-dlp 子进程
+
+- 日志确认：yt-dlp 的 Douyin 提取器在 web detail JSON 这一步返回空内容，报
+  `Fresh cookies (not necessarily logged in) are needed`。这条报错具有误导性，
+  并不一定代表 cookies 过期。
+- 上游同类 issue 截至 2026-08 仍以 duplicate 关闭、没有修复：
+  [#16867](https://github.com/yt-dlp/yt-dlp/issues/16867)、
+  [#17464](https://github.com/yt-dlp/yt-dlp/issues/17464)。
+- 程序改走移动分享页 `iesdouyin.com/share/video/<id>` 的 `window._ROUTER_DATA`，
+  解析出标题、作者、时长与合流地址；这条兜底目前是稳定的。
+- 解析代码已隔离到 `src/providers/douyin.rs`，只暴露 `fetch(url, cookies)`。
+  如果上游将来修好提取器，替换 provider 即可，不必改下载编排。
+- 因此**不要**把抖音切回 yt-dlp 子进程。应用户视角，失败时状态栏先显示中文兜底说明，
+  再把分享页原因与原始英文错误一起给出。
+
+### B 站为什么走自研 Referer 通道
+
+- 实测 `upos-*.bilivideo.com` 源站：请求不带 `Referer` 一律 403，补上后立刻 206。
+- `*.mcdn.bilivideo.cn` 边缘节点不校验 Referer，所以同一台机器上会出现
+  「时而成功、时而 403」：命中热门视频的 PCDN 节点就过，命中源站就挂。
+- yt-dlp crate 的 `HttpHeaders` 结构没有 `Referer` 字段，反序列化时会被静默丢弃；
+  改走 crate 的下载管理器也补不上，所以 B 站单文件直链由
+  `download_stream_http` 自己发请求。
+
+## 自研 HTTP 下载器的工程约束
+
+- 同一次任务内用 `.part` + `Range` 续传；服务端忽略 Range 回 200 时自动从头重写，
+  416 时丢掉断点重试。任务结束或最终失败会清理 `.part`，不跨任务续传。
+- 退避按指数增长，429 优先使用 `Retry-After`（封顶 30 秒）。
+- 代理跟随 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` 环境变量（ureq 默认解析）。
+- 日志只保留主机、格式号与状态码；错误文案落盘前裁掉 URL 查询串，避免
+  `upsig=` / `e=` 等签名参数进入日志。
+- 响应体按 `Content-Length` 校验实际字节数；gzip 解压与 chunked 没有可信长度时跳过。
+
+## 任务会话
+
+下载与转换共用 `src/session.rs` 的 `SessionCore`：任务号、`request_cancel`、
+`is_terminating` 与结束只收一次。各自页面只保留结果判定的薄层：
+
+- 下载：`JobSession::poll` 等 `JobOutcome`，旧编号直接丢弃。
+- 转换：`ConvertSession::poll` 等批次 `finished`，并额外维护暂停标记。
+
+## 进度刻度
+
+下载占 2%~70%，转写 74%，总结 88%，完成 100%；常量在 `src/download.rs` 顶部。
+下载内部按字节线性插值，未知总量时 `JobState.indeterminate` 让进度条走不确定动画，
+不拿当前字节冒充总量。转写 / 总结不可量化，只给阶段锚点。
