@@ -9,10 +9,12 @@ pub mod info;
 pub mod settings;
 
 use crate::app::AppView;
+use crate::session::ProgressReceiver;
 use crate::theme::Palette;
 use gpui_kit::component::table::{TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
+use gpui_kit_skeuomorph::GradientButton;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -107,6 +109,108 @@ pub(crate) fn equal_column_width(
 fn split_width(available: Pixels, count: usize, gap: f32) -> Pixels {
     let gaps = px(gap * count.saturating_sub(1) as f32);
     ((available - gaps).max(px(0.)) / count.max(1) as f32).max(px(1.))
+}
+
+/// 「读快照 → 更新界面 → 等下一次进度信号」的轮询循环，下载页与转换页共用。
+///
+/// `tick` 返回 `false` 表示这一轮之后不再更新；`on_exit` 在循环退出 (含提前退出)
+/// 后执行一次，转换页用它兜底释放会话。
+pub(crate) fn spawn_progress_loop(
+    cx: &mut Context<AppView>,
+    mut events: ProgressReceiver,
+    mut tick: impl FnMut(&mut AppView, &mut Context<AppView>) -> bool + 'static,
+    on_exit: impl FnOnce(&mut AppView, &mut Context<AppView>) + 'static,
+) {
+    cx.spawn(async move |this, cx| {
+        loop {
+            // 先读一次当前快照，再等下一次信号；启动与结束时都不会漏。
+            let keep_going = this.update(cx, |this, cx| tick(this, cx)).unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+            if !events.changed().await {
+                break;
+            }
+        }
+        this.update(cx, |this, cx| on_exit(this, cx)).ok();
+    })
+    .detach();
+}
+
+/// 一次可撤销的操作：删除单行，或整表清空。
+///
+/// 删除与清空的载荷两侧表格各不相同 (信息表还带排序状态)，所以用两个泛型参数。
+pub(crate) enum Undo<D, C> {
+    Delete(D),
+    Clear(C),
+}
+
+/// 撤销栈：两处表格共用的「记一次删除 / 清空，再按后进先出恢复」。
+pub(crate) struct UndoStack<D, C> {
+    actions: Vec<Undo<D, C>>,
+}
+
+impl<D, C> Default for UndoStack<D, C> {
+    fn default() -> Self {
+        Self {
+            actions: Vec::new(),
+        }
+    }
+}
+
+impl<D, C> UndoStack<D, C> {
+    pub(crate) fn push_delete(&mut self, payload: D) {
+        self.actions.push(Undo::Delete(payload));
+    }
+
+    pub(crate) fn push_clear(&mut self, payload: C) {
+        self.actions.push(Undo::Clear(payload));
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Undo<D, C>> {
+        self.actions.pop()
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.actions.clear();
+    }
+}
+
+/// 一对「可用 / 禁用」按钮实体。
+///
+/// `GradientButton` 的禁用态只在构造时决定，所以每对按钮各建一枚禁用孪生实体，
+/// 渲染时按状态挑一个；封装起来，页面不再自己管理两个字段。
+pub(crate) struct ButtonPair {
+    enabled: Entity<GradientButton>,
+    disabled: Entity<GradientButton>,
+}
+
+impl ButtonPair {
+    /// `make` 会调用两次 (可用版与禁用版)，里面不要做只能发生一次的事。
+    pub(crate) fn new(
+        cx: &mut Context<AppView>,
+        make: impl Fn() -> GradientButton + 'static,
+    ) -> Self {
+        let make = Rc::new(make);
+        let for_enabled = make.clone();
+        let for_disabled = make;
+        Self {
+            enabled: cx.new(move |_| for_enabled()),
+            disabled: cx.new(move |_| for_disabled().disabled(true)),
+        }
+    }
+
+    pub(crate) fn show(&self, enabled: bool) -> Entity<GradientButton> {
+        if enabled {
+            self.enabled.clone()
+        } else {
+            self.disabled.clone()
+        }
+    }
 }
 
 /// 表格列宽的共享存储：订阅 `ColumnWidthsChanged`，刷新重建列定义时原样写回。

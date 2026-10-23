@@ -11,8 +11,8 @@ use crate::convert::{
     RowState, SubtitleTrack,
 };
 use crate::pages::{
-    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
-    page_nav, section, track_column_widths,
+    BLOCK_GAP, BLOCK_GAP_FIRST, ButtonPair, Nav, SectionScroll, equal_column_width, field_column,
+    page_body, page_nav, section, spawn_progress_loop, track_column_widths,
 };
 use crate::session::LockExt as _;
 use crate::theme::Palette;
@@ -312,16 +312,12 @@ pub(crate) struct ConvertPageState {
     pub(crate) source_mode: bool,
     pub(crate) to_source: Entity<ChoiceCheckbox>,
     pub(crate) to_source_disabled: Entity<ChoiceCheckbox>,
-    pub(crate) browse: Entity<GradientButton>,
-    pub(crate) browse_disabled: Entity<GradientButton>,
+    pub(crate) browse: ButtonPair,
     pub(crate) open: Entity<GradientButton>,
     pub(crate) pick: Entity<GradientButton>,
-    pub(crate) start: Entity<GradientButton>,
-    pub(crate) start_disabled: Entity<GradientButton>,
-    pub(crate) pause: Entity<GradientButton>,
-    pub(crate) pause_disabled: Entity<GradientButton>,
-    pub(crate) abort: Entity<GradientButton>,
-    pub(crate) abort_disabled: Entity<GradientButton>,
+    pub(crate) start: ButtonPair,
+    pub(crate) pause: ButtonPair,
+    pub(crate) abort: ButtonPair,
     pub(crate) table: Entity<TableState<ConvertTable>>,
     pub(crate) sections: SectionScroll,
     pub(crate) echo: SharedString,
@@ -399,18 +395,18 @@ impl ConvertPageState {
                 .text_nudge(checkbox_nudge)
                 .disabled(true)
         });
-        let browse = {
+        let browse = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .label("浏览")
                     .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.browse_convert_output(cx))
                             .ok();
                     })
-            })
-        };
-        let browse_disabled = cx.new(|_| GradientButton::new().label("浏览").disabled(true));
+            }
+        });
         let open = {
             let view = view.clone();
             cx.new(|_| {
@@ -432,9 +428,10 @@ impl ConvertPageState {
                     })
             })
         };
-        let start = {
+        let start = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .primary()
                     .label("开始")
@@ -442,32 +439,30 @@ impl ConvertPageState {
                         view.update(cx, |this, cx| this.start_convert(window, cx))
                             .ok();
                     })
-            })
-        };
-        let start_disabled =
-            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
-        let pause = {
+            }
+        });
+        let pause = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .label("暂停")
                     .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.pause_convert(cx)).ok();
                     })
-            })
-        };
-        let pause_disabled = cx.new(|_| GradientButton::new().label("暂停").disabled(true));
-        let abort = {
+            }
+        });
+        let abort = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .label("中止")
                     .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.abort_convert(cx)).ok();
                     })
-            })
-        };
-        let abort_disabled = cx.new(|_| GradientButton::new().label("中止").disabled(true));
+            }
+        });
         let column_widths = Rc::new(RefCell::new(Vec::new()));
         let table = cx.new(|cx| {
             TableState::new(ConvertTable::new(view, column_widths.clone()), window, cx)
@@ -491,15 +486,11 @@ impl ConvertPageState {
             to_source,
             to_source_disabled,
             browse,
-            browse_disabled,
             open,
             pick,
             start,
-            start_disabled,
             pause,
-            pause_disabled,
             abort,
-            abort_disabled,
             table,
             sections: SectionScroll::default(),
             echo: SharedString::default(),
@@ -624,29 +615,13 @@ fn convert_preset_section(state: &ConvertPageState, palette: Palette) -> AnyElem
 /// 第三节：输出目录、开始 / 暂停 / 中止。
 fn convert_output_section(state: &ConvertPageState, palette: Palette) -> AnyElement {
     let running = state.session.running();
-    let browse = if state.source_mode || running {
-        state.browse_disabled.clone()
-    } else {
-        state.browse.clone()
-    };
+    let browse = state.browse.show(!state.source_mode && !running);
     // 探测没跑完就开跑，晚到的行会以「等待中」留在表里却不参与本批转换；
     // 干脆让「开始」等到 pending 归零。
-    let start = if batch_blocked(running, state.pending) {
-        state.start_disabled.clone()
-    } else {
-        state.start.clone()
-    };
+    let start = state.start.show(!batch_blocked(running, state.pending));
     // 点过「暂停」后按钮立即禁用，不等当前文件跑完。
-    let pause = if running && !state.session.pausing() {
-        state.pause.clone()
-    } else {
-        state.pause_disabled.clone()
-    };
-    let abort = if running {
-        state.abort.clone()
-    } else {
-        state.abort_disabled.clone()
-    };
+    let pause = state.pause.show(running && !state.session.pausing());
+    let abort = state.abort.show(running);
     let to_source = if running {
         state.to_source_disabled.clone()
     } else {
@@ -1293,7 +1268,7 @@ impl AppView {
         }
 
         let state = Arc::new(Mutex::new(BatchState::default()));
-        let mut events = {
+        let events = {
             let Ok(guard) = state.lock() else {
                 self.set_status("无法初始化转换状态", cx);
                 return;
@@ -1322,36 +1297,25 @@ impl AppView {
 
         convert::spawn_batch(ffmpeg, params, jobs, state.clone(), cancel, pause);
 
-        cx.spawn(async move |this, cx| {
-            loop {
-                // 先读当前快照，再等下一次信号；启动与结束都不会漏。
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        let snapshot = {
-                            let guard = state.lock_recovered();
-                            // 回显可能几百 KB：只有版本号变了才克隆，别逐 tick 复制。
-                            let echo = (guard.echo_revision != this.convert.echo_revision)
-                                .then(|| guard.echo.clone());
-                            (guard.finished, guard.paused, echo, guard.echo_revision)
-                        };
-                        this.apply_convert_snapshot(
-                            job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
-                        )
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-                if !events.changed().await {
-                    break;
-                }
-            }
+        spawn_progress_loop(
+            cx,
+            events,
+            move |this, cx| {
+                let snapshot = {
+                    let guard = state.lock_recovered();
+                    // 回显可能几百 KB：只有版本号变了才克隆，别逐 tick 复制。
+                    let echo = (guard.echo_revision != this.convert.echo_revision)
+                        .then(|| guard.echo.clone());
+                    (guard.finished, guard.paused, echo, guard.echo_revision)
+                };
+                this.apply_convert_snapshot(
+                    job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
+                )
+            },
             // 兜底：不管是哪个出口退出的轮询 (锁中毒、信号通道关闭、界面被丢弃)，
             // 都要把会话从「转换中」放出来，否则「开始」永远禁用、中止也按不动。
-            this.update(cx, |this, cx| this.release_convert_session(job_id, cx))
-                .ok();
-        })
-        .detach();
+            move |this, cx| this.release_convert_session(job_id, cx),
+        );
     }
 
     /// 轮询循环的兜底收尾：只有当前批次还占着会话时才动手。

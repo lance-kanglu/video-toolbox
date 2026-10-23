@@ -9,6 +9,7 @@ use crate::pages::convert::ConvertPageState;
 use crate::pages::download::DownloadPageState;
 use crate::pages::info::InfoPageState;
 use crate::pages::settings::SettingsPageState;
+use crate::pages::{Undo, UndoStack};
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
 use crate::theme::{self, Palette};
@@ -250,17 +251,10 @@ pub(crate) fn text_area(
     cx.new(|cx| DoubleBorderInput::new(state.clone(), window, cx))
 }
 
-/// 可撤销的操作：删除一行，或一次清空整张表。
-enum UndoAction {
-    Delete {
-        order: u64,
-        entry: MediaEntry,
-    },
-    Clear {
-        entries: Vec<(u64, MediaEntry)>,
-        sort: Option<(usize, ColumnSort)>,
-    },
-}
+/// 一次删除的撤销载荷：插入顺序与行数据。
+type EntryUndo = (u64, MediaEntry);
+/// 一次清空的撤销载荷：全部行 (含插入顺序) 与当时的排序。
+type ClearUndo = (Vec<(u64, MediaEntry)>, Option<(usize, ColumnSort)>);
 
 /// 详情表格的委托：行数据在这里，右键菜单通过弱引用把动作送回外壳。
 pub(crate) struct EntriesTable {
@@ -272,7 +266,7 @@ pub(crate) struct EntriesTable {
     sort: Option<(usize, ColumnSort)>,
     /// 用户拖出来的列宽；表格刷新时用它覆盖列定义里的默认宽度。
     widths: Rc<RefCell<Vec<Pixels>>>,
-    undo: Vec<UndoAction>,
+    undo: UndoStack<EntryUndo, ClearUndo>,
     view: WeakEntity<AppView>,
 }
 
@@ -284,7 +278,7 @@ impl EntriesTable {
             next_order: 0,
             sort: None,
             widths,
-            undo: Vec::new(),
+            undo: UndoStack::default(),
             view,
         }
     }
@@ -310,10 +304,7 @@ impl EntriesTable {
         }
         let order = self.order.remove(row_ix);
         let entry = self.entries.remove(row_ix);
-        self.undo.push(UndoAction::Delete {
-            order,
-            entry: entry.clone(),
-        });
+        self.undo.push_delete((order, entry.clone()));
         Some(entry)
     }
 
@@ -332,26 +323,26 @@ impl EntriesTable {
             .collect();
         self.order.clear();
         let sort = self.sort.take();
-        self.undo.push(UndoAction::Clear { entries, sort });
+        self.undo.push_clear((entries, sort));
         count
     }
 
     /// 现在有没有可撤销的删除或清空；没有时「撤销删除」显示禁用态。
     pub(crate) fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.undo.can_undo()
     }
 
     /// 撤销上一次删除或清空；返回给状态栏的一句话。
     pub(crate) fn undo(&mut self) -> Option<String> {
         match self.undo.pop()? {
-            UndoAction::Delete { order, entry } => {
+            Undo::Delete((order, entry)) => {
                 let name = entry.file_name.clone();
                 self.entries.push(entry);
                 self.order.push(order);
                 self.resort_current();
                 Some(format!("已撤销删除 {name}"))
             }
-            UndoAction::Clear { entries, sort } => {
+            Undo::Clear((entries, sort)) => {
                 let count = entries.len();
                 // 清空之后可能又拖入了新文件：把恢复的旧行与现有行合并，再按当前排序落位。
                 let mut restored = entries;

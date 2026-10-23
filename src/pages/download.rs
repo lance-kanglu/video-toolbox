@@ -10,8 +10,9 @@ use crate::download::{
     JobSession, JobState, JobTask, Phase, PollAction,
 };
 use crate::pages::{
-    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
-    page_nav, section, track_column_widths,
+    BLOCK_GAP, BLOCK_GAP_FIRST, ButtonPair, Nav, SectionScroll, Undo, UndoStack,
+    equal_column_width, field_column, page_body, page_nav, section, spawn_progress_loop,
+    track_column_widths,
 };
 use crate::session::{LockExt as _, ProgressSignal};
 use crate::theme::Palette;
@@ -46,19 +47,9 @@ pub(crate) struct DownloadsTable {
     pub(crate) rows: Vec<DownloadRecord>,
     sort: Option<(usize, ColumnSort)>,
     view: WeakEntity<AppView>,
-    undo: Vec<DownloadUndoAction>,
+    undo: UndoStack<(usize, DownloadRecord), Vec<DownloadRecord>>,
     /// 用户拖出来的列宽；刷新重建列定义时写回，免得每次下载完成都弹回默认。
     widths: Rc<RefCell<Vec<Pixels>>>,
-}
-
-enum DownloadUndoAction {
-    Delete {
-        index: usize,
-        record: Box<DownloadRecord>,
-    },
-    Clear {
-        rows: Vec<DownloadRecord>,
-    },
 }
 
 impl DownloadsTable {
@@ -67,7 +58,7 @@ impl DownloadsTable {
             rows: Vec::new(),
             sort: None,
             view,
-            undo: Vec::new(),
+            undo: UndoStack::default(),
             widths,
         }
     }
@@ -108,10 +99,7 @@ impl DownloadsTable {
             return None;
         }
         let record = self.rows.remove(row_ix);
-        self.undo.push(DownloadUndoAction::Delete {
-            index: row_ix,
-            record: Box::new(record.clone()),
-        });
+        self.undo.push_delete((row_ix, record.clone()));
         Some(record)
     }
 
@@ -122,26 +110,26 @@ impl DownloadsTable {
             return 0;
         }
         let rows = std::mem::take(&mut self.rows);
-        self.undo.push(DownloadUndoAction::Clear { rows });
+        self.undo.push_clear(rows);
         count
     }
 
     /// 现在有没有可撤销的删除或清空；没有时「撤销删除」显示禁用态。
     pub(crate) fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.undo.can_undo()
     }
 
     /// 撤销最近一次删除或清空；返回给状态栏的一句话。
     pub(crate) fn undo(&mut self) -> Option<String> {
         match self.undo.pop()? {
-            DownloadUndoAction::Delete { index, record } => {
+            Undo::Delete((index, record)) => {
                 let title = record.title.clone();
                 let at = index.min(self.rows.len());
-                self.rows.insert(at, *record);
+                self.rows.insert(at, record);
                 self.apply_sort();
                 Some(format!("已撤销删除 {title}"))
             }
-            DownloadUndoAction::Clear { rows } => {
+            Undo::Clear(rows) => {
                 let existing: std::collections::HashSet<u64> =
                     self.rows.iter().map(|row| row.id).collect();
                 let mut restored: Vec<DownloadRecord> = rows
@@ -379,16 +367,12 @@ pub(crate) struct DownloadPageState {
     pub(crate) paste: Entity<GradientButton>,
     pub(crate) action: Entity<GradientSelect>,
     pub(crate) quality: Entity<GradientSelect>,
-    pub(crate) start: Entity<GradientButton>,
-    pub(crate) start_disabled: Entity<GradientButton>,
+    pub(crate) start: ButtonPair,
     pub(crate) reset: Entity<GradientButton>,
-    pub(crate) terminate: Entity<GradientButton>,
-    pub(crate) terminate_disabled: Entity<GradientButton>,
+    pub(crate) terminate: ButtonPair,
     pub(crate) table: Entity<TableState<DownloadsTable>>,
     pub(crate) clear_all: Entity<GradientButton>,
-    pub(crate) undo: Entity<GradientButton>,
-    /// 没有可撤销的删除时顶上的禁用版「撤销删除」。
-    pub(crate) undo_disabled: Entity<GradientButton>,
+    pub(crate) undo: ButtonPair,
     pub(crate) sections: SectionScroll,
     pub(crate) phase: Phase,
     pub(crate) progress: Entity<ThemeProgress>,
@@ -435,9 +419,10 @@ impl DownloadPageState {
                     })
             })
         };
-        let start = {
+        let start = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .primary()
                     .label("开始")
@@ -445,10 +430,8 @@ impl DownloadPageState {
                         view.update(cx, |this, cx| this.start_download(window, cx))
                             .ok();
                     })
-            })
-        };
-        let start_disabled =
-            cx.new(|_| GradientButton::new().primary().label("开始").disabled(true));
+            }
+        });
         let reset = {
             let view = view.clone();
             cx.new(|_| {
@@ -460,17 +443,17 @@ impl DownloadPageState {
                     })
             })
         };
-        let terminate = {
+        let terminate = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .label("终止")
                     .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.terminate_download(cx)).ok();
                     })
-            })
-        };
-        let terminate_disabled = cx.new(|_| GradientButton::new().label("终止").disabled(true));
+            }
+        });
         let progress = cx.new(|_| ThemeProgress::new());
         let clear_all = {
             let view = view.clone();
@@ -482,17 +465,17 @@ impl DownloadPageState {
                     })
             })
         };
-        let undo = {
+        let undo = ButtonPair::new(cx, {
             let view = view.clone();
-            cx.new(|_| {
+            move || {
+                let view = view.clone();
                 GradientButton::new()
                     .label("撤销删除")
                     .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.undo_download(cx)).ok();
                     })
-            })
-        };
-        let undo_disabled = cx.new(|_| GradientButton::new().label("撤销删除").disabled(true));
+            }
+        });
         let column_widths = Rc::new(RefCell::new(Vec::new()));
         let table = cx.new(|cx| {
             TableState::new(DownloadsTable::new(view, column_widths.clone()), window, cx)
@@ -517,14 +500,11 @@ impl DownloadPageState {
             action,
             quality,
             start,
-            start_disabled,
             reset,
             terminate,
-            terminate_disabled,
             table,
             clear_all,
             undo,
-            undo_disabled,
             sections: SectionScroll::default(),
             phase: Phase::Idle,
             progress,
@@ -585,16 +565,8 @@ fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixel
     // 任务收尾期间 (`session.active()` 还占着) 也不能再起一个：终止后旧线程可能仍在
     // 转写 / 总结，两个任务会共用同一个 Whisper 服务与下载目录。进度条与阶段文案
     // 一起留到结果抵达，由 `finish_job` 统一收掉。
-    let start = if state.session.active().is_some() {
-        state.start_disabled.clone()
-    } else {
-        state.start.clone()
-    };
-    let terminate = if state.progress_visible {
-        state.terminate.clone()
-    } else {
-        state.terminate_disabled.clone()
-    };
+    let start = state.start.show(state.session.active().is_none());
+    let terminate = state.terminate.show(state.progress_visible);
     section(
         "下载视频",
         "请填写视频地址，支持 B 站与 YouTube 等平台的链接，YouTube 平台还需要额外提供 cookies.txt",
@@ -711,11 +683,7 @@ fn manage_section(
             .justify_between()
             .mt(px(BLOCK_GAP))
             .child(state.clear_all.clone())
-            .child(if state.table.read(cx).delegate().can_undo() {
-                state.undo.clone()
-            } else {
-                state.undo_disabled.clone()
-            }),
+            .child(state.undo.show(state.table.read(cx).delegate().can_undo())),
     )
     .into_any_element()
 }
@@ -907,7 +875,7 @@ impl AppView {
             whisper_service: self.whisper_service.clone(),
         };
         let signal = ProgressSignal::default();
-        let mut events = signal.subscribe();
+        let events = signal.subscribe();
         let state: Arc<Mutex<JobState>> = Arc::new(Mutex::new(JobState {
             phase: Phase::Preparing,
             detail: "正在准备…".to_string(),
@@ -930,35 +898,26 @@ impl AppView {
         self.set_status(format!("开始{label}…"), cx);
         download::spawn_job(request, state.clone(), control);
 
-        cx.spawn(async move |this, cx| {
-            loop {
-                // 先读一次当前快照，再等下一次信号；这样启动与结束时都不会漏。
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        let snapshot = {
-                            let mut guard = state.lock_recovered();
-                            (
-                                guard.phase,
-                                guard.progress,
-                                guard.indeterminate,
-                                guard.detail.clone(),
-                                guard.result.take(),
-                            )
-                        };
-                        this.apply_job_progress(
-                            job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.4, cx,
-                        )
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-                if !events.changed().await {
-                    break;
-                }
-            }
-        })
-        .detach();
+        spawn_progress_loop(
+            cx,
+            events,
+            move |this, cx| {
+                let snapshot = {
+                    let mut guard = state.lock_recovered();
+                    (
+                        guard.phase,
+                        guard.progress,
+                        guard.indeterminate,
+                        guard.detail.clone(),
+                        guard.result.take(),
+                    )
+                };
+                this.apply_job_progress(
+                    job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.4, cx,
+                )
+            },
+            |_, _| {},
+        );
     }
 
     /// 把一次轮询到的快照写进界面；返回是否继续轮询。
