@@ -23,6 +23,8 @@ struct Sink {
 }
 
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
+/// 日志目录单独存一份：panic hook 在锁被占用时要绕过 SINK 直接追加。
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// 打开 (必要时创建) 日志文件；目录不存在就补建。重复调用只生效第一次。
 /// 日志文件位置；界面「打开日志」与测试共用。
@@ -39,6 +41,7 @@ pub fn init(config_dir: &Path) {
     let Ok(file) = open(&dir) else {
         return;
     };
+    let _ = LOG_DIR.set(dir.clone());
     let _ = SINK.set(Mutex::new(Sink { dir, file }));
 }
 
@@ -88,7 +91,7 @@ pub fn install_panic_hook() {
             .unwrap_or("未命名线程")
             .to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
-        error(format!(
+        write_panic(format!(
             "线程 panic：{thread} · {message} · 位置 {location}\n{backtrace}"
         ));
     }));
@@ -114,6 +117,67 @@ fn write(level: &str, message: &str) {
     let line = format!("{stamp} {level} {message}\n");
     let _ = sink.file.write_all(line.as_bytes());
     let _ = sink.file.flush();
+}
+
+/// panic hook 专用写入口：不重入写路径的锁。
+///
+/// 正常写路径会拿 `SINK` 的锁；panic 若恰好发生在持锁期间，hook 再调 `write`
+/// 会在同一线程上自锁死。这里先 `try_lock`，拿不到就直接追加到日志文件。
+fn write_panic(message: String) {
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let message = crate::net::redact_text(&message);
+
+    if let Some(sink) = SINK.get()
+        && let Ok(mut sink) = sink.try_lock()
+    {
+        rotate_if_needed(&mut sink);
+        let _ = writeln!(sink.file, "{stamp} ERROR {message}");
+        let _ = sink.file.flush();
+        return;
+    }
+
+    // 锁被占用 (panic 就发生在写日志里)：直接追加，panic 现场比锁的一致性重要。
+    let Some(dir) = LOG_DIR.get() else {
+        return;
+    };
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(FILE_NAME))
+    {
+        let _ = writeln!(file, "{stamp} ERROR {message}");
+        let _ = file.flush();
+    }
+}
+
+/// 已经持有写锁时直接补一行：这里不能再走 `write()`，否则同一线程重入锁。
+fn write_locked(sink: &mut Sink, message: &str) {
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let message = crate::net::redact_text(message);
+    let _ = writeln!(sink.file, "{stamp} ERROR {message}");
+    let _ = sink.file.flush();
+}
+
+/// 清掉除最新一份以外的时间戳回退档案；`video-toolbox.log` 与 `.1.log` 不动。
+fn prune_fallback_logs(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("video-toolbox.") || !name.ends_with(".log") {
+            continue;
+        }
+        if name == FILE_NAME || name == ROTATED_NAME {
+            continue;
+        }
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// 超过上限就把当前文件改名成 `.1`；换名失败时退到时间戳名或截断，并留下记录。
@@ -146,12 +210,18 @@ fn rotate(sink: &mut Sink) {
             if let Ok(file) = open(&sink.dir) {
                 sink.file = file;
             }
-            error(format!(
-                "日志轮转失败：{} 无法改名为 {}，已改用 {}",
-                path.display(),
-                ROTATED_NAME,
-                fallback.display()
-            ));
+            // 回退文件也只留一份，不能每轮转一次就多一个时间戳档案。
+            prune_fallback_logs(&sink.dir, &fallback);
+            // 这里已经持有写锁，不能再调 `error()` (会重入同一把锁)。
+            write_locked(
+                sink,
+                &format!(
+                    "日志轮转失败：{} 无法改名为 {}，已改用 {}",
+                    path.display(),
+                    ROTATED_NAME,
+                    fallback.display()
+                ),
+            );
         }
         Err(rename_error) => {
             // 两个名字都换不了：截断当前文件，至少保证体积不继续膨胀。
@@ -204,6 +274,75 @@ mod rotate_tests {
     use super::{Sink, open, rotate};
     use std::io::Write as _;
     use std::os::windows::fs::OpenOptionsExt as _;
+
+    /// `.1` 被占用时走时间戳回退：这条路径以前会在持锁状态下再调 `error()` 自锁死，
+    /// 而且每轮转一次就多攒一个回退档案。
+    #[test]
+    fn a_locked_rotated_name_uses_a_timestamped_fallback_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-log-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video-toolbox.log");
+        std::fs::write(
+            &path, b"old
+",
+        )
+        .unwrap();
+        for name in [
+            "video-toolbox.20250101-000000.000.log",
+            "video-toolbox.20250102-000000.000.log",
+        ] {
+            std::fs::write(dir.join(name), b"old fallback").unwrap();
+        }
+        let rotated = dir.join("video-toolbox.1.log");
+        std::fs::write(&rotated, b"rotated old").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&rotated)
+            .unwrap();
+
+        let mut sink = Sink {
+            dir: dir.clone(),
+            file: open(&dir).unwrap(),
+        };
+        rotate(&mut sink);
+        drop(lock);
+
+        // 轮转失败要写进新文件，并且之后还能继续写。
+        sink.file
+            .write_all(
+                b"next line
+",
+            )
+            .unwrap();
+        sink.file.flush().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("日志轮转失败"), "轮转失败要留记录：{text}");
+        assert!(text.contains("next line"), "轮转后应能继续写：{text}");
+
+        // 回退档案只保留最新一份；`.1` 与被占用的旧档都没被动。
+        let fallbacks: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| {
+                name.starts_with("video-toolbox.")
+                    && name.ends_with(".log")
+                    && name != "video-toolbox.log"
+                    && name != "video-toolbox.1.log"
+            })
+            .collect();
+        assert_eq!(fallbacks.len(), 1, "回退档案只留一份：{fallbacks:?}");
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "rotated old");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_locked_log_falls_back_and_records_the_failure() {

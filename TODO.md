@@ -122,7 +122,7 @@
   - 风险：任务线程 panic 时若正持锁，收尾写不进 result、日志永久静默，界面停在「下载中」，恰是注释要防的场景。
   - 做法：`lock().unwrap_or_else(PoisonError::into_inner)` 收编毒化锁。
 
-- [ ] **P2-6 logger 的 panic hook 与写路径共用一把非重入锁**
+- [x] **P2-6 logger 的 panic hook 与写路径共用一把非重入锁**
   - 现状：hook 里调 `error()` 会再次 lock 同一把 `Mutex` (src/logger.rs:71-93)；轮转失败的回退名 `video-toolbox.{stamp}.log` 从不清理 (src/logger.rs:139-152)。
   - 风险：panic 发生在 `write` / `rotate` 持锁期间会死锁；回退路径无限积累时间戳备档，违背「只留一份旧档」。
   - 做法：写路径收编毒化锁，hook 内改 try_lock 或无锁直写；回退文件也遵守保留份数。
