@@ -112,7 +112,7 @@
   - 风险：同毫秒或时钟回拨时 `upsert` 替换掉旧记录行；双实例或旧线程交错写临时文件会 `rename` 到半截 JSON；`folder` 异常时转写结果落到 exe 目录。
   - 做法：`create_dir` 原子失败重试替代 `exists()`，不要回退到已存在目录；id 改进程内自增 + 时间戳；临时名带 pid / 随机后缀；入口校验 `folder` 非空且在下载根目录内。
 
-- [ ] **P2-4 补下链路的两处缺口**
+- [x] **P2-4 补下链路的两处缺口**
   - 现状：① crate 通道的进度靠 `DownloadEvent`，但 `forward_events` 只在 `run_download` 订阅 (src/download.rs:838)，`redownload` 没起转发任务；② 视频分支没有「换容器扩展名时删旧文件」的处理，音频分支有 (src/download.rs:780-784)，输出还固定成 `video.mp4`。
   - 风险：补下落到 crate 通道时进度条冻在 2%；旧记录是 `video.webm` 而补下得到 `video.mp4` 时一目录两份大文件。
   - 做法：进度订阅挪到两处共用的初始化；视频分支照音频分支删掉扩展名不同的旧 `record.video`。

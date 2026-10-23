@@ -646,10 +646,10 @@ async fn redownload(
     check(control)?;
 
     // cookies 只在文件还在时才带：老记录里的路径可能早被删了。
-    let cookies = record
+    let cookies: Option<PathBuf> = record
         .cookies
         .as_deref()
-        .map(Path::new)
+        .map(PathBuf::from)
         .filter(|path| path.is_file());
 
     let mut builder = Downloader::builder(
@@ -657,7 +657,7 @@ async fn redownload(
         &request.downloads_dir,
     )
     .with_timeout(Duration::from_secs(900));
-    if let Some(cookies) = cookies {
+    if let Some(cookies) = &cookies {
         builder = builder.with_cookies(cookies);
     }
     let downloader = builder
@@ -665,13 +665,44 @@ async fn redownload(
         .await
         .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
 
+    // crate 通道的进度靠事件总线：补下也要订阅，否则进度条会冻在 2%。
+    let forwarder = tokio::spawn(forward_events(downloader.subscribe_events(), state.clone()));
+    let result = redownload_media(
+        request,
+        kind,
+        state,
+        control,
+        record,
+        &ytdlp,
+        &ffmpeg,
+        &downloader,
+        cookies.as_deref(),
+    )
+    .await;
+    forwarder.abort();
+    result
+}
+
+/// 补下的主体：取元数据、按目标下载并写回记录。
+#[allow(clippy::too_many_arguments)]
+async fn redownload_media(
+    request: &JobRequest,
+    kind: RedownloadKind,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+    record: &mut DownloadRecord,
+    ytdlp: &Path,
+    ffmpeg: &Path,
+    downloader: &Downloader,
+    cookies: Option<&Path>,
+) -> Result<(), RunError> {
     set_phase(
         state,
         Phase::Fetching,
         PROGRESS_METADATA,
         "正在解析视频信息…",
     );
-    let video = fetch_video(&ytdlp, &record.url, cookies, request.node.as_deref(), state).await?;
+    let video = fetch_video(ytdlp, &record.url, cookies, request.node.as_deref(), state).await?;
     check(control)?;
 
     let folder = record.folder.clone();
@@ -682,7 +713,7 @@ async fn redownload(
     // 记录里的页面地址决定要不要自带 Referer。
     let progress = StreamProgress::default();
     let target = StreamTarget {
-        downloader: &downloader,
+        downloader,
         state,
         control,
         progress: &progress,
@@ -742,7 +773,7 @@ async fn redownload(
                     tokio::fs::rename(&produced, &output)
                         .await
                         .map_err(|error| format!("替换视频失败：{error}"))?;
-                    record.video = Some(output);
+                    replace_old_video(record, &output).await;
                 }
                 None => {
                     // 只剩音视频合流格式时它自带音频，下下来就是成品。
@@ -758,7 +789,7 @@ async fn redownload(
                     tokio::fs::rename(temp.path(), &output)
                         .await
                         .map_err(|error| format!("替换视频失败：{error}"))?;
-                    record.video = Some(output);
+                    replace_old_video(record, &output).await;
                 }
             }
         }
@@ -805,7 +836,7 @@ async fn redownload(
                         "正在提取音频…",
                     );
                     let audio_temp = TempFile::new(folder.join("audio.download.m4a"));
-                    extract_audio(&ffmpeg, muxed.path(), audio_temp.path()).await?;
+                    extract_audio(ffmpeg, muxed.path(), audio_temp.path()).await?;
                     let output = folder.join("audio.m4a");
                     tokio::fs::rename(audio_temp.path(), &output)
                         .await
@@ -825,6 +856,16 @@ async fn redownload(
 
     set_phase(state, Phase::Finished, PROGRESS_FINISHED, "完成");
     Ok(())
+}
+
+/// 覆盖记录里的旧视频：换了容器扩展名时把旧文件删掉，别在同一目录留两份。
+async fn replace_old_video(record: &mut DownloadRecord, path: &Path) {
+    if let Some(old) = record.video.take()
+        && old != path
+    {
+        let _ = tokio::fs::remove_file(&old).await;
+    }
+    record.video = Some(path.to_path_buf());
 }
 
 fn audio_of(record: &DownloadRecord) -> Result<PathBuf, RunError> {
@@ -4403,6 +4444,180 @@ exit /b 1
             !folder.join("video.mp4").exists(),
             "半成品视频不能留在目录里"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 假 yt-dlp：`--version` 报一个版本，其余情况输出最小元数据。
+    #[cfg(windows)]
+    fn fake_ytdlp(
+        dir: &std::path::Path,
+        video_url: Option<&str>,
+        audio_url: Option<&str>,
+    ) -> std::path::PathBuf {
+        let mut formats = Vec::new();
+        if let Some(url) = video_url {
+            formats.push(format!(
+                "{{\"format\":\"137 - video\",\"format_id\":\"137\",\"url\":\"{url}\",\"ext\":\"mp4\",\"vcodec\":\"avc1\",\"acodec\":\"none\",\"http_headers\":{{\"User-Agent\":\"video-toolbox-test\",\"Accept\":\"*/*\"}}}}"
+            ));
+        }
+        if let Some(url) = audio_url {
+            formats.push(format!(
+                "{{\"format\":\"140 - audio\",\"format_id\":\"140\",\"url\":\"{url}\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a\",\"http_headers\":{{\"User-Agent\":\"video-toolbox-test\",\"Accept\":\"*/*\"}}}}"
+            ));
+        }
+        let json = format!(
+            "{{\"id\":\"fake\",\"title\":\"fake redownload\",\"webpage_url\":\"https://www.bilibili.com/video/BV1fake\",\"formats\":[{}]}}",
+            formats.join(",")
+        );
+        let exe = dir.join("fake-yt-dlp.cmd");
+        std::fs::write(
+            &exe,
+            format!(
+                "@echo off\nif \"%1\"==\"--version\" (\n  echo 2026.10.23\n  exit /b 0\n)\necho {json}\nexit /b 0\n"
+            ),
+        )
+        .unwrap();
+        exe
+    }
+
+    /// 假 ffmpeg：忽略参数，只把最后一个参数 (输出路径) 创建出来。
+    #[cfg(windows)]
+    fn fake_ffmpeg_creating_output(dir: &std::path::Path) -> std::path::PathBuf {
+        let exe = dir.join("fake-ffmpeg.cmd");
+        std::fs::write(
+            &exe,
+            "@echo off\nsetlocal enabledelayedexpansion\nset \"LAST=\"\nfor %%A in (%*) do set \"LAST=%%~A\"\nif not \"!LAST!\"==\"\" copy /y NUL \"!LAST!\" >nul\nexit /b 0\n",
+        )
+        .unwrap();
+        exe
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_fake_redownload_writes_the_audio_back_into_the_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-fake-redownload-audio-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = dir.join("downloads").join("record");
+        std::fs::create_dir_all(&folder).unwrap();
+        let audio_bytes = "fake-audio-bytes";
+        let (audio_url, server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\nContent-Length: {}\nConnection: close\n\n{audio_bytes}",
+            audio_bytes.len()
+        ));
+        let ytdlp = fake_ytdlp(&dir, None, Some(&audio_url));
+        let ffmpeg = dir.join("unused-ffmpeg.cmd");
+        std::fs::write(&ffmpeg, "@echo off\nexit /b 0\n").unwrap();
+
+        let mut record = super::DownloadRecord::new("https://www.bilibili.com/video/BV1fake");
+        record.title = "补下音频".to_string();
+        record.folder = folder.clone();
+        let id = record.id;
+
+        let request = super::JobRequest {
+            task: super::JobTask::RedownloadAudio {
+                record: record.clone(),
+            },
+            downloads_dir: dir.join("downloads"),
+            bin_dir: dir.join("bin"),
+            ffmpeg: Some(ffmpeg),
+            ytdlp: Some(ytdlp),
+            node: None,
+            whisper_exe: dir.join("unused.exe"),
+            whisper: crate::config::WhisperConfig::default(),
+            ai: crate::config::AiConfig::default(),
+            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
+        };
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let control = Arc::new(JobControl::new());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let outcome = runtime.block_on(super::execute(request, &state, &control));
+        assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
+        server.join().unwrap();
+        let updated = outcome.record.expect("更新后的记录");
+        assert_eq!(updated.id, id, "补下不能换记录 id");
+        let audio = updated.audio.expect("音频路径");
+        assert!(audio.starts_with(&folder), "音频要写回记录目录");
+        assert!(audio.is_file());
+        assert_eq!(std::fs::read(&audio).unwrap(), audio_bytes.as_bytes());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_fake_redownload_replaces_the_old_video_container() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-fake-redownload-video-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = dir.join("downloads").join("record");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old_video = folder.join("video.webm");
+        std::fs::write(&old_video, b"old container").unwrap();
+
+        let video_bytes = "fake-video-bytes";
+        let audio_bytes = "fake-audio-bytes";
+        let (video_url, video_server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\nContent-Length: {}\nConnection: close\n\n{video_bytes}",
+            video_bytes.len()
+        ));
+        let (audio_url, audio_server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\nContent-Length: {}\nConnection: close\n\n{audio_bytes}",
+            audio_bytes.len()
+        ));
+        let ytdlp = fake_ytdlp(&dir, Some(&video_url), Some(&audio_url));
+        let ffmpeg = fake_ffmpeg_creating_output(&dir);
+
+        let mut record = super::DownloadRecord::new("https://www.bilibili.com/video/BV1fake");
+        record.title = "补下视频".to_string();
+        record.folder = folder.clone();
+        record.video = Some(old_video.clone());
+        let id = record.id;
+
+        let request = super::JobRequest {
+            task: super::JobTask::RedownloadVideo {
+                record: record.clone(),
+            },
+            downloads_dir: dir.join("downloads"),
+            bin_dir: dir.join("bin"),
+            ffmpeg: Some(ffmpeg),
+            ytdlp: Some(ytdlp),
+            node: None,
+            whisper_exe: dir.join("unused.exe"),
+            whisper: crate::config::WhisperConfig::default(),
+            ai: crate::config::AiConfig::default(),
+            whisper_service: std::sync::Arc::new(crate::whisper::WhisperService::new()),
+        };
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let control = Arc::new(JobControl::new());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let outcome = runtime.block_on(super::execute(request, &state, &control));
+        assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
+        video_server.join().unwrap();
+        audio_server.join().unwrap();
+        let updated = outcome.record.expect("更新后的记录");
+        assert_eq!(updated.id, id);
+        let video = updated.video.expect("视频路径");
+        assert_eq!(video, folder.join("video.mp4"));
+        assert!(video.is_file());
+        assert!(!old_video.exists(), "换了容器扩展名后旧文件要删掉");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
