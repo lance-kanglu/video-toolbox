@@ -194,6 +194,24 @@ impl DownloadRecord {
             || self.transcript.is_some()
             || self.summary.is_some()
     }
+
+    /// 丢掉指向不存在文件的字段，让记录只描述磁盘上真实存在的产物。
+    ///
+    /// 任务失败时最容易出现「字段写进去了、文件却没写成」：例如下载失败前已经填了
+    /// 目录、转写失败时旧指针被截断。收尾时按 `is_file` 统一核一遍，界面上的「存在」
+    /// 才可信，补下也只会针对真正缺失的那一步。
+    fn prune_missing_files(&mut self) {
+        for slot in [
+            &mut self.video,
+            &mut self.audio,
+            &mut self.transcript,
+            &mut self.summary,
+        ] {
+            if slot.as_ref().is_some_and(|path| !path.is_file()) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /// 任务类型：一次完整下载，或对已有记录补做某一步。
@@ -279,6 +297,7 @@ impl JobControl {
 }
 
 /// 任务在阶段边界上提前收尾的信号。
+#[derive(Debug)]
 enum RunError {
     Cancelled,
     Failed(String),
@@ -372,6 +391,8 @@ async fn execute(
     };
 
     let result = run(&request, state, control, &mut record).await;
+    // 记录只描述真实落盘的文件：失败留下的空指针、被删掉的旧文件都在这里清掉。
+    record.prune_missing_files();
     match result {
         Ok(summary) => JobOutcome {
             record: record.has_files().then_some(record),
@@ -454,6 +475,28 @@ async fn run(
     }
 }
 
+/// 下载中的临时文件：离开作用域就删，成功改名后自然成为空操作。
+///
+/// 补下沿用旧目录时，所有新内容都先落到临时名，成功后再原子替换原文件；
+/// 中途失败时旧的 video / audio 不会被截断，临时文件也不会留下。
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// 补下缺失的视频 / 音频：复用记录里的目录与 cookies，只覆盖对应的那一个文件。
 async fn redownload(
     request: &JobRequest,
@@ -510,46 +553,61 @@ async fn redownload(
             set_phase(state, Phase::Downloading, 2.0, "正在下载视频…");
             match video.select_video_format(VideoQuality::Best, VideoCodecPreference::Any) {
                 Some(format) => {
-                    // 中间流单独起名，不能盖掉记录里已有的 video.mp4 与 audio.*。
-                    let stream = folder.join(format!(
+                    // 中间流与合成结果都用临时名：失败时旧 video.mp4 原样保留。
+                    let stream = TempFile::new(folder.join(format!(
                         "video_stream.{}",
                         format.download_info.ext.as_str()
-                    ));
-                    download_stream(&target, format, &stream).await?;
+                    )));
+                    download_stream(&target, format, stream.path()).await?;
 
                     let audio_format = video
                         .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
                         .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
-                    let audio_stream = folder.join(format!(
+                    let audio_stream = TempFile::new(folder.join(format!(
                         "audio_stream.{}",
                         audio_format.download_info.ext.as_str()
-                    ));
-                    download_stream(&target, audio_format, &audio_stream).await?;
+                    )));
+                    download_stream(&target, audio_format, audio_stream.path()).await?;
                     check(control)?;
 
                     set_phase(state, Phase::Downloading, 70.0, "正在合成视频…");
+                    let merged = TempFile::new(folder.join("video.download.mp4"));
                     let output = folder.join("video.mp4");
-                    let merged = downloader
-                        .combine_audio_and_video_to_path(&audio_stream, &stream, &output)
+                    let produced = downloader
+                        .combine_audio_and_video_to_path(
+                            audio_stream.path(),
+                            stream.path(),
+                            merged.path(),
+                        )
                         .await
                         .map_err(|error| format!("合成视频失败：{}", describe(&error)))?;
-                    if !merged.is_file() {
+                    if !produced.is_file() {
                         return Err(RunError::Failed(format!(
                             "合成后的视频不存在：{}",
-                            merged.display()
+                            produced.display()
                         )));
                     }
-                    let _ = tokio::fs::remove_file(&stream).await;
-                    let _ = tokio::fs::remove_file(&audio_stream).await;
-                    record.video = Some(merged);
+                    // 全部成功才用新文件原子替换旧视频。
+                    tokio::fs::rename(&produced, &output)
+                        .await
+                        .map_err(|error| format!("替换视频失败：{error}"))?;
+                    record.video = Some(output);
                 }
                 None => {
                     // 只剩音视频合流格式时它自带音频，下下来就是成品。
                     let format = muxed_format(&video)
                         .ok_or_else(|| RunError::Failed("该视频没有可用的视频流".to_string()))?;
-                    let path = folder.join(format!("video.{}", format.download_info.ext.as_str()));
-                    download_stream(&target, format, &path).await?;
-                    record.video = Some(path);
+                    let temp = TempFile::new(folder.join(format!(
+                        "video.download.{}",
+                        format.download_info.ext.as_str()
+                    )));
+                    download_stream(&target, format, temp.path()).await?;
+                    let output =
+                        folder.join(format!("video.{}", format.download_info.ext.as_str()));
+                    tokio::fs::rename(temp.path(), &output)
+                        .await
+                        .map_err(|error| format!("替换视频失败：{error}"))?;
+                    record.video = Some(output);
                 }
             }
         }
@@ -559,21 +617,34 @@ async fn redownload(
                 .select_audio_format(AudioQuality::Best, AudioCodecPreference::Any)
             {
                 Some(format) => {
-                    let path = folder.join(format!("audio.{}", format.download_info.ext.as_str()));
-                    download_stream(&target, format, &path).await?;
-                    path
+                    let temp = TempFile::new(folder.join(format!(
+                        "audio.download.{}",
+                        format.download_info.ext.as_str()
+                    )));
+                    download_stream(&target, format, temp.path()).await?;
+                    let output =
+                        folder.join(format!("audio.{}", format.download_info.ext.as_str()));
+                    tokio::fs::rename(temp.path(), &output)
+                        .await
+                        .map_err(|error| format!("替换音频失败：{error}"))?;
+                    output
                 }
                 None => {
                     set_phase(state, Phase::Downloading, 2.0, "正在下载合流文件…");
                     let format = muxed_format(&video)
                         .ok_or_else(|| RunError::Failed("该视频没有可用的纯音频流".to_string()))?;
-                    let temp = folder.join(format!("muxed.{}", format.download_info.ext.as_str()));
-                    download_stream(&target, format, &temp).await?;
+                    let muxed = TempFile::new(
+                        folder.join(format!("muxed.{}", format.download_info.ext.as_str())),
+                    );
+                    download_stream(&target, format, muxed.path()).await?;
                     set_phase(state, Phase::Downloading, 60.0, "正在提取音频…");
-                    let audio = folder.join("audio.m4a");
-                    extract_audio(&ffmpeg, &temp, &audio).await?;
-                    let _ = tokio::fs::remove_file(&temp).await;
-                    audio
+                    let audio_temp = TempFile::new(folder.join("audio.download.m4a"));
+                    extract_audio(&ffmpeg, muxed.path(), audio_temp.path()).await?;
+                    let output = folder.join("audio.m4a");
+                    tokio::fs::rename(audio_temp.path(), &output)
+                        .await
+                        .map_err(|error| format!("替换音频失败：{error}"))?;
+                    output
                 }
             };
             // 换了容器扩展名时把旧的音频删掉，别在同一目录留下两份。
@@ -889,9 +960,7 @@ async fn write_transcript(
     text: &str,
 ) -> Result<(), RunError> {
     let path = folder.join("transcript.txt");
-    tokio::fs::write(&path, text)
-        .await
-        .map_err(|error| RunError::Failed(format!("写入转写结果失败：{error}")))?;
+    write_text_atomic(&path, text).await?;
     record.transcript = Some(path);
     Ok(())
 }
@@ -902,10 +971,32 @@ async fn write_summary(
     content: &str,
 ) -> Result<(), RunError> {
     let path = folder.join("summary.md");
-    tokio::fs::write(&path, content)
-        .await
-        .map_err(|error| RunError::Failed(format!("写入总结失败：{error}")))?;
+    write_text_atomic(&path, content).await?;
     record.summary = Some(path);
+    Ok(())
+}
+
+/// 先写同目录的临时文件，再原子替换，避免写一半把上一版转写 / 总结毁掉。
+///
+/// 失败时临时文件不会留下；目标文件保持原样，记录里的指针也就仍然有效。
+async fn write_text_atomic(path: &Path, text: &str) -> Result<(), RunError> {
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    if let Err(error) = tokio::fs::write(&temp, text).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(RunError::Failed(format!(
+            "写入 {} 失败：{error}",
+            temp.display()
+        )));
+    }
+    if let Err(error) = tokio::fs::rename(&temp, path).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(RunError::Failed(format!(
+            "替换 {} 失败：{error}",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -2806,6 +2897,77 @@ mod tests {
         assert!(!record.has_files(), "空记录不算有效下载");
         record.transcript = Some(std::path::PathBuf::from("C:/videos/transcript.txt"));
         assert!(record.has_files(), "只剩转写文件时记录仍应保留");
+    }
+
+    #[test]
+    fn records_only_keep_files_that_exist_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-prune-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mp4");
+        std::fs::write(&video, b"video").unwrap();
+
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+        record.video = Some(video.clone());
+        record.audio = Some(dir.join("audio.m4a"));
+        record.transcript = Some(dir.join("transcript.txt"));
+        record.summary = Some(dir.join("summary.md"));
+        record.prune_missing_files();
+
+        assert_eq!(record.video.as_deref(), Some(video.as_path()));
+        assert!(record.audio.is_none(), "不存在的音频不能留在记录里");
+        assert!(record.transcript.is_none());
+        assert!(record.summary.is_none());
+        assert!(record.has_files(), "真实存在的视频仍应让记录有效");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn text_writes_replace_the_old_file_and_clean_up_the_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-atomic-text-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.txt");
+        std::fs::write(&path, "old").unwrap();
+
+        super::write_text_atomic(&path, "new")
+            .await
+            .expect("写入应当成功");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(!dir.join("transcript.txt.tmp").exists(), "临时文件不能残留");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_files_are_removed_when_the_guard_drops() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-temp-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio.download.m4a");
+        std::fs::write(&path, b"partial").unwrap();
+        {
+            let _guard = super::TempFile::new(path.clone());
+        }
+        assert!(!path.exists(), "离开作用域后临时文件应当删掉");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
