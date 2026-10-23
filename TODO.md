@@ -37,7 +37,7 @@
   - 做法：解析失败先把原文件改名 `downloads.corrupt-<时间>.json`，再按数组逐条 salvage；写入改临时文件 + `rename` 原子替换。
   - 验收：手工截断 JSON 后启动，能救的记录还在，坏文件留档，日志有记录。
 
-- [ ] **P0-4 config.json 防抖 + 原子写**
+- [x] **P0-4 config.json 防抖 + 原子写**
   - 现状：[on_ai_field_edited](src/pages/settings.rs#L257)、工具路径、目录输入都是每次 `Change` 调 [Config::save](src/config.rs#L191)；`std::fs::write` 直接覆盖。
   - 做法：300~500ms 防抖，关窗 / 失焦 flush；临时文件 + `rename`；写失败在状态栏提示一次，不只进日志。
   - 验收：连续输入只落盘一次；关窗立即落盘；模拟写入失败能看到提示。

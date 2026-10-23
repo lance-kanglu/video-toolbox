@@ -32,11 +32,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// 启动时切到某一页，供截图核对构造确定的画面。
 pub const PAGE_ENV: &str = "VIDEO_TOOLBOX_PAGE";
 const TOP_BAR_HEIGHT: f32 = 48.;
 const STATUS_BAR_HEIGHT: f32 = 26.;
+/// 配置写盘的防抖窗口：连续输入时只在停手后落盘一次。
+const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -647,6 +650,11 @@ pub(crate) struct AppView {
 
     /// 程序写输入框 (自动 / 浏览) 时置位，避免把写入当成用户编辑。
     suppress_tool_change: bool,
+    /// 配置写盘防抖：每次编辑自增，只有最新一次定时器会真正落盘。
+    config_save_generation: u64,
+    config_save_dirty: bool,
+    /// 落盘成功后要显示的状态栏文案；连续编辑时只保留最后一次的说法。
+    config_save_message: Option<SharedString>,
     pub(crate) config: Config,
     titlebar: TitlebarAppearance,
     /// 信息页整页滚动位置：最小窗口下固定内容加表格最小高度会超出可视区。
@@ -1275,6 +1283,15 @@ impl AppView {
                 .ok();
         }));
 
+        // 窗口失焦时把攒着的配置落盘：用户切走程序也算「停手」，不必等关窗。
+        subscriptions.push(
+            cx.observe_window_activation(window, move |this, window, cx| {
+                if !window.is_window_active() {
+                    this.flush_config_save(cx);
+                }
+            }),
+        );
+
         Self {
             page,
             palette,
@@ -1370,6 +1387,9 @@ impl AppView {
             ai_model,
             ai_prompt,
             suppress_tool_change: false,
+            config_save_generation: 0,
+            config_save_dirty: false,
+            config_save_message: None,
             config,
             titlebar: TitlebarAppearance::default(),
             info_scroll: ScrollHandle::new(),
@@ -1392,6 +1412,8 @@ impl AppView {
         }
         crate::logger::info("窗口关闭：已通知后台任务停止");
         self.set_status("正在退出，已通知后台任务停止", cx);
+        // 关窗是最后一次落盘机会：攒着的编辑不能因为没等防抖计时就丢。
+        self.flush_config_save(cx);
     }
 
     pub(crate) fn select_page(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1450,6 +1472,62 @@ impl AppView {
     pub(crate) fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = status.into();
         cx.notify();
+    }
+
+    /// 记下「配置要落盘」，等用户停手 400 毫秒再写一次。
+    ///
+    /// 连续输入时每次编辑都会自增代数并起一个定时器，但只有最新那个在醒来时
+    /// 代数仍然匹配，于是只写一次盘；状态栏文案也跟着推迟到写盘之后。
+    pub(crate) fn schedule_config_save(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config_save_dirty = true;
+        self.config_save_message = Some(message.into());
+        self.config_save_generation = self.config_save_generation.wrapping_add(1);
+        let generation = self.config_save_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONFIG_SAVE_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.config_save_generation == generation {
+                    this.flush_config_save(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 离散操作 (下拉菜单、浏览按钮) 立即写盘，同时把攒着的文本编辑一起落盘。
+    pub(crate) fn save_config_now(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config_save_dirty = true;
+        self.config_save_message = Some(message.into());
+        self.flush_config_save(cx);
+    }
+
+    /// 立即写盘；没有待写改动时什么都不做，避免重复提示。
+    fn flush_config_save(&mut self, cx: &mut Context<Self>) {
+        if !self.config_save_dirty {
+            return;
+        }
+        self.config_save_dirty = false;
+        match self.config.save() {
+            Ok(()) => {
+                if let Some(message) = self.config_save_message.take() {
+                    self.set_status(message, cx);
+                }
+            }
+            Err(error) => {
+                self.config_save_message = None;
+                crate::logger::error(format!("配置保存失败：{error}"));
+                self.set_status(format!("设置保存失败：{error}"), cx);
+            }
+        }
     }
 
     pub(crate) fn finish_analysis(
@@ -1626,7 +1704,6 @@ impl AppView {
             Tool::Ytdlp => self.config.ytdlp = stored,
             Tool::Node => self.config.node = stored,
         }
-        self.config.save();
 
         let resolved = self
             .tool_field(tool)
@@ -1637,7 +1714,7 @@ impl AppView {
             Some(path) => format!("{} 路径：{path}", tool.label()),
             None => format!("未找到 {}，请手动指定可执行文件", tool.label()),
         };
-        self.set_status(message, cx);
+        self.schedule_config_save(message, cx);
     }
 
     fn auto_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1658,14 +1735,13 @@ impl AppView {
             Tool::Ytdlp => self.config.ytdlp = None,
             Tool::Node => self.config.node = None,
         }
-        self.config.save();
         self.write_tool_text(tool, text, window, cx);
 
         let message = match &detected {
             Some(path) => format!("已重新检测 {}：{}", tool.label(), display_path(path)),
             None => format!("未找到 {}，请点击「浏览」手动指定", tool.label()),
         };
-        self.set_status(message, cx);
+        self.save_config_now(message, cx);
     }
 
     fn browse_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
@@ -1712,9 +1788,8 @@ impl AppView {
             Tool::Ytdlp => self.config.ytdlp = Some(text.clone()),
             Tool::Node => self.config.node = Some(text.clone()),
         }
-        self.config.save();
         self.write_tool_text(tool, text.clone(), window, cx);
-        self.set_status(format!("{} 已设为 {text}", tool.label()), cx);
+        self.save_config_now(format!("{} 已设为 {text}", tool.label()), cx);
     }
 
     fn top_bar(&self) -> AnyElement {

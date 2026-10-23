@@ -245,13 +245,12 @@ impl AppView {
             return;
         }
         *slot = value.to_string();
-        self.config.save();
         let message = match choice {
             WhisperChoice::Model => format!("Whisper 模型已设为 {value}"),
             WhisperChoice::Language => format!("Whisper 语言已设为 {value}"),
             WhisperChoice::Device => format!("Whisper 设备已设为 {value}"),
         };
-        self.set_status(message, cx);
+        self.save_config_now(message, cx);
     }
 
     pub(crate) fn on_ai_field_edited(
@@ -272,8 +271,7 @@ impl AppView {
             return;
         }
         *slot = value;
-        self.config.save();
-        self.set_status("AI 设置已保存", cx);
+        self.schedule_config_save("AI 设置已保存", cx);
     }
 
     pub(crate) fn on_downloads_dir_edited(&mut self, text: String, cx: &mut Context<Self>) {
@@ -287,12 +285,11 @@ impl AppView {
             return;
         }
         self.config.downloads_dir = stored;
-        self.config.save();
         let message = match value.is_empty() {
             true => "下载保存目录已恢复默认".to_string(),
             false => format!("下载保存目录已设为 {value}"),
         };
-        self.set_status(message, cx);
+        self.schedule_config_save(message, cx);
     }
 
     pub(crate) fn on_convert_dir_edited(&mut self, text: String, cx: &mut Context<Self>) {
@@ -308,7 +305,6 @@ impl AppView {
         // 转换页的输出框如果还停在旧默认值上，就跟着新设置走；用户自己改过的路径保持不动。
         let previous_default = self.config.convert_dir().display().to_string();
         self.config.convert_dir = stored;
-        self.config.save();
         let new_default = self.config.convert_dir().display().to_string();
         let current = field_text(&self.convert_output, cx).trim().to_string();
         let follow = !self.convert_running
@@ -330,7 +326,7 @@ impl AppView {
             true => "转换保存目录已恢复默认".to_string(),
             false => format!("转换保存目录已设为 {value}"),
         };
-        self.set_status(message, cx);
+        self.schedule_config_save(message, cx);
     }
 
     pub(crate) fn browse_convert_dir(&mut self, cx: &mut Context<Self>) {
@@ -349,7 +345,6 @@ impl AppView {
                 this.update_in(cx, |this, window, cx| {
                     let previous_default = this.config.convert_dir().display().to_string();
                     this.config.convert_dir = Some(text.clone());
-                    this.config.save();
                     let input = field_input(&this.convert_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
                     if !this.convert_running && !this.convert_source_mode {
@@ -361,7 +356,7 @@ impl AppView {
                             });
                         }
                     }
-                    this.set_status(format!("转换保存目录已设为 {text}"), cx);
+                    this.save_config_now(format!("转换保存目录已设为 {text}"), cx);
                 })
                 .ok();
             }
@@ -384,10 +379,9 @@ impl AppView {
                 let text = path.display().to_string();
                 this.update_in(cx, |this, window, cx| {
                     this.config.downloads_dir = Some(text.clone());
-                    this.config.save();
                     let input = field_input(&this.downloads_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    this.set_status(format!("下载保存目录已设为 {text}"), cx);
+                    this.save_config_now(format!("下载保存目录已设为 {text}"), cx);
                 })
                 .ok();
             }

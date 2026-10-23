@@ -187,8 +187,10 @@ impl Config {
         self.dir.join("bin")
     }
 
-    /// 写回磁盘。失败保持静默：配置只是便利项，不该挡住界面。
-    pub fn save(&self) {
+    /// 写回磁盘：先写同目录的临时文件，再原子替换。
+    ///
+    /// 失败把原因交回调用方：配置写不进去时界面要提示一次，不能只进日志。
+    pub fn save(&self) -> Result<(), String> {
         let file = ConfigFile {
             ffmpeg: self.ffmpeg.clone(),
             ffprobe: self.ffprobe.clone(),
@@ -201,17 +203,22 @@ impl Config {
             whisper: self.whisper.clone(),
             ai: self.ai.clone(),
         };
-        let Ok(text) = serde_json::to_string_pretty(&file) else {
-            crate::logger::error("配置序列化失败，本次修改没有落盘");
-            return;
-        };
-        if let Err(error) = std::fs::create_dir_all(&self.dir) {
-            crate::logger::error(format!("无法创建配置目录 {}：{error}", self.dir.display()));
-            return;
+        let text = serde_json::to_string_pretty(&file)
+            .map_err(|error| format!("配置序列化失败：{error}"))?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("无法创建配置目录 {}：{error}", self.dir.display()))?;
+        // 临时文件与目标同目录，`rename` 才是同卷的原子替换。
+        let path = self.path();
+        let temp = path.with_extension("json.tmp");
+        if let Err(error) = std::fs::write(&temp, text) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("写入 {} 失败：{error}", temp.display()));
         }
-        if let Err(error) = std::fs::write(self.path(), text) {
-            crate::logger::error(format!("写入 {} 失败：{error}", self.path().display()));
+        if let Err(error) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("替换 {} 失败：{error}", path.display()));
         }
+        Ok(())
     }
 
     fn apply(&mut self, file: ConfigFile) {
@@ -464,5 +471,44 @@ mod tests {
         assert_eq!(config.convert_dir(), PathBuf::from("E:\\renders"));
         config.convert_dir = Some("   ".to_string());
         assert_eq!(config.convert_dir(), config.downloads_dir());
+    }
+
+    #[test]
+    fn config_is_written_atomically_and_reports_failures() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-config-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = Config {
+            dir: dir.clone(),
+            ..Default::default()
+        };
+        config.ai.model = "test-model".to_string();
+        config.save().expect("正常目录应当能写");
+
+        let text = std::fs::read_to_string(config.path()).unwrap();
+        assert!(text.contains("test-model"));
+        assert!(!dir.join("config.json.tmp").exists(), "临时文件不能残留");
+
+        // 第二次写盘要在已有文件上原子替换，Windows 上同样不能失败。
+        config.ai.model = "second-model".to_string();
+        config.save().expect("覆盖已有配置应当成功");
+        let text = std::fs::read_to_string(config.path()).unwrap();
+        assert!(text.contains("second-model"));
+
+        // 把配置目录换成一个普通文件：创建目录失败，调用方必须拿到错误。
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let broken = Config {
+            dir: blocked,
+            ..Default::default()
+        };
+        assert!(broken.save().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
