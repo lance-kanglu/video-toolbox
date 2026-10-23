@@ -107,7 +107,7 @@
   - 风险：下载源卡住时任务永远停在「首次使用，正在下载 yt-dlp…」，点「终止」要等安装返回才生效。
   - 做法：安装步骤套超时，安装循环里看取消开关。
 
-- [ ] **P2-3 下载记录的并发与路径边界**
+- [x] **P2-3 下载记录的并发与路径边界**
   - 现状：① `unique_folder` 是 `exists()` 后建目录，999 次后回退到已存在的那个 (src/download.rs:2434-2447)；② 记录 id 是毫秒时间戳，失败回退 `unwrap_or(0)` (src/download.rs:183-186)，`upsert` 按 id 替换 (src/pages/download.rs:76)；③ `downloads.json.tmp` / `transcript.txt.tmp` 固定名 (src/download.rs:2635、1152-1154)；④ 补转写 / 补总结不建目录，`folder` 为空时产物写进 CWD 并记录相对路径 (src/download.rs:537-543、1126-1135)。
   - 风险：同毫秒或时钟回拨时 `upsert` 替换掉旧记录行；双实例或旧线程交错写临时文件会 `rename` 到半截 JSON；`folder` 异常时转写结果落到 exe 目录。
   - 做法：`create_dir` 原子失败重试替代 `exists()`，不要回退到已存在目录；id 改进程内自增 + 时间戳；临时名带 pid / 随机后缀；入口校验 `folder` 非空且在下载根目录内。

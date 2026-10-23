@@ -184,10 +184,7 @@ pub struct DownloadRecord {
 impl DownloadRecord {
     fn new(url: &str) -> Self {
         Self {
-            id: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis() as u64)
-                .unwrap_or(0),
+            id: next_record_id(),
             title: String::new(),
             url: url.to_string(),
             cookies: None,
@@ -516,6 +513,35 @@ async fn execute(
     }
 }
 
+/// 补做任务只往记录里的目录写：目录为空或跑出下载根目录都直接拒绝。
+///
+/// `folder` 来自 downloads.json，损坏或手改后可能是空串 / 别的目录；空串会让产物
+/// 落到当前工作目录 (exe 旁边)，跑出根目录则可能覆盖用户别处的文件。
+fn ensure_record_folder(record: &DownloadRecord, downloads_dir: &Path) -> Result<(), RunError> {
+    if record.folder.as_os_str().is_empty() {
+        return Err(RunError::Failed(
+            "记录里没有保存目录，无法补做；请重新下载".to_string(),
+        ));
+    }
+    if !path_within(downloads_dir, &record.folder) {
+        return Err(RunError::Failed(format!(
+            "记录的保存目录不在下载目录内：{}",
+            record.folder.display()
+        )));
+    }
+    Ok(())
+}
+
+/// `path` 是否就是 `root` 或位于其下 (大小写不敏感，Windows 口径)。
+fn path_within(root: &Path, path: &Path) -> bool {
+    let absolute =
+        |value: &Path| std::path::absolute(value).unwrap_or_else(|_| value.to_path_buf());
+    let key = |value: &Path| value.to_string_lossy().to_lowercase().replace('/', "\\");
+    let root = key(&absolute(root));
+    let path = key(&absolute(path));
+    path == root || path.starts_with(&(root + "\\"))
+}
+
 async fn run(
     request: &JobRequest,
     state: &Arc<Mutex<JobState>>,
@@ -542,6 +568,7 @@ async fn run(
             .await
         }
         JobTask::Retranscribe { .. } => {
+            ensure_record_folder(record, &request.downloads_dir)?;
             let audio = audio_of(record)?;
             let folder = record.folder.clone();
             let text = transcribe(request, &audio, state, control).await?;
@@ -549,6 +576,7 @@ async fn run(
             Ok(None)
         }
         JobTask::Resummarize { .. } => {
+            ensure_record_folder(record, &request.downloads_dir)?;
             let folder = record.folder.clone();
             let text = match record.transcript.as_ref().filter(|path| path.is_file()) {
                 Some(path) => tokio::fs::read_to_string(path)
@@ -566,10 +594,12 @@ async fn run(
             Ok(Some(content))
         }
         JobTask::RedownloadVideo { .. } => {
+            ensure_record_folder(record, &request.downloads_dir)?;
             redownload(request, RedownloadKind::Video, state, control, record).await?;
             Ok(None)
         }
         JobTask::RedownloadAudio { .. } => {
+            ensure_record_folder(record, &request.downloads_dir)?;
             redownload(request, RedownloadKind::Audio, state, control, record).await?;
             Ok(None)
         }
@@ -1162,9 +1192,7 @@ async fn write_summary(
 ///
 /// 失败时临时文件不会留下；目标文件保持原样，记录里的指针也就仍然有效。
 async fn write_text_atomic(path: &Path, text: &str) -> Result<(), RunError> {
-    let mut temp = path.as_os_str().to_os_string();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
+    let temp = temp_path(path, "tmp");
     if let Err(error) = tokio::fs::write(&temp, text).await {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(RunError::Failed(format!(
@@ -1738,6 +1766,32 @@ fn looks_like_text(head: &[u8]) -> bool {
             .find(|byte| !byte.is_ascii_whitespace()),
         Some(b'<' | b'{' | b'[')
     )
+}
+
+/// 同目录的临时文件名：带进程号与进程内序号，双实例交错写也不会覆盖彼此。
+fn temp_path(path: &Path, suffix: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{}.{sequence}.{suffix}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// 进程内自增 + 毫秒时间戳：同一毫秒内连续建两条记录也不会撞 id。
+///
+/// 记录 id 用来 `upsert`；只用毫秒时间戳时，同一毫秒或时钟回拨会让新记录
+/// 顶掉旧记录行。
+fn next_record_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed) & 0x000F_FFFF;
+    (millis << 20) | sequence
 }
 
 /// 下载临时文件：与目标同目录，成功后原子改名。
@@ -2581,19 +2635,28 @@ fn fit_folder_name(root: &Path, name: &str) -> String {
 }
 
 /// 同名目录已存在时依次尝试 `标题 (2)`、`标题 (3)`。
+///
+/// 用 `create_dir` 原子占位：`exists()` 之后再建目录在双实例 / 并发写入时会撞进
+/// 同一个目录，撞满 999 次后回退到已存在的那个更是直接共用。占位失败 (权限、
+/// 路径过长) 时把候选路径交回去，让后续 `create_dir_all` 给出明确错误。
 fn unique_folder(root: &Path, name: &str) -> PathBuf {
     let name = fit_folder_name(root, name);
-    let first = root.join(&name);
-    if !first.exists() {
-        return first;
-    }
-    for index in 2..1000 {
-        let candidate = root.join(format!("{name} ({index})"));
-        if !candidate.exists() {
-            return candidate;
+    for index in 1..1000 {
+        let candidate = if index == 1 {
+            root.join(&name)
+        } else {
+            root.join(format!("{name} ({index})"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return candidate,
         }
     }
-    first
+    // 999 个候选全被占了：用时间戳兜底，仍然不放回已存在的目录。
+    let fallback = root.join(format!("{name} ({})", next_record_id()));
+    let _ = std::fs::create_dir(&fallback);
+    fallback
 }
 
 /// 读取下载记录；文件缺失当作空列表，内容损坏则留档并逐条抢救。
@@ -2826,7 +2889,7 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) -> bool {
         return false;
     }
     // 临时文件与目标同目录，`rename` 才是同卷的原子替换。
-    let temp = path.with_extension("json.tmp");
+    let temp = temp_path(path, "json.tmp");
     if let Err(error) = std::fs::write(&temp, text) {
         crate::logger::error(format!("写入 {} 失败：{error}", temp.display()));
         let _ = std::fs::remove_file(&temp);
@@ -2853,6 +2916,17 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// 目录里是否还有任何临时文件。
+    fn no_temp_files(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                !entries
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            })
+            .unwrap_or(true)
+    }
 
     fn empty_outcome() -> JobOutcome {
         JobOutcome {
@@ -3265,6 +3339,88 @@ mod tests {
                 )
             });
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_folders_get_a_numbered_sibling_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "video-toolbox-unique-folder-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let first = unique_folder(&root, "标题");
+        assert!(first.is_dir(), "unique_folder 要自己把目录建出来");
+        let second = unique_folder(&root, "标题");
+        assert_ne!(first, second, "同名目录必须换一个");
+        assert!(second.is_dir());
+        assert!(
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("(2)"),
+            "第二个目录应带序号：{}",
+            second.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_ids_stay_unique_within_one_millisecond() {
+        let ids: std::collections::HashSet<u64> = (0..200)
+            .map(|_| super::DownloadRecord::new("https://example.com/v").id)
+            .collect();
+        assert_eq!(ids.len(), 200, "同一毫秒内连续建记录也不能撞 id");
+    }
+
+    #[test]
+    fn temp_names_carry_the_process_and_a_sequence() {
+        let first = super::temp_path(std::path::Path::new(r"D:\x\downloads.json"), "json.tmp");
+        let second = super::temp_path(std::path::Path::new(r"D:\x\downloads.json"), "json.tmp");
+        assert_ne!(first, second);
+        let text = first.to_string_lossy();
+        assert!(text.contains(&std::process::id().to_string()), "{text}");
+        assert!(text.ends_with(".json.tmp"), "{text}");
+        assert!(
+            first.parent() == second.parent(),
+            "临时文件必须与目标同目录"
+        );
+    }
+
+    #[test]
+    fn record_folders_must_stay_inside_the_downloads_root() {
+        let root = std::env::temp_dir().join(format!(
+            "video-toolbox-record-folder-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inside = root.join("标题");
+        std::fs::create_dir_all(&inside).unwrap();
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+
+        record.folder = inside.clone();
+        assert!(super::ensure_record_folder(&record, &root).is_ok());
+
+        record.folder = std::path::PathBuf::new();
+        assert!(
+            super::ensure_record_folder(&record, &root).is_err(),
+            "空目录会把产物写进 CWD"
+        );
+
+        record.folder = root.parent().unwrap().join("别处");
+        assert!(
+            super::ensure_record_folder(&record, &root).is_err(),
+            "跑出下载根目录要拒绝"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3871,7 +4027,7 @@ exit /b 1
             .await
             .expect("写入应当成功");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-        assert!(!dir.join("transcript.txt.tmp").exists(), "临时文件不能残留");
+        assert!(no_temp_files(&dir), "临时文件不能残留");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3940,7 +4096,7 @@ exit /b 1
         );
         let records = super::load_records(&path);
         assert_eq!(records.len(), 2);
-        assert!(!dir.join("downloads.json.tmp").exists());
+        assert!(no_temp_files(&dir), "临时文件不能残留");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3987,7 +4143,7 @@ exit /b 1
             text,
             "原件必须一字未改"
         );
-        assert!(!dir.join("downloads.json.tmp").exists());
+        assert!(no_temp_files(&dir), "临时文件不能残留");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
