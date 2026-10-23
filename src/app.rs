@@ -334,6 +334,11 @@ impl EntriesTable {
         count
     }
 
+    /// 现在有没有可撤销的删除或清空；没有时「撤销删除」显示禁用态。
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     /// 撤销上一次删除或清空；返回给状态栏的一句话。
     pub(crate) fn undo(&mut self) -> Option<String> {
         match self.undo.pop()? {
@@ -922,7 +927,7 @@ impl AppView {
         });
         match message {
             Some(message) => self.set_status(message, cx),
-            None => self.set_status("没有可撤销的操作", cx),
+            None => self.set_status("没有可撤销的删除", cx),
         }
     }
 

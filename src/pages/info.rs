@@ -24,6 +24,8 @@ pub(crate) struct InfoPageState {
     pub(crate) copy_all: Entity<GradientButton>,
     pub(crate) clear_all: Entity<GradientButton>,
     pub(crate) undo: Entity<GradientButton>,
+    /// 没有可撤销的删除时顶上的禁用版「撤销删除」。
+    pub(crate) undo_disabled: Entity<GradientButton>,
     pub(crate) table: Entity<TableState<EntriesTable>>,
     pub(crate) pending: usize,
     pub(crate) scroll: ScrollHandle,
@@ -70,12 +72,13 @@ impl InfoPageState {
             let view = view.clone();
             cx.new(|_| {
                 GradientButton::new()
-                    .label("撤销操作")
+                    .label("撤销删除")
                     .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.undo_last(cx)).ok();
                     })
             })
         };
+        let undo_disabled = cx.new(|_| GradientButton::new().label("撤销删除").disabled(true));
 
         let column_widths = Rc::new(RefCell::new(Vec::new()));
         let table = cx.new(|cx| {
@@ -105,6 +108,7 @@ impl InfoPageState {
             copy_all,
             clear_all,
             undo,
+            undo_disabled,
             table,
             pending: 0,
             scroll: ScrollHandle::new(),
@@ -170,7 +174,11 @@ pub(crate) fn info_page(
                                 .child(state.copy_all.clone())
                                 .child(state.clear_all.clone()),
                         )
-                        .child(state.undo.clone()),
+                        .child(if state.table.read(cx).delegate().can_undo() {
+                            state.undo.clone()
+                        } else {
+                            state.undo_disabled.clone()
+                        }),
                 ),
         )
         .into_any_element()
