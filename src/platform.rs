@@ -9,6 +9,7 @@
 //!    比不做更糟。界面只认 [`mica_active`] 这一个状态量。
 
 use gpui_kit::*;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -84,6 +85,75 @@ pub fn init_child_reaper() -> bool {
 /// Job Object 是否真的挂上了；排查孤儿进程时看它。
 pub fn child_reaper_active() -> bool {
     CHILD_JOB.get().is_some()
+}
+
+/// 单实例互斥体；拿到后一直持有到进程退出，第二实例只能激活已有窗口。
+static INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
+
+/// 按配置目录生成互斥体名：同一个配置目录只允许一个实例，不同目录互不影响。
+///
+/// 配置目录先尽量 canonicalize，再统一小写，避免 `D:\Temp` 与 `d:\temp` 被当成
+/// 两个实例而抢同一个 `downloads.json` 与 Whisper 端口。
+fn instance_key(config_dir: &Path) -> u64 {
+    let canonical = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let text = canonical.to_string_lossy().to_lowercase();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+/// 申请单实例。已有实例时激活它的窗口并返回 `false`，调用方应当直接退出。
+pub fn claim_single_instance(config_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if INSTANCE_MUTEX.get().is_some() {
+            return true;
+        }
+        let name = format!(r"Local\video-toolbox-{:016x}", instance_key(config_dir));
+        let name = wide(&name);
+        let handle = unsafe { ffi::CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+        if handle == 0 {
+            crate::logger::warn(format!(
+                "创建单实例互斥体失败，继续启动：{}",
+                std::io::Error::last_os_error()
+            ));
+            return true;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(183) {
+            unsafe { ffi::CloseHandle(handle) };
+            crate::logger::info("已有实例在运行，激活它的窗口");
+            activate_existing_window();
+            return false;
+        }
+        let _ = INSTANCE_MUTEX.set(handle);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_dir;
+        true
+    }
+}
+
+/// 找标题相同的已有窗口，还原并提到前台；找不到只记日志。
+#[cfg(windows)]
+fn activate_existing_window() {
+    let title = wide(&window_title());
+    let hwnd = unsafe { ffi::FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd == 0 {
+        crate::logger::warn("已有实例，但还没找到它的窗口");
+        return;
+    }
+    unsafe {
+        if ffi::IsIconic(hwnd) != 0 {
+            ffi::ShowWindow(hwnd, 9); // SW_RESTORE
+        }
+        ffi::BringWindowToTop(hwnd);
+        ffi::SetForegroundWindow(hwnd);
+    }
 }
 
 /// `DWMWA_SYSTEMBACKDROP_TYPE` 到 Windows 11 22H2 (build 22621) 才有。
@@ -308,6 +378,11 @@ mod ffi {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> isize;
+        pub fn CreateMutexW(
+            attributes: *const c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> isize;
         pub fn SetInformationJobObject(
             job: isize,
             info_class: u32,
@@ -383,6 +458,11 @@ mod ffi {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        pub fn IsIconic(hwnd: isize) -> i32;
+        pub fn ShowWindow(hwnd: isize, command: i32) -> i32;
+        pub fn BringWindowToTop(hwnd: isize) -> i32;
+        pub fn SetForegroundWindow(hwnd: isize) -> i32;
         pub fn SetWindowPos(
             hwnd: isize,
             insert_after: isize,
@@ -480,6 +560,20 @@ fn windows_build() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{abgr_to_rgb, display_version, window_title};
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_keys_follow_the_config_dir() {
+        use std::path::Path;
+        let a = super::instance_key(Path::new("C:/video-toolbox-instance-a"));
+        let b = super::instance_key(Path::new("C:/video-toolbox-instance-b"));
+        assert_ne!(a, b, "不同配置目录必须允许并存");
+        assert_eq!(
+            a,
+            super::instance_key(Path::new("c:/VIDEO-TOOLBOX-instance-a")),
+            "Windows 路径大小写不敏感"
+        );
+    }
 
     #[test]
     fn abgr_channels_map_to_rgb() {

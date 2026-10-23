@@ -38,6 +38,11 @@ fn main() {
     for warning in &config.load_warnings {
         logger::warn(warning);
     }
+    // 同一配置目录只允许一个实例：第二次双击激活已有窗口，避免两个进程抢
+    // downloads.json、Whisper 端口与同名下载目录。`--config-dir` 不同则互不影响。
+    if !platform::claim_single_instance(&config.dir) {
+        return;
+    }
     logger::info(format!(
         "启动 v{} · 配置目录 {}",
         env!("CARGO_PKG_VERSION"),
