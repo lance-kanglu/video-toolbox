@@ -100,7 +100,7 @@
 
 ## P1 下载与集成健壮性 (保留双轨)
 
-- [ ] **P1-5 抖音解析隔离成 provider**
+- [x] **P1-5 抖音解析隔离成 provider**
   - 现状：[download.rs](src/download.rs#L1402) 里 `douyin_*` 约 400 行与主流程混在一起，改分享页规则要动下载编排。
   - 做法：新建 `src/providers/douyin.rs`，暴露 `fetch(url, cookies) -> Video`；`_ROUTER_DATA` 截取、`playwm` -> `play`、cookie 选择都做成纯函数；主流程只按 host 分派。
   - 验收：至少 3 份脱敏 HTML fixture (普通视频 / 图文 / 无视频) 进仓库；provider 单测不联网。

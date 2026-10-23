@@ -678,6 +678,7 @@ impl AppView {
     }
 
     /// 把一次轮询到的快照写进界面；返回是否继续轮询。
+    #[allow(clippy::too_many_arguments)]
     fn apply_job_progress(
         &mut self,
         job_id: u64,
