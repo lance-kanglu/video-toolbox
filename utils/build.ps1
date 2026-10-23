@@ -71,8 +71,17 @@ Copy-Item -LiteralPath $Exe -Destination (Join-Path 'dist' "$ExeName.exe")
 $ExePath = Join-Path $ProjectRoot "dist\$ExeName.exe"
 $Bytes = [System.IO.File]::ReadAllBytes($ExePath)
 $PeOffset = [System.BitConverter]::ToInt32($Bytes, 0x3C)
+if ($PeOffset -lt 0 -or $PeOffset + 24 -gt $Bytes.Length) {
+    Write-Host "PE 头自检失败：e_lfanew = $PeOffset 越出文件长度 $($Bytes.Length)，文件可能已损坏"
+    exit 1
+}
 if ([System.BitConverter]::ToUInt32($Bytes, $PeOffset) -ne 0x00004550) {
     Write-Host "PE 头自检失败：$ExePath 不是有效的 PE 文件"
+    exit 1
+}
+$Magic = [System.BitConverter]::ToUInt16($Bytes, $PeOffset + 24)
+if ($Magic -ne 0x20B) {
+    Write-Host "PE 头自检失败：可选头 Magic = 0x$($Magic.ToString('x')) (Release x64 应为 0x20b)；本自检只支持 PE32+"
     exit 1
 }
 # PE32+ 的偏移固定：Subsystem 在可选头 +68，资源目录 RVA 在数据目录第 3 项 (+128)。
@@ -87,8 +96,52 @@ if ($ResourceRva -eq 0) {
     exit 1
 }
 
+# 资源目录非空不等于图标在：按资源类型查 RT_GROUP_ICON (14)。
+function Convert-RvaToOffset {
+    param([byte[]]$Image, [int]$Pe, [uint32]$Rva)
+    $SectionCount = [System.BitConverter]::ToUInt16($Image, $Pe + 6)
+    $OptionalSize = [System.BitConverter]::ToUInt16($Image, $Pe + 20)
+    $SectionStart = $Pe + 24 + $OptionalSize
+    for ($i = 0; $i -lt $SectionCount; $i++) {
+        $Section = $SectionStart + $i * 40
+        if ($Section + 40 -gt $Image.Length) { return -1 }
+        $VirtualSize = [System.BitConverter]::ToUInt32($Image, $Section + 8)
+        $VirtualAddress = [System.BitConverter]::ToUInt32($Image, $Section + 12)
+        $RawSize = [System.BitConverter]::ToUInt32($Image, $Section + 16)
+        $RawPointer = [System.BitConverter]::ToUInt32($Image, $Section + 20)
+        $Span = [Math]::Max([uint32]$VirtualSize, [uint32]$RawSize)
+        if ($Rva -ge $VirtualAddress -and $Rva -lt ($VirtualAddress + $Span)) {
+            return [int]($RawPointer + ($Rva - $VirtualAddress))
+        }
+    }
+    return -1
+}
+
+$ResourceOffset = Convert-RvaToOffset -Image $Bytes -Pe $PeOffset -Rva $ResourceRva
+if ($ResourceOffset -lt 0 -or $ResourceOffset + 16 -gt $Bytes.Length) {
+    Write-Host "PE 头自检失败：资源目录 RVA = 0x$($ResourceRva.ToString('x')) 不在任何节内，文件可能已损坏"
+    exit 1
+}
+$NamedCount = [System.BitConverter]::ToUInt16($Bytes, $ResourceOffset + 12)
+$IdCount = [System.BitConverter]::ToUInt16($Bytes, $ResourceOffset + 14)
+$HasGroupIcon = $false
+for ($i = 0; $i -lt ($NamedCount + $IdCount); $i++) {
+    $EntryOffset = $ResourceOffset + 16 + $i * 8
+    if ($EntryOffset + 8 -gt $Bytes.Length) { break }
+    $NameField = [System.BitConverter]::ToUInt32($Bytes, $EntryOffset)
+    # 字符串名字的最高位为 1，取值必然 >= 0x80000000；整数类型 14 才是 RT_GROUP_ICON。
+    if ($NameField -eq 14) {
+        $HasGroupIcon = $true
+        break
+    }
+}
+if (-not $HasGroupIcon) {
+    Write-Host 'PE 头自检失败：资源目录里没有 RT_GROUP_ICON (类型 14)，图标没编进去 (见 build.rs 与 icon.ico，资源编译需要 MSVC 工具链的 rc.exe) 。'
+    exit 1
+}
+
 Write-Host ''
 Write-Host "编译完成！产物已归拢到：$(Join-Path $ProjectRoot 'dist')"
 Get-ChildItem -LiteralPath 'dist' | ForEach-Object { Write-Host "  $($_.Name)" }
-Write-Host "自检通过：Subsystem = 2 (GUI)，图标资源已在 (资源目录 RVA = 0x$($ResourceRva.ToString('x')))"
+Write-Host "自检通过：Subsystem = 2 (GUI)，RT_GROUP_ICON 已在 (资源目录 RVA = 0x$($ResourceRva.ToString('x')))"
 exit 0

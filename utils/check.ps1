@@ -69,8 +69,8 @@ if ([string]::IsNullOrEmpty($CargoVersion) -or [string]::IsNullOrEmpty($ReadmeVe
     Write-Host '没能从 Cargo.toml 或 README.md 读到版本号。'
     $Failed = $true
 } else {
-    # README 与 tag 一样省略版本号末位的 0：1.6.0 写作 v1.6。
-    $DisplayVersion = $CargoVersion -replace '(\.0)+$', ''
+    # README 与 tag 一样只省略最后一位的 0 (1.0.0 → 1.0)，与 platform.rs 的 display_version 一致。
+    $DisplayVersion = $CargoVersion -replace '\.0$', ''
     if ($DisplayVersion -ne $ReadmeVersion) {
         Write-Host "版本不一致：Cargo.toml = $CargoVersion (README 应写 v$DisplayVersion)，README = v$ReadmeVersion。"
         $Failed = $true
