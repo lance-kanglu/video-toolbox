@@ -3,7 +3,7 @@
 //! 只有一根视图实体：页面都是它的渲染分支，输入框、分段控件与表格各是独立实体。
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
-use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
+use crate::config::Config;
 use crate::convert::{self, ConvertSession};
 use crate::download::{self, DownloadAction, DownloadQuality, JobControl, JobSession, Phase};
 use crate::icon_toggle::{IconToggle, startup_pinned};
@@ -11,13 +11,13 @@ use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
 use crate::pages::download::DownloadsTable;
 use crate::pages::info::InfoPageState;
-use crate::pages::settings::WhisperChoice;
+use crate::pages::settings::SettingsPageState;
 use crate::platform::TitlebarAppearance;
 use crate::probe::{MediaEntry, Tools as AnalyzeTools};
 use crate::theme::{self, Palette};
 use crate::tools::{self, Tool};
 use crate::whisper::WhisperService;
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, ThemeMode, h_flex, v_flex};
@@ -97,7 +97,7 @@ pub(crate) struct ToolField {
 }
 
 impl ToolField {
-    fn new(
+    pub(crate) fn new(
         tool: Tool,
         stored: Option<&str>,
         weak: WeakEntity<AppView>,
@@ -187,7 +187,7 @@ pub(crate) fn field_text(field: &Entity<DoubleBorderInput>, cx: &App) -> String 
 }
 
 /// 新建一枚带初值的单行输入框；`masked` 为真时带「显示 / 隐藏」按钮。
-fn text_field(
+pub(crate) fn text_field(
     cx: &mut Context<AppView>,
     window: &mut Window,
     value: &str,
@@ -198,7 +198,7 @@ fn text_field(
 }
 
 /// 右侧带「小叉」清空按钮的单行输入框：有内容时出现，点一下就清空并保持焦点。
-fn cleanable_text_field(
+pub(crate) fn cleanable_text_field(
     cx: &mut Context<AppView>,
     window: &mut Window,
     value: &str,
@@ -207,7 +207,7 @@ fn cleanable_text_field(
     text_field_inner(cx, window, value, placeholder, false, true)
 }
 
-fn text_field_inner(
+pub(crate) fn text_field_inner(
     cx: &mut Context<AppView>,
     window: &mut Window,
     value: &str,
@@ -237,7 +237,7 @@ fn text_field_inner(
 }
 
 /// 新建一枚带初值的多行输入框。
-fn text_area(
+pub(crate) fn text_area(
     cx: &mut Context<AppView>,
     window: &mut Window,
     value: &str,
@@ -534,12 +534,8 @@ pub(crate) struct AppView {
     /// 信息页自己的控件与局部状态。
     pub(crate) info: InfoPageState,
     pub(crate) status: SharedString,
-    pub(crate) ffmpeg: ToolField,
-    pub(crate) ffprobe: ToolField,
-    pub(crate) mediainfo: ToolField,
-    pub(crate) whisper: ToolField,
-    pub(crate) ytdlp: ToolField,
-    pub(crate) node: ToolField,
+    /// 设置页自己的控件与局部状态。
+    pub(crate) settings: SettingsPageState,
 
     // —— 下载页 ——
     pub(crate) download_url: Entity<DoubleBorderInput>,
@@ -586,9 +582,6 @@ pub(crate) struct AppView {
     pub(crate) convert_crf: Entity<DoubleBorderInput>,
     pub(crate) convert_audio_bitrate: Entity<DoubleBorderInput>,
     pub(crate) convert_output: Entity<DoubleBorderInput>,
-    /// 设置页的「转换保存目录」：转换输出目录的默认值。
-    pub(crate) convert_dir: Entity<DoubleBorderInput>,
-    pub(crate) convert_dir_browse: Entity<GradientButton>,
     /// 勾选「输出到源目录」之前输入框里的路径，取消勾选时恢复。
     pub(crate) convert_output_kept: String,
     pub(crate) convert_source_mode: bool,
@@ -625,23 +618,6 @@ pub(crate) struct AppView {
     /// 用户点了「暂停」：后台线程在下一个文件边界处停下。
     pub(crate) convert_pause_signal: Option<Arc<AtomicBool>>,
 
-    // —— 设置页新增控件 ——
-    /// Whisper 三个下拉菜单：各自持有选中项，回调直接写配置。
-    pub(crate) whisper_model_select: Entity<GradientSelect>,
-    pub(crate) whisper_language_select: Entity<GradientSelect>,
-    pub(crate) whisper_device_select: Entity<GradientSelect>,
-    pub(crate) downloads_dir: Entity<DoubleBorderInput>,
-    pub(crate) downloads_dir_browse: Entity<GradientButton>,
-    /// 配置目录：只读展示 (禁用输入框) + 「打开」，不参与编辑。
-    pub(crate) config_dir_field: Entity<DoubleBorderInput>,
-    pub(crate) config_dir_open: Entity<GradientButton>,
-    pub(crate) ai_base_url: Entity<DoubleBorderInput>,
-    pub(crate) ai_key: Entity<DoubleBorderInput>,
-    pub(crate) ai_model: Entity<DoubleBorderInput>,
-    pub(crate) ai_prompt: Entity<DoubleBorderInput>,
-
-    /// 程序写输入框 (自动 / 浏览) 时置位，避免把写入当成用户编辑。
-    suppress_tool_change: bool,
     /// 每个工具的解析代数：只有最新一次编辑对应的后台结果会生效。
     tool_generations: [u64; 6],
     /// 配置写盘防抖：每次编辑自增，只有最新一次定时器会真正落盘。
@@ -651,9 +627,6 @@ pub(crate) struct AppView {
     config_save_message: Option<SharedString>,
     pub(crate) config: Config,
     titlebar: TitlebarAppearance,
-    /// 信息页整页滚动位置：最小窗口下固定内容加表格最小高度会超出可视区。
-    /// 设置页右栏的滚动位置与当前选中节：窗口最小 600 × 400 时几节设置会超出高度。
-    pub(crate) settings_sections: SectionScroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -682,55 +655,6 @@ impl AppView {
         let pinned = startup_pinned(window);
 
         let bin_dir = config.bin_dir();
-        let ffmpeg = ToolField::new(
-            Tool::Ffmpeg,
-            config.ffmpeg.as_deref(),
-            weak.clone(),
-            &bin_dir,
-            window,
-            cx,
-        );
-        let ffprobe = ToolField::new(
-            Tool::Ffprobe,
-            config.ffprobe.as_deref(),
-            weak.clone(),
-            &bin_dir,
-            window,
-            cx,
-        );
-        let mediainfo = ToolField::new(
-            Tool::Mediainfo,
-            config.mediainfo.as_deref(),
-            weak.clone(),
-            &bin_dir,
-            window,
-            cx,
-        );
-        let whisper = ToolField::new(
-            Tool::Whisper,
-            config.whisper_server.as_deref(),
-            weak.clone(),
-            &bin_dir,
-            window,
-            cx,
-        );
-        let ytdlp = ToolField::new(
-            Tool::Ytdlp,
-            config.ytdlp.as_deref(),
-            weak.clone(),
-            &bin_dir,
-            window,
-            cx,
-        );
-        let node = ToolField::new(
-            Tool::Node,
-            config.node.as_deref(),
-            weak.clone(),
-            &bin_dir,
-            window,
-            cx,
-        );
-
         let nav = {
             let weak = weak.clone();
             cx.new(|cx| {
@@ -909,23 +833,6 @@ impl AppView {
         let convert_audio_bitrate = text_field(cx, window, "128k", "例如 128k", false);
         let output_default = config.convert_dir().display().to_string();
         let convert_output = text_field(cx, window, &output_default, "选择输出目录", false);
-        let convert_dir = text_field(
-            cx,
-            window,
-            &config.convert_dir().display().to_string(),
-            "默认与下载保存目录相同",
-            false,
-        );
-        let convert_dir_browse = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("浏览")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.browse_convert_dir(cx)).ok();
-                    })
-            })
-        };
         // 标签是 text_sm，但复选框方框 16px；实测 200% 缩放下 1px 上抬会让文字偏高，
         // 0.25px 时墨迹中心与方框中心基本重合。
         let checkbox_nudge = TextNudge {
@@ -1034,174 +941,12 @@ impl AppView {
                 .col_movable(false)
         });
 
-        // —— 设置页新增控件 ——
-        let whisper_model_select = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientSelect::new(three_column_width, WHISPER_MODELS)
-                    .selected(config.whisper.model_index())
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.set_whisper_index(WhisperChoice::Model, index, cx)
-                        })
-                        .ok();
-                    })
-            })
-        };
-        let whisper_language_select = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientSelect::new(three_column_width, WHISPER_LANGUAGES)
-                    .selected(config.whisper.language_index())
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.set_whisper_index(WhisperChoice::Language, index, cx)
-                        })
-                        .ok();
-                    })
-            })
-        };
-        let whisper_device_select = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientSelect::new(three_column_width, WHISPER_DEVICES)
-                    .selected(config.whisper.device_index())
-                    .on_select(move |index, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.set_whisper_index(WhisperChoice::Device, index, cx)
-                        })
-                        .ok();
-                    })
-            })
-        };
-        let downloads_dir = text_field(
-            cx,
-            window,
-            &config.downloads_dir().display().to_string(),
-            "默认目录在用户下载文件夹下",
-            false,
-        );
-        let downloads_dir_browse = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("浏览")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.browse_downloads_dir(cx))
-                            .ok();
-                    })
-            })
-        };
-        // 配置目录只读展示：路径由启动参数决定，输入框禁用，「打开」直接开这一层。
-        let config_dir_field = text_field(cx, window, &display_path(&config.dir), "", false);
-        config_dir_field.update(cx, |field, cx| field.set_disabled(true, cx));
-        let config_dir_open = {
-            let weak = weak.clone();
-            cx.new(|_| {
-                GradientButton::new()
-                    .label("打开")
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.open_config_dir(cx)).ok();
-                    })
-            })
-        };
-        let ai_base_url = text_field(
-            cx,
-            window,
-            &config.ai.base_url,
-            "例如 https://api.deepseek.com 或 https://api.openai.com/v1",
-            false,
-        );
-        let ai_key = text_field(cx, window, &config.ai.api_key, "填写 API Key", true);
-        let ai_model = text_field(cx, window, &config.ai.model, "例如 deepseek-chat", false);
-        let ai_prompt = text_area(cx, window, &config.ai.prompt, "总结用的系统提示词");
-
-        let ai_fields: [(&'static str, Entity<DoubleBorderInput>); 3] = [
-            ("base_url", ai_base_url.clone()),
-            ("api_key", ai_key.clone()),
-            ("model", ai_model.clone()),
-        ];
-
         let mut subscriptions = Vec::new();
         let (info, info_subs) = InfoPageState::new(weak.clone(), window, cx);
         subscriptions.extend(info_subs);
-        for (tool, input) in [
-            (Tool::Ffmpeg, ffmpeg.input(cx)),
-            (Tool::Ffprobe, ffprobe.input(cx)),
-            (Tool::Mediainfo, mediainfo.input(cx)),
-            (Tool::Whisper, whisper.input(cx)),
-            (Tool::Ytdlp, ytdlp.input(cx)),
-            (Tool::Node, node.input(cx)),
-        ] {
-            subscriptions.push(cx.subscribe(
-                &input,
-                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
-                    if !matches!(event, InputEvent::Change) || this.suppress_tool_change {
-                        return;
-                    }
-                    let text = state.read(cx).value().to_string();
-                    this.on_tool_edited(tool, text, cx);
-                },
-            ));
-        }
-
-        // 设置页的 AI 四件套：任一变化就写回配置。提示词是多行输入，单独订阅。
-        for (key, field) in &ai_fields {
-            let key: &'static str = key;
-            let input = field_input(field, cx);
-            subscriptions.push(cx.subscribe(
-                &input,
-                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
-                    if !matches!(event, InputEvent::Change) {
-                        return;
-                    }
-                    let text = state.read(cx).value().to_string();
-                    this.on_ai_field_edited(key, text, cx);
-                },
-            ));
-        }
-        {
-            let state = match ai_prompt.read(cx).field() {
-                DoubleBorderField::Textarea(state) => state.clone(),
-                DoubleBorderField::Input(_) => unreachable!("提示词是多行输入框"),
-            };
-            subscriptions.push(cx.subscribe(
-                &state,
-                move |this, state: Entity<TextareaState>, event: &InputEvent, cx| {
-                    if !matches!(event, InputEvent::Change) {
-                        return;
-                    }
-                    let text = state.read(cx).value().to_string();
-                    this.on_ai_field_edited("prompt", text, cx);
-                },
-            ));
-        }
-        {
-            let input = field_input(&downloads_dir, cx);
-            subscriptions.push(cx.subscribe(
-                &input,
-                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
-                    if !matches!(event, InputEvent::Change) {
-                        return;
-                    }
-                    let text = state.read(cx).value().to_string();
-                    this.on_downloads_dir_edited(text, cx);
-                },
-            ));
-        }
-        {
-            let input = field_input(&convert_dir, cx);
-            subscriptions.push(cx.subscribe(
-                &input,
-                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
-                    if !matches!(event, InputEvent::Change) {
-                        return;
-                    }
-                    let text = state.read(cx).value().to_string();
-                    this.on_convert_dir_edited(text, cx);
-                },
-            ));
-        }
+        let (settings, settings_subs) =
+            SettingsPageState::new(weak.clone(), &config, &bin_dir, window, cx);
+        subscriptions.extend(settings_subs);
 
         // 列宽变化由表格事件回传；存进共享数组，刷新重建列定义时原样写回。
         // 跟随系统深浅色：手动选过之后不再跟随。
@@ -1233,13 +978,8 @@ impl AppView {
             pin,
             nav_toggle,
             info,
+            settings,
             status: SharedString::from("就绪"),
-            ffmpeg,
-            ffprobe,
-            mediainfo,
-            whisper,
-            ytdlp,
-            node,
             download_url,
             download_cookies,
             download_cookies_browse,
@@ -1270,8 +1010,6 @@ impl AppView {
             convert_crf,
             convert_audio_bitrate,
             convert_output,
-            convert_dir,
-            convert_dir_browse,
             convert_output_kept: String::new(),
             convert_source_mode: false,
             convert_to_source,
@@ -1295,25 +1033,12 @@ impl AppView {
             convert_session: ConvertSession::default(),
             convert_cancel: None,
             convert_pause_signal: None,
-            whisper_model_select,
-            whisper_language_select,
-            whisper_device_select,
-            downloads_dir,
-            downloads_dir_browse,
-            config_dir_field,
-            config_dir_open,
-            ai_base_url,
-            ai_key,
-            ai_model,
-            ai_prompt,
-            suppress_tool_change: false,
             tool_generations: [0; 6],
             config_save_generation: 0,
             config_save_dirty: false,
             config_save_message: None,
             config,
             titlebar: TitlebarAppearance::default(),
-            settings_sections: SectionScroll::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -1384,8 +1109,8 @@ impl AppView {
 
     pub(crate) fn analysis_tools(&self) -> AnalyzeTools {
         AnalyzeTools {
-            ffprobe: self.ffprobe.resolved.clone(),
-            mediainfo: self.mediainfo.resolved.clone(),
+            ffprobe: self.settings.ffprobe.resolved.clone(),
+            mediainfo: self.settings.mediainfo.resolved.clone(),
         }
     }
 
@@ -1569,25 +1294,11 @@ impl AppView {
     }
 
     fn tool_field(&self, tool: Tool) -> &ToolField {
-        match tool {
-            Tool::Ffmpeg => &self.ffmpeg,
-            Tool::Ffprobe => &self.ffprobe,
-            Tool::Mediainfo => &self.mediainfo,
-            Tool::Whisper => &self.whisper,
-            Tool::Ytdlp => &self.ytdlp,
-            Tool::Node => &self.node,
-        }
+        self.settings.tool_field(tool)
     }
 
     fn tool_field_mut(&mut self, tool: Tool) -> &mut ToolField {
-        match tool {
-            Tool::Ffmpeg => &mut self.ffmpeg,
-            Tool::Ffprobe => &mut self.ffprobe,
-            Tool::Mediainfo => &mut self.mediainfo,
-            Tool::Whisper => &mut self.whisper,
-            Tool::Ytdlp => &mut self.ytdlp,
-            Tool::Node => &mut self.node,
-        }
+        self.settings.tool_field_mut(tool)
     }
 
     /// 程序写输入框：置位抑制标志，避免这次写入被当成用户编辑。
@@ -1601,10 +1312,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.bump_tool_generation(tool);
-        self.suppress_tool_change = true;
+        self.settings.suppress_tool_change = true;
         let input = self.tool_field(tool).input(cx);
         input.update(cx, |state, cx| state.set_value(text, window, cx));
-        self.suppress_tool_change = false;
+        self.settings.suppress_tool_change = false;
     }
 
     /// 推进某个工具的解析代数，返回这一次的编号。
@@ -1615,7 +1326,7 @@ impl AppView {
     }
 
     /// 工具路径的编辑：只更新文本与配置字段，停手 300 毫秒后再去后台扫 PATH。
-    fn on_tool_edited(&mut self, tool: Tool, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn on_tool_edited(&mut self, tool: Tool, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
         let stored = if text.is_empty() {
             None
@@ -1818,9 +1529,12 @@ impl Render for AppView {
         self.titlebar.sync(window, self.mode.is_dark());
 
         let palette = self.palette;
+        let collapsed = self.nav_collapsed(cx);
         let content = match self.page {
             Page::Info => crate::pages::info::info_page(&mut self.info, self.palette, window, cx),
-            Page::Settings => self.settings_page(window, cx),
+            Page::Settings => self
+                .settings
+                .render(self.palette, self.mode, collapsed, window, cx),
             Page::Download => self.download_page(window, cx),
             Page::Convert => self.convert_page(window, cx),
         };

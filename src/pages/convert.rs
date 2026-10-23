@@ -584,7 +584,7 @@ impl AppView {
             self.set_status("正在转换，暂时无法添加新视频", cx);
             return;
         }
-        let Some(ffprobe) = self.ffprobe.resolved.clone() else {
+        let Some(ffprobe) = self.settings.ffprobe.resolved.clone() else {
             self.set_status("未找到 FFprobe，请先在「设置 → 外部工具」里指定路径", cx);
             return;
         };
@@ -883,7 +883,7 @@ impl AppView {
             );
             return;
         }
-        let Some(ffmpeg) = self.ffmpeg.resolved.clone() else {
+        let Some(ffmpeg) = self.settings.ffmpeg.resolved.clone() else {
             self.set_status("未找到 FFmpeg，请先在「设置 → 外部工具」里指定路径", cx);
             return;
         };

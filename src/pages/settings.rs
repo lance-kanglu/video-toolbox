@@ -4,15 +4,19 @@
 //! 四节都是滚动容器的直接子元素，点导航项就按子元素下标滚到对应一节；
 //! 导航、右栏滚动容器与每一节的骨架都与下载页共用 `pages` 里的同一套构件。
 
-use crate::app::{AppView, ToolField, field_input, field_text};
-use crate::config::{WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
+use crate::app::{AppView, ToolField, field_input, field_text, text_area, text_field};
+use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
 use crate::pages::{
-    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
+    BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
+    page_nav, section,
 };
 use crate::theme::Palette;
-use gpui_kit::component::{h_flex, v_flex};
+use crate::tools::Tool;
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::{ThemeMode, h_flex, v_flex};
 use gpui_kit::*;
-use gpui_kit_skeuomorph::GradientSelect;
+use gpui_kit_skeuomorph::{DoubleBorderField, DoubleBorderInput, GradientButton, GradientSelect};
+use std::path::Path;
 
 /// 导航条目与右栏四节一一对应，文案是同一套说法。
 const NAV: Nav = Nav::new(
@@ -21,9 +25,327 @@ const NAV: Nav = Nav::new(
     &["外部工具", "Whisper 参数", "AI 模型", "保存"],
 );
 
-impl AppView {
-    pub(crate) fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let collapsed = self.nav_collapsed(cx);
+/// 设置页自己的控件、订阅与滚动位置。
+pub(crate) struct SettingsPageState {
+    pub(crate) ffmpeg: ToolField,
+    pub(crate) ffprobe: ToolField,
+    pub(crate) mediainfo: ToolField,
+    pub(crate) whisper: ToolField,
+    pub(crate) ytdlp: ToolField,
+    pub(crate) node: ToolField,
+    pub(crate) whisper_model_select: Entity<GradientSelect>,
+    pub(crate) whisper_language_select: Entity<GradientSelect>,
+    pub(crate) whisper_device_select: Entity<GradientSelect>,
+    pub(crate) downloads_dir: Entity<DoubleBorderInput>,
+    pub(crate) downloads_dir_browse: Entity<GradientButton>,
+    pub(crate) config_dir_field: Entity<DoubleBorderInput>,
+    pub(crate) config_dir_open: Entity<GradientButton>,
+    pub(crate) ai_base_url: Entity<DoubleBorderInput>,
+    pub(crate) ai_key: Entity<DoubleBorderInput>,
+    pub(crate) ai_model: Entity<DoubleBorderInput>,
+    pub(crate) ai_prompt: Entity<DoubleBorderInput>,
+    pub(crate) convert_dir: Entity<DoubleBorderInput>,
+    pub(crate) convert_dir_browse: Entity<GradientButton>,
+    pub(crate) sections: SectionScroll,
+    /// 程序写输入框 (自动 / 浏览) 时置位，避免把写入当成用户编辑。
+    pub(crate) suppress_tool_change: bool,
+}
+
+impl SettingsPageState {
+    pub(crate) fn new(
+        view: WeakEntity<AppView>,
+        config: &Config,
+        bin_dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<AppView>,
+    ) -> (Self, Vec<Subscription>) {
+        let ffmpeg = ToolField::new(
+            Tool::Ffmpeg,
+            config.ffmpeg.as_deref(),
+            view.clone(),
+            bin_dir,
+            window,
+            cx,
+        );
+        let ffprobe = ToolField::new(
+            Tool::Ffprobe,
+            config.ffprobe.as_deref(),
+            view.clone(),
+            bin_dir,
+            window,
+            cx,
+        );
+        let mediainfo = ToolField::new(
+            Tool::Mediainfo,
+            config.mediainfo.as_deref(),
+            view.clone(),
+            bin_dir,
+            window,
+            cx,
+        );
+        let whisper = ToolField::new(
+            Tool::Whisper,
+            config.whisper_server.as_deref(),
+            view.clone(),
+            bin_dir,
+            window,
+            cx,
+        );
+        let ytdlp = ToolField::new(
+            Tool::Ytdlp,
+            config.ytdlp.as_deref(),
+            view.clone(),
+            bin_dir,
+            window,
+            cx,
+        );
+        let node = ToolField::new(
+            Tool::Node,
+            config.node.as_deref(),
+            view.clone(),
+            bin_dir,
+            window,
+            cx,
+        );
+
+        let select_width = equal_column_width(window, true, 3, 12.);
+        let whisper_model_select = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientSelect::new(select_width, WHISPER_MODELS)
+                    .selected(config.whisper.model_index())
+                    .on_select(move |index, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_whisper_index(WhisperChoice::Model, index, cx)
+                        })
+                        .ok();
+                    })
+            })
+        };
+        let whisper_language_select = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientSelect::new(select_width, WHISPER_LANGUAGES)
+                    .selected(config.whisper.language_index())
+                    .on_select(move |index, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_whisper_index(WhisperChoice::Language, index, cx)
+                        })
+                        .ok();
+                    })
+            })
+        };
+        let whisper_device_select = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientSelect::new(select_width, WHISPER_DEVICES)
+                    .selected(config.whisper.device_index())
+                    .on_select(move |index, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_whisper_index(WhisperChoice::Device, index, cx)
+                        })
+                        .ok();
+                    })
+            })
+        };
+
+        let downloads_dir = text_field(
+            cx,
+            window,
+            &config.downloads_dir().display().to_string(),
+            "默认目录在用户下载文件夹下",
+            false,
+        );
+        let downloads_dir_browse = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.browse_downloads_dir(cx))
+                            .ok();
+                    })
+            })
+        };
+        let config_dir_field = text_field(cx, window, &config.dir.display().to_string(), "", false);
+        config_dir_field.update(cx, |field, cx| field.set_disabled(true, cx));
+        let config_dir_open = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("打开")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.open_config_dir(cx)).ok();
+                    })
+            })
+        };
+        let ai_base_url = text_field(
+            cx,
+            window,
+            &config.ai.base_url,
+            "例如 https://api.deepseek.com 或 https://api.openai.com/v1",
+            false,
+        );
+        let ai_key = text_field(cx, window, &config.ai.api_key, "填写 API Key", true);
+        let ai_model = text_field(cx, window, &config.ai.model, "例如 deepseek-chat", false);
+        let ai_prompt = text_area(cx, window, &config.ai.prompt, "总结用的系统提示词");
+        let convert_dir = text_field(
+            cx,
+            window,
+            &config.convert_dir().display().to_string(),
+            "默认与下载保存目录相同",
+            false,
+        );
+        let convert_dir_browse = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("浏览")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.browse_convert_dir(cx)).ok();
+                    })
+            })
+        };
+
+        let mut subscriptions = Vec::new();
+        for (tool, input) in [
+            (Tool::Ffmpeg, ffmpeg.input(cx)),
+            (Tool::Ffprobe, ffprobe.input(cx)),
+            (Tool::Mediainfo, mediainfo.input(cx)),
+            (Tool::Whisper, whisper.input(cx)),
+            (Tool::Ytdlp, ytdlp.input(cx)),
+            (Tool::Node, node.input(cx)),
+        ] {
+            subscriptions.push(cx.subscribe(
+                &input,
+                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) || this.settings.suppress_tool_change {
+                        return;
+                    }
+                    let text = state.read(cx).value().to_string();
+                    this.on_tool_edited(tool, text, cx);
+                },
+            ));
+        }
+        let ai_fields: [(&'static str, Entity<DoubleBorderInput>); 3] = [
+            ("base_url", ai_base_url.clone()),
+            ("api_key", ai_key.clone()),
+            ("model", ai_model.clone()),
+        ];
+        for (key, field) in &ai_fields {
+            let key: &'static str = key;
+            let input = field_input(field, cx);
+            subscriptions.push(cx.subscribe(
+                &input,
+                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let text = state.read(cx).value().to_string();
+                    this.on_ai_field_edited(key, text, cx);
+                },
+            ));
+        }
+        {
+            let state = match ai_prompt.read(cx).field() {
+                DoubleBorderField::Textarea(state) => state.clone(),
+                DoubleBorderField::Input(_) => unreachable!("提示词是多行输入框"),
+            };
+            subscriptions.push(cx.subscribe(
+                &state,
+                move |this, state: Entity<TextareaState>, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let text = state.read(cx).value().to_string();
+                    this.on_ai_field_edited("prompt", text, cx);
+                },
+            ));
+        }
+        {
+            let input = field_input(&downloads_dir, cx);
+            subscriptions.push(cx.subscribe(
+                &input,
+                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let text = state.read(cx).value().to_string();
+                    this.on_downloads_dir_edited(text, cx);
+                },
+            ));
+        }
+        {
+            let input = field_input(&convert_dir, cx);
+            subscriptions.push(cx.subscribe(
+                &input,
+                move |this, state: Entity<InputState>, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let text = state.read(cx).value().to_string();
+                    this.on_convert_dir_edited(text, cx);
+                },
+            ));
+        }
+        let state = Self {
+            ffmpeg,
+            ffprobe,
+            mediainfo,
+            whisper,
+            ytdlp,
+            node,
+            whisper_model_select,
+            whisper_language_select,
+            whisper_device_select,
+            downloads_dir,
+            downloads_dir_browse,
+            config_dir_field,
+            config_dir_open,
+            ai_base_url,
+            ai_key,
+            ai_model,
+            ai_prompt,
+            convert_dir,
+            convert_dir_browse,
+            sections: SectionScroll::default(),
+            suppress_tool_change: false,
+        };
+        (state, subscriptions)
+    }
+
+    pub(crate) fn tool_field(&self, tool: Tool) -> &ToolField {
+        match tool {
+            Tool::Ffmpeg => &self.ffmpeg,
+            Tool::Ffprobe => &self.ffprobe,
+            Tool::Mediainfo => &self.mediainfo,
+            Tool::Whisper => &self.whisper,
+            Tool::Ytdlp => &self.ytdlp,
+            Tool::Node => &self.node,
+        }
+    }
+
+    pub(crate) fn tool_field_mut(&mut self, tool: Tool) -> &mut ToolField {
+        match tool {
+            Tool::Ffmpeg => &mut self.ffmpeg,
+            Tool::Ffprobe => &mut self.ffprobe,
+            Tool::Mediainfo => &mut self.mediainfo,
+            Tool::Whisper => &mut self.whisper,
+            Tool::Ytdlp => &mut self.ytdlp,
+            Tool::Node => &mut self.node,
+        }
+    }
+}
+
+impl SettingsPageState {
+    pub(crate) fn render(
+        &mut self,
+        palette: Palette,
+        mode: ThemeMode,
+        collapsed: bool,
+        window: &Window,
+        cx: &mut Context<AppView>,
+    ) -> AnyElement {
         // 三个下拉菜单三等分一行：两道 12px 间隙由等分算法扣掉。
         let select_width = equal_column_width(window, !collapsed, 3, 12.);
         for select in [
@@ -38,28 +360,27 @@ impl AppView {
         if !collapsed {
             page = page.child(page_nav(
                 &NAV,
-                self.settings_sections.selected,
-                self.palette,
-                self.mode.is_dark(),
+                self.sections.selected,
+                palette,
+                mode.is_dark(),
                 cx,
-                |this, index, cx| this.settings_sections.select(index, cx),
+                |this, index, cx| this.settings.sections.select(index, cx),
             ));
         }
         page.child(page_body(
             "settings-body",
-            &self.settings_sections,
+            &self.sections,
             [
-                self.tools_section(),
-                self.whisper_section(),
-                self.ai_section(),
-                self.save_section(),
+                self.tools_section(palette),
+                self.whisper_section(palette),
+                self.ai_section(palette),
+                self.save_section(palette),
             ],
         ))
         .into_any_element()
     }
 
-    fn tools_section(&self) -> AnyElement {
-        let palette = self.palette;
+    fn tools_section(&self, palette: Palette) -> AnyElement {
         section(
             "外部工具",
             "所需的外部工具会优先从环境变量中自动读取，亦可在下方手动重新指定",
@@ -98,8 +419,7 @@ impl AppView {
         .into_any_element()
     }
 
-    fn whisper_section(&self) -> AnyElement {
-        let palette = self.palette;
+    fn whisper_section(&self, palette: Palette) -> AnyElement {
         let selects: [(&str, &Entity<GradientSelect>); 3] = [
             ("模型", &self.whisper_model_select),
             ("语言", &self.whisper_language_select),
@@ -120,8 +440,7 @@ impl AppView {
         .into_any_element()
     }
 
-    fn ai_section(&self) -> AnyElement {
-        let palette = self.palette;
+    fn ai_section(&self, palette: Palette) -> AnyElement {
         section(
             "AI 模型",
             "总结会调用 OpenAI 兼容的 chat/completions 接口，地址里不要漏掉服务商要求的路径前缀 (如 /v1)",
@@ -147,8 +466,7 @@ impl AppView {
         .into_any_element()
     }
 
-    fn save_section(&self) -> AnyElement {
-        let palette = self.palette;
+    fn save_section(&self, palette: Palette) -> AnyElement {
         section(
             "保存",
             "配置保存目录由启动参数控制，下载与转换保存目录可留空",
@@ -203,7 +521,9 @@ impl AppView {
         )
         .into_any_element()
     }
+}
 
+impl AppView {
     /// 「打开」：在资源管理器里打开配置目录。
     ///
     /// 目录只在保存配置时才会创建，所以先补一次 `create_dir_all` 再打开。
@@ -345,7 +665,7 @@ impl AppView {
                 this.update_in(cx, |this, window, cx| {
                     let previous_default = this.config.convert_dir().display().to_string();
                     this.config.convert_dir = Some(text.clone());
-                    let input = field_input(&this.convert_dir, cx);
+                    let input = field_input(&this.settings.convert_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
                     if !this.convert_session.running() && !this.convert_source_mode {
                         let current = field_text(&this.convert_output, cx).trim().to_string();
@@ -379,7 +699,7 @@ impl AppView {
                 let text = path.display().to_string();
                 this.update_in(cx, |this, window, cx| {
                     this.config.downloads_dir = Some(text.clone());
-                    let input = field_input(&this.downloads_dir, cx);
+                    let input = field_input(&this.settings.downloads_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
                     this.save_config_now(format!("下载保存目录已设为 {text}"), cx);
                 })

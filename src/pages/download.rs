@@ -601,7 +601,7 @@ impl AppView {
             JobTask::RedownloadVideo { .. } | JobTask::RedownloadAudio { .. } => false,
         };
         let whisper_exe = if needs_whisper {
-            let Some(path) = self.whisper.resolved.clone() else {
+            let Some(path) = self.settings.whisper.resolved.clone() else {
                 self.set_status(
                     "未找到 Whisper-Server，请先在「设置 → 外部工具」里指定路径",
                     cx,
@@ -610,16 +610,16 @@ impl AppView {
             };
             path
         } else {
-            self.whisper.resolved.clone().unwrap_or_default()
+            self.settings.whisper.resolved.clone().unwrap_or_default()
         };
 
         let request = JobRequest {
             task,
             downloads_dir: self.config.downloads_dir(),
             bin_dir: self.config.bin_dir(),
-            ffmpeg: self.ffmpeg.resolved.clone(),
-            ytdlp: self.ytdlp.resolved.clone(),
-            node: self.node.resolved.clone(),
+            ffmpeg: self.settings.ffmpeg.resolved.clone(),
+            ytdlp: self.settings.ytdlp.resolved.clone(),
+            node: self.settings.node.resolved.clone(),
             whisper_exe,
             whisper: self.config.whisper.clone(),
             ai: self.config.ai.clone(),
