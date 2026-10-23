@@ -1008,11 +1008,15 @@ impl AppView {
         cx.notify();
     }
 
-    /// 终止当前任务：立即释放界面会话，后台线程自行收尾。
+    /// 终止当前任务：保持会话，等后台线程把结果交回来再收尾。
     ///
     /// 转写中的 HTTP 请求无法从 ureq 层取消，所以先关掉本进程启动的 Whisper
-    /// 服务让请求断开；外部服务只清复用句柄。旧线程的 `JobState` 因任务号已换
-    /// 而不会被采纳，新任务可以马上开始。
+    /// 服务让请求断开；外部服务只清复用句柄。
+    ///
+    /// 这里**不能**提前 `session.finish()`：后台 `execute` 在取消时仍会带回
+    /// 已经落盘的记录 (`JobOutcome { record, cancelled: true }`)，提前释放任务号会让
+    /// 下一次轮询按旧编号丢弃它，音视频文件就只剩磁盘孤儿。保持 `terminating` 让
+    /// 轮询走 `PollAction::WaitForResult`，结果抵达后由 `absorb_outcome` 收下记录。
     pub(crate) fn terminate_download(&mut self, cx: &mut Context<Self>) {
         if self.download.session.active().is_none() {
             self.set_status("当前没有正在进行的任务", cx);
@@ -1028,16 +1032,11 @@ impl AppView {
         if self.download.phase == Phase::Transcribing {
             self.whisper_service.abort();
         }
-        self.download.session.finish();
-        self.download.control = None;
-        self.download.progress_visible = false;
-        self.download.phase = Phase::Idle;
-        self.download.detail = SharedString::default();
+        self.download.detail = "正在终止…".into();
         self.download.progress.update(cx, |bar, cx| {
-            bar.set_loading(false, cx);
-            bar.set_value(0., cx);
+            bar.set_loading(true, cx);
         });
-        self.set_status("已终止当前任务；后台正在收尾，可开始新任务", cx);
+        self.set_status("正在终止当前任务，等待后台收尾…", cx);
         cx.notify();
     }
 

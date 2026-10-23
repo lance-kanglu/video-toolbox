@@ -16,7 +16,7 @@
 
 ## P0 正确性与数据安全
 
-- [ ] **P0-1 终止下载时把已落盘产物的记录整包丢弃**
+- [x] **P0-1 终止下载时把已落盘产物的记录整包丢弃**
   - 现状：`terminate_download` 在 `request_cancel()` 后立刻 `self.download.session.finish()` (src/pages/download.rs:1031)；`SessionCore::finish` 同时清掉 `active` 与 `terminating` (src/session.rs:43-46)，下一轮轮询 `JobSession::poll` 因 `active() != Some(id)` 直接 `Ignore` (src/download.rs:368)，`guard.result.take()` 取出的 `JobOutcome` (含 `record`) 随分支丢弃。后台 `execute` 明明保留了产物：`Err(RunError::Cancelled) => JobOutcome { record: record.has_files().then_some(record), .. }`。
   - 风险：在转写 / 总结阶段点终止时，已下好的 `downloads\<标题>\video.mp4` / `audio.m4a` 永远进不了 `downloads.json`，下载管理里查不到、补下也没入口，只剩磁盘孤儿文件。
   - 做法：终止时**不要**调 `finish()`，保持 `terminating` 走 `PollAction::WaitForResult`，等 result 抵达后由 `absorb_outcome` 收下 record 再收尾——这正是 `WaitForResult` (src/download.rs:371-374) 与 `absorb_outcome` 的 `outcome.cancelled` 分支 (src/pages/download.rs:988) 的本意。

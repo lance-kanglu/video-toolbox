@@ -2746,19 +2746,35 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_session_can_be_replaced_immediately() {
+    fn a_cancelled_job_keeps_the_session_until_its_result_arrives() {
         let mut session = super::JobSession::default();
-        let first = session.start();
+        let id = session.start();
         assert!(session.request_cancel());
-        // 界面在终止时立刻释放会话，旧任务的结果按旧编号丢弃。
-        session.finish();
-        assert!(session.active().is_none());
+        // 终止不再立刻释放会话：旧线程可能还在转写，且它仍要把已落盘的记录交回来。
+        assert_eq!(session.active(), Some(id));
+        assert!(matches!(
+            session.poll(id, None),
+            super::PollAction::WaitForResult
+        ));
+
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+        record.audio = Some(std::path::PathBuf::from("C:/videos/audio.m4a"));
+        let outcome = super::JobOutcome {
+            record: Some(record),
+            cancelled: true,
+            ..empty_outcome()
+        };
+        match session.poll(id, Some(outcome)) {
+            super::PollAction::Finish { outcome, cancelled } => {
+                assert!(cancelled, "用户点过终止，收尾时要标成 cancelled");
+                assert!(outcome.record.is_some(), "终止时已经落盘的记录不能被丢掉");
+            }
+            _ => panic!("结果抵达后必须结束会话"),
+        }
+        assert_eq!(session.active(), None);
+        // 收尾完成后才允许新任务接手同一个下载目录与 Whisper 服务。
         let second = session.start();
-        assert_ne!(first, second);
-        assert!(
-            matches!(session.poll(first, None), super::PollAction::Ignore),
-            "旧任务不能再改动新会话"
-        );
+        assert_ne!(id, second);
         assert_eq!(session.active(), Some(second));
     }
 
