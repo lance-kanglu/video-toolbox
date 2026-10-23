@@ -196,7 +196,7 @@
 
 ## P2 文档
 
-- [ ] **P2-9 README 拆分**
+- [x] **P2-9 README 拆分**
   - 保留：标题、简介、当前版本、部署流程、使用说明、常见问题、最近 2~3 个版本。
   - 迁出：内部设计与踩坑档案 -> `docs/internals.md`；完整历史 -> `CHANGELOG.md`；新增 `AGENTS.md` (构建、`check.ps1`、截图核对、下载双轨、版本 bump)。
   - 验收：README 小于 20 KB；AGENTS 能让新 agent 直接开工；链接无死链。
