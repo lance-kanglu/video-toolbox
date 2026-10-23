@@ -1322,6 +1322,8 @@ async fn download_stream_crate(
             Some(DownloadStatus::Completed) => return Ok(()),
             Some(DownloadStatus::Failed { reason }) => {
                 // 每一次重试都记一条：403 这类失败只有第一次的原始状态码有用。
+                // 裁剪查询串，签名直链不能原样落盘。
+                let reason = sanitize_urls(&reason);
                 crate::logger::warn(format!(
                     "下载{kind}失败 (第 {} 次)：{reason} · 格式 {} · 主机 {host}",
                     attempt + 1,
@@ -1344,7 +1346,10 @@ struct FetchJob {
     url: String,
     http_headers: yt_dlp::model::format::HttpHeaders,
     referer: &'static str,
-    path: PathBuf,
+    /// 本次任务专用的临时文件；重试时从这里续传，成功后再改名成目标文件。
+    part: PathBuf,
+    /// 已经落在 `part` 里的字节数；0 表示从头下载。
+    resume_from: u64,
     control: Arc<JobControl>,
     state: Arc<Mutex<JobState>>,
     progress: StreamProgress,
@@ -1361,56 +1366,140 @@ enum FetchOutcome {
 /// 自带下载器的失败原因：状态码单列，方便对 403 给出有针对性的提示。
 #[derive(Debug)]
 enum FetchFailure {
-    Status(u16),
+    Status {
+        code: u16,
+        retry_after: Option<Duration>,
+    },
     Message(String),
 }
 
 impl FetchFailure {
     fn describe(&self) -> String {
         match self {
-            Self::Status(code) => format!("HTTP {code}"),
-            Self::Message(message) => message.clone(),
+            Self::Status { code, .. } => format!("HTTP {code}"),
+            // 错误里可能带着签名直链，落日志前先把查询串砍掉。
+            Self::Message(message) => sanitize_urls(message),
+        }
+    }
+
+    fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status { code, .. } => Some(*code),
+            Self::Message(_) => None,
+        }
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Status { retry_after, .. } => *retry_after,
+            Self::Message(_) => None,
         }
     }
 }
 
 /// 一条流抓满一次：带 UA / Accept / Referer 直连 CDN，边收边写盘。
 ///
-/// 每收 128 KiB 一块，取消开关每块看一次，点了「终止」最迟一块之内就停。
-/// 没抓完就失败 (含取消) 时把半截文件删掉：留着它只会让下次重试或补下拿错文件。
+/// 有 `resume_from` 时带 `Range` 续传；失败不删 `.part`，交给重试循环决定是继续
+/// 续传还是最终清掉。每收 128 KiB 一块，取消开关每块看一次，点了「终止」最迟
+/// 一块之内就停。
 fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
-    let outcome = fetch_stream_inner(job);
-    if !matches!(outcome, Ok(FetchOutcome::Done(_))) {
-        let _ = std::fs::remove_file(&job.path);
-    }
-    outcome
-}
-
-fn fetch_stream_inner(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
-    let mut response = ureq::get(&job.url)
+    let mut request = ureq::get(&job.url)
         .header("User-Agent", &job.http_headers.user_agent)
         .header("Accept", &job.http_headers.accept)
         .header("Accept-Language", &job.http_headers.accept_language)
         .header("Referer", job.referer)
         .config()
+        // 429 的 Retry-After 要从响应头里读，不能一遇到 4xx 就被 ureq 变成错误。
+        .http_status_as_error(false)
+        // ureq 默认就会读 ALL_PROXY / HTTPS_PROXY / HTTP_PROXY；写出来是为了说明
+        // 这里是刻意跟随环境变量，而不是只走直连。
+        .proxy(ureq::Proxy::try_from_env())
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_recv_body(Some(STREAM_BODY_TIMEOUT))
-        .build()
-        .call()
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(code) => FetchFailure::Status(code),
-            other => FetchFailure::Message(format!("请求失败：{other}")),
-        })?;
+        .build();
+    if job.resume_from > 0 {
+        request = request.header("Range", &format!("bytes={}-", job.resume_from));
+    }
 
-    // 有的 CDN 不给 Content-Length：总量记为 0，进度条保持不确定态，不拿 done 冒充总量。
-    let total = response.body().content_length().unwrap_or(0);
-    let mut reader = response.body_mut().as_reader();
-    let file = std::fs::File::create(&job.path)
+    let mut response = request
+        .call()
+        .map_err(|error| FetchFailure::Message(format!("请求失败：{error}")))?;
+    let status = response.status().as_u16();
+    let retry_after_header = response
+        .headers()
+        .get("Retry-After")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let content_range_header = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    match status {
+        200 | 206 => {}
+        // 服务端认为断点不可满足：丢掉临时文件，下一次从头开始。
+        416 => {
+            let _ = std::fs::remove_file(&job.part);
+            return Err(FetchFailure::Status {
+                code: 416,
+                retry_after: None,
+            });
+        }
+        429 => {
+            return Err(FetchFailure::Status {
+                code: 429,
+                retry_after: retry_after_header.as_deref().and_then(parse_retry_after),
+            });
+        }
+        code => {
+            return Err(FetchFailure::Status {
+                code,
+                retry_after: None,
+            });
+        }
+    }
+
+    // 200 = 服务端忽略了 Range，从头写；206 = 按 Content-Range 续写。
+    let mut offset = job.resume_from;
+    let total;
+    if status == 200 {
+        offset = 0;
+        total = response.body().content_length().unwrap_or(0);
+    } else {
+        let (start, range_total) = content_range_header
+            .as_deref()
+            .and_then(parse_content_range)
+            .ok_or_else(|| FetchFailure::Message("206 响应缺少 Content-Range".to_string()))?;
+        if start != offset {
+            return Err(FetchFailure::Message(format!(
+                "206 响应的起点 {start} 与请求的 {offset} 不一致"
+            )));
+        }
+        total = range_total.unwrap_or_else(|| {
+            response
+                .body()
+                .content_length()
+                .map(|remaining| offset + remaining)
+                .unwrap_or(0)
+        });
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if offset == 0 {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    let file = options
+        .open(&job.part)
         .map_err(|error| FetchFailure::Message(format!("创建文件失败：{error}")))?;
     let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
     let mut buffer = vec![0u8; 128 * 1024];
-    let mut done: u64 = 0;
+    let mut done = offset;
+    let mut reader = response.body_mut().as_reader();
 
     loop {
         if job.control.is_cancelled() {
@@ -1443,6 +1532,165 @@ fn fetch_stream_inner(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
     Ok(FetchOutcome::Done(done))
 }
 
+/// 从 `Content-Range: bytes 40-99/100` 里取出起点与总长；总长为 `*` 时返回 `None`。
+fn parse_content_range(text: &str) -> Option<(u64, Option<u64>)> {
+    let rest = text.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    let start = start.trim().parse().ok()?;
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse().ok()?)
+    };
+    Some((start, total))
+}
+
+/// `Retry-After` 的秒数写法；日期写法少见，交给指数退避兜底。
+fn parse_retry_after(text: &str) -> Option<Duration> {
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|seconds| Duration::from_secs(seconds.min(60)))
+}
+
+/// 下载临时文件：与目标同目录，成功后原子改名。
+fn part_path(path: &Path) -> PathBuf {
+    let mut part = path.as_os_str().to_os_string();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// 错误文本里可能带签名直链：把 URL 的查询串砍掉再落日志 / 状态栏。
+fn sanitize_urls(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            if token.contains("://") {
+                token.split(['?', '#']).next().unwrap_or(token)
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// HTTP 流下载的重试策略：指数退避，429 的 `Retry-After` 优先且封顶。
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    attempts: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+const HTTP_RETRY: RetryPolicy = RetryPolicy {
+    attempts: 3,
+    base_delay: Duration::from_secs(1),
+    max_delay: Duration::from_secs(30),
+};
+
+/// 一次 HTTP 流下载的上下文；单独抽出来是为了让测试不碰真实的 `StreamTarget`。
+struct HttpStream<'a> {
+    url: &'a str,
+    headers: &'a yt_dlp::model::format::HttpHeaders,
+    referer: &'static str,
+    path: &'a Path,
+    control: &'a Arc<JobControl>,
+    state: &'a Arc<Mutex<JobState>>,
+    progress: &'a StreamProgress,
+    id: u64,
+    label: String,
+}
+
+#[derive(Debug)]
+enum HttpDownloadError {
+    Cancelled,
+    Failed(FetchFailure),
+}
+
+/// 带 `.part` 续传与指数退避的下载循环。
+///
+/// 同一次任务内失败后保留 `.part`，下次尝试按文件长度发 `Range`；服务端回 200
+/// 说明它不支持续传，就从头重写。最终失败或取消时清掉 `.part`，成功则原子改名。
+async fn download_http_with_retries(
+    stream: &HttpStream<'_>,
+    policy: RetryPolicy,
+) -> Result<u64, HttpDownloadError> {
+    let part = part_path(stream.path);
+    // 只续同一次任务：上一次运行留下的 .part 直接丢掉。
+    let _ = tokio::fs::remove_file(&part).await;
+    let mut last = FetchFailure::Message("没有发起请求".to_string());
+
+    for attempt in 0..policy.attempts {
+        if stream.control.is_cancelled() {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(HttpDownloadError::Cancelled);
+        }
+        if attempt > 0 {
+            let exponent = (attempt - 1).min(10);
+            let backoff = policy.base_delay.saturating_mul(1u32 << exponent);
+            let delay = last.retry_after().unwrap_or(backoff).min(policy.max_delay);
+            tokio::time::sleep(delay).await;
+        }
+
+        let resume_from = tokio::fs::metadata(&part)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let job = FetchJob {
+            url: stream.url.to_string(),
+            http_headers: stream.headers.clone(),
+            referer: stream.referer,
+            part: part.clone(),
+            resume_from,
+            control: stream.control.clone(),
+            state: stream.state.clone(),
+            progress: stream.progress.clone(),
+            id: stream.id,
+        };
+        let outcome = match tokio::task::spawn_blocking(move || fetch_stream(&job)).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(HttpDownloadError::Failed(FetchFailure::Message(format!(
+                    "下载任务异常：{error}"
+                ))));
+            }
+        };
+        if stream.control.is_cancelled() {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(HttpDownloadError::Cancelled);
+        }
+        match outcome {
+            Ok(FetchOutcome::Done(bytes)) => {
+                if let Err(error) = tokio::fs::rename(&part, stream.path).await {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(HttpDownloadError::Failed(FetchFailure::Message(format!(
+                        "替换目标文件失败：{error}"
+                    ))));
+                }
+                return Ok(bytes);
+            }
+            Ok(FetchOutcome::Cancelled) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(HttpDownloadError::Cancelled);
+            }
+            Err(failure) => {
+                let reason = failure.describe();
+                crate::logger::warn(format!(
+                    "下载{}失败 (第 {} 次)：{reason}",
+                    stream.label,
+                    attempt + 1
+                ));
+                last = failure;
+            }
+        }
+    }
+
+    let _ = tokio::fs::remove_file(&part).await;
+    Err(HttpDownloadError::Failed(last))
+}
+
 /// 自己抓流：请求头里补上 crate 丢掉的 `Referer`，B 站源站才肯给文件。
 async fn download_stream_http(
     target: &StreamTarget<'_>,
@@ -1453,61 +1701,38 @@ async fn download_stream_http(
 ) -> Result<(), RunError> {
     let kind = stream_kind(format);
     let host = host_of(url);
-    let id = target.progress.begin();
-    let mut last_error = String::new();
+    let label = format!("{kind} · 格式 {} · 主机 {host}", format.format_id);
+    let stream = HttpStream {
+        url,
+        headers: &format.download_info.http_headers,
+        referer,
+        path,
+        control: target.control,
+        state: target.state,
+        progress: target.progress,
+        id: target.progress.begin(),
+        label: label.clone(),
+    };
 
-    for attempt in 0..3 {
-        check(target.control)?;
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+    match download_http_with_retries(&stream, HTTP_RETRY).await {
+        Ok(bytes) => {
+            crate::logger::info(format!("下载{label}完成：{bytes} 字节"));
+            Ok(())
         }
-        let _ = tokio::fs::remove_file(path).await;
-
-        let job = FetchJob {
-            url: url.to_string(),
-            http_headers: format.download_info.http_headers.clone(),
-            referer,
-            path: path.to_path_buf(),
-            control: target.control.clone(),
-            state: target.state.clone(),
-            progress: target.progress.clone(),
-            id,
-        };
-        let outcome = tokio::task::spawn_blocking(move || fetch_stream(&job))
-            .await
-            .map_err(|error| RunError::Failed(format!("下载任务异常：{error}")))?;
-
-        check(target.control)?;
-        match outcome {
-            Ok(FetchOutcome::Done(bytes)) => {
-                crate::logger::info(format!(
-                    "下载{kind}完成：格式 {} · {bytes} 字节",
-                    format.format_id
-                ));
-                return Ok(());
+        Err(HttpDownloadError::Cancelled) => Err(RunError::Cancelled),
+        Err(HttpDownloadError::Failed(failure)) => {
+            if failure.status() == Some(403) {
+                // 补了 Referer 还 403，多半是这条清晰度要大会员登录态。
+                crate::logger::warn(
+                    "403 复查：Referer 已带上；若仍失败，该清晰度可能需要 cookies 登录",
+                );
             }
-            Ok(FetchOutcome::Cancelled) => return Err(RunError::Cancelled),
-            Err(failure) => {
-                let reason = failure.describe();
-                crate::logger::warn(format!(
-                    "下载{kind}失败 (第 {} 次)：{reason} · 格式 {} · 主机 {host}",
-                    attempt + 1,
-                    format.format_id
-                ));
-                if matches!(failure, FetchFailure::Status(403)) {
-                    // 补了 Referer 还 403，多半是这条清晰度要大会员登录态。
-                    crate::logger::warn(
-                        "403 复查：Referer 已带上；若仍失败，该清晰度可能需要 cookies 登录",
-                    );
-                }
-                last_error = reason;
-            }
+            Err(RunError::Failed(format!(
+                "下载失败：{} ({label})",
+                failure.describe()
+            )))
         }
     }
-    Err(RunError::Failed(format!(
-        "下载失败：{last_error} (格式 {} · 主机 {host})",
-        format.format_id
-    )))
 }
 
 /// 音视频合流的格式：单独的视频流与音频流都取不到时的退路。
@@ -2558,13 +2783,15 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadAction, DownloadQuality, FetchJob, FetchOutcome, JobControl, JobOutcome,
-        JobSession, JobState, PollAction, StreamProgress, clean_title, cleanup_partial_download,
-        cookie_header_from_text, douyin_id_from_url, douyin_video, host_of, js_runtime_args,
-        load_records, parse_douyin_router_data, prefer_douyin_hd, save_records, stream_referer,
+        DownloadAction, DownloadQuality, FetchFailure, HttpDownloadError, HttpStream, JobControl,
+        JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamProgress, clean_title,
+        cleanup_partial_download, cookie_header_from_text, douyin_id_from_url, douyin_video,
+        host_of, js_runtime_args, load_records, parse_content_range, parse_douyin_router_data,
+        parse_retry_after, prefer_douyin_hd, sanitize_urls, save_records, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn empty_outcome() -> JobOutcome {
         JobOutcome {
@@ -2764,6 +2991,33 @@ mod tests {
     }
 
     #[test]
+    fn signed_query_strings_are_stripped_from_errors() {
+        let text = "request http://cdn.example/x.m4s?upsig=secret&e=123 failed";
+        let cleaned = sanitize_urls(text);
+        assert_eq!(cleaned, "request http://cdn.example/x.m4s failed");
+        assert!(!cleaned.contains("upsig="));
+        assert!(!cleaned.contains("e=123"));
+        // 没有 URL 的普通错误原样保留。
+        assert_eq!(
+            sanitize_urls("读取响应体失败：连接重置"),
+            "读取响应体失败：连接重置"
+        );
+    }
+
+    #[test]
+    fn content_range_and_retry_after_are_parsed() {
+        assert_eq!(
+            parse_content_range("bytes 40-99/100"),
+            Some((40, Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, None)));
+        assert_eq!(parse_content_range("items 0-9/10"), None);
+        assert_eq!(parse_retry_after("7"), Some(Duration::from_secs(7)));
+        assert_eq!(parse_retry_after(" 120 "), Some(Duration::from_secs(60)));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+    }
+
+    #[test]
     fn hosts_are_pulled_out_of_stream_urls() {
         assert_eq!(
             host_of("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/x.m4s?e=1"),
@@ -2939,23 +3193,60 @@ mod tests {
         (url, server)
     }
 
-    /// 给 [`super::fetch_stream`] 造一份最小的抓流上下文。
-    fn fetch_job(url: String, path: std::path::PathBuf) -> FetchJob {
-        FetchJob {
+    /// 测试用的请求头：只要字段齐全，真实 HTTP 下载不依赖 UA 的具体值。
+    fn test_headers() -> yt_dlp::model::format::HttpHeaders {
+        yt_dlp::model::format::HttpHeaders {
+            user_agent: "video-toolbox-test".to_string(),
+            accept: "*/*".to_string(),
+            accept_language: String::new(),
+            sec_fetch_mode: String::new(),
+        }
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio 运行时")
+            .block_on(future)
+    }
+
+    /// 给 HTTP 下载重试循环造一份最小上下文。
+    fn http_stream<'a>(
+        url: &'a str,
+        path: &'a std::path::Path,
+        headers: &'a yt_dlp::model::format::HttpHeaders,
+        control: &'a Arc<JobControl>,
+        state: &'a Arc<Mutex<JobState>>,
+        progress: &'a StreamProgress,
+    ) -> HttpStream<'a> {
+        HttpStream {
             url,
-            http_headers: yt_dlp::model::format::HttpHeaders {
-                user_agent: "video-toolbox-test".to_string(),
-                accept: "*/*".to_string(),
-                accept_language: String::new(),
-                sec_fetch_mode: String::new(),
-            },
+            headers,
             referer: "https://example.com/",
             path,
-            control: Arc::new(JobControl::new()),
-            state: Arc::new(Mutex::new(JobState::default())),
-            progress: StreamProgress::default(),
+            control,
+            state,
+            progress,
             id: 0,
+            label: "测试流".to_string(),
         }
+    }
+
+    /// 测试里的重试不等待：只验证「会重试」与「按 Range 续传」。
+    fn test_retry(attempts: u32) -> RetryPolicy {
+        RetryPolicy {
+            attempts,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }
+    }
+
+    fn download_http(stream: &HttpStream<'_>, attempts: u32) -> Result<u64, HttpDownloadError> {
+        block_on(super::download_http_with_retries(
+            stream,
+            test_retry(attempts),
+        ))
     }
 
     #[test]
@@ -2972,10 +3263,19 @@ mod tests {
         let (url, server) = serve_once(
             "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789",
         );
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let stream = http_stream(&url, &path, &headers, &control, &state, &progress);
 
-        let result = super::fetch_stream(&fetch_job(url, path.clone()));
-        assert!(result.is_err(), "提前断流不能算成功");
-        assert!(!path.exists(), "半截文件必须删掉");
+        let result = download_http(&stream, 1);
+        assert!(
+            matches!(result, Err(HttpDownloadError::Failed(_))),
+            "提前断流不能算成功"
+        );
+        assert!(!path.exists(), "最终失败不能留下目标文件");
+        assert!(!super::part_path(&path).exists(), "最终失败要清掉 .part");
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2995,10 +3295,73 @@ mod tests {
         let (url, server) = serve_once(
             "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
         );
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let stream = http_stream(&url, &path, &headers, &control, &state, &progress);
 
-        let outcome = super::fetch_stream(&fetch_job(url, path.clone())).expect("完整响应应当成功");
-        assert!(matches!(outcome, FetchOutcome::Done(10)));
+        let bytes = download_http(&stream, 1).expect("完整响应应当成功");
+        assert_eq!(bytes, 10);
         assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        assert!(!super::part_path(&path).exists(), ".part 应当改名走");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_stream_resumes_from_the_part_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-resume-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video_stream.mp4");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听本地端口");
+        let url = format!("http://{}/stream.bin", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // 第一次：声明 100 字节，只发 40 字节就断开，客户端应当留下 .part。
+            let (mut first, _) = listener.accept().expect("第一次连接");
+            let mut request = [0u8; 4096];
+            let _ = first.read(&mut request);
+            let _ = first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+            let _ = first.write_all(&[b'a'; 40]);
+            drop(first);
+
+            // 第二次：检查 Range，再从 40 继续发 60 字节。
+            let (mut second, _) = listener.accept().expect("第二次连接");
+            let mut request = [0u8; 4096];
+            let read = second.read(&mut request).expect("读取请求");
+            let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            assert!(
+                request.contains("range: bytes=40-"),
+                "第二次请求应当从 40 续传：{request}"
+            );
+            let _ = second.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 40-99/100\r\nContent-Length: 60\r\nConnection: close\r\n\r\n",
+            );
+            let _ = second.write_all(&[b'b'; 60]);
+        });
+
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let stream = http_stream(&url, &path, &headers, &control, &state, &progress);
+
+        let bytes = download_http(&stream, 3).expect("续传后应当成功");
+        assert_eq!(bytes, 100);
+        let content = std::fs::read(&path).unwrap();
+        assert_eq!(content.len(), 100);
+        assert_eq!(&content[..40], &[b'a'; 40]);
+        assert_eq!(&content[40..], &[b'b'; 60]);
+        assert!(!super::part_path(&path).exists(), ".part 应当改名走");
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3178,12 +3541,18 @@ mod tests {
         let path = dir.join("audio.m4a");
         let (url, server) =
             serve_once("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let stream = http_stream(&url, &path, &headers, &control, &state, &progress);
 
-        match super::fetch_stream(&fetch_job(url, path.clone())) {
-            Err(super::FetchFailure::Status(403)) => {}
+        match download_http(&stream, 1) {
+            Err(HttpDownloadError::Failed(FetchFailure::Status { code: 403, .. })) => {}
             other => panic!("403 应当原样报回状态码，实际为 {other:?}"),
         }
         assert!(!path.exists(), "403 之后不能留下文件");
+        assert!(!super::part_path(&path).exists(), "403 之后不能留下 .part");
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3235,8 +3604,28 @@ mod tests {
         ));
         let video_path = dir.join("video_stream.mp4");
         let audio_path = dir.join("audio.m4a");
-        super::fetch_stream(&fetch_job(video_url, video_path.clone())).expect("视频流下载");
-        super::fetch_stream(&fetch_job(audio_url, audio_path.clone())).expect("音频流下载");
+        let headers = test_headers();
+        let control = Arc::new(JobControl::new());
+        let state = Arc::new(Mutex::new(JobState::default()));
+        let progress = StreamProgress::default();
+        let video_stream = http_stream(
+            &video_url,
+            &video_path,
+            &headers,
+            &control,
+            &state,
+            &progress,
+        );
+        let audio_stream = http_stream(
+            &audio_url,
+            &audio_path,
+            &headers,
+            &control,
+            &state,
+            &progress,
+        );
+        download_http(&video_stream, 1).expect("视频流下载");
+        download_http(&audio_stream, 1).expect("音频流下载");
         video_server.join().unwrap();
         audio_server.join().unwrap();
         assert_eq!(std::fs::read(&video_path).unwrap(), video_bytes.as_bytes());
