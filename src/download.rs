@@ -1175,6 +1175,7 @@ enum FetchOutcome {
 }
 
 /// 自带下载器的失败原因：状态码单列，方便对 403 给出有针对性的提示。
+#[derive(Debug)]
 enum FetchFailure {
     Status(u16),
     Message(String),
@@ -1192,7 +1193,16 @@ impl FetchFailure {
 /// 一条流抓满一次：带 UA / Accept / Referer 直连 CDN，边收边写盘。
 ///
 /// 每收 128 KiB 一块，取消开关每块看一次，点了「终止」最迟一块之内就停。
+/// 没抓完就失败 (含取消) 时把半截文件删掉：留着它只会让下次重试或补下拿错文件。
 fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
+    let outcome = fetch_stream_inner(job);
+    if !matches!(outcome, Ok(FetchOutcome::Done(_))) {
+        let _ = std::fs::remove_file(&job.path);
+    }
+    outcome
+}
+
+fn fetch_stream_inner(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
     let mut response = ureq::get(&job.url)
         .header("User-Agent", &job.http_headers.user_agent)
         .header("Accept", &job.http_headers.accept)
@@ -1237,6 +1247,15 @@ fn fetch_stream(job: &FetchJob) -> Result<FetchOutcome, FetchFailure> {
     writer
         .flush()
         .map_err(|error| FetchFailure::Message(format!("写入文件失败：{error}")))?;
+
+    // `content_length` 在 gzip 解压与 chunked 响应上是 `None`，只有长度可考时才比对。
+    // 传输层在遇到提前断开时也会报错，但中间代理可能把断流收尾成一次干净的 EOF，
+    // 所以这里再按实际字节数确认一次，别把半截文件当成功。
+    if total > 0 && done != total {
+        return Err(FetchFailure::Message(format!(
+            "响应体不完整：收到 {done} / {total} 字节"
+        )));
+    }
     Ok(FetchOutcome::Done(done))
 }
 
@@ -2169,10 +2188,13 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadAction, DownloadQuality, clean_title, cookie_header_from_text, douyin_id_from_url,
-        douyin_video, host_of, js_runtime_args, load_records, parse_douyin_router_data,
-        prefer_douyin_hd, save_records, stream_referer,
+        DownloadAction, DownloadQuality, FetchJob, FetchOutcome, JobControl, JobState,
+        StreamProgress, clean_title, cookie_header_from_text, douyin_id_from_url, douyin_video,
+        host_of, js_runtime_args, load_records, parse_douyin_router_data, prefer_douyin_hd,
+        save_records, stream_referer,
     };
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn bilibili_pages_get_a_referer_and_others_do_not() {
@@ -2416,6 +2438,87 @@ mod tests {
         assert_eq!(loaded[0].title, "示例");
         assert_eq!(loaded[0].audio, record.audio);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 起一个只服务一次的本地 HTTP server，回一段预先写好的原始响应。
+    fn serve_once(response: &str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听本地端口");
+        let url = format!("http://{}/stream.bin", listener.local_addr().unwrap());
+        let response = response.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("接受连接");
+            // 先把请求头读掉，再回响应；关掉 stream 就是一次干净的 TCP 断开。
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (url, server)
+    }
+
+    /// 给 [`super::fetch_stream`] 造一份最小的抓流上下文。
+    fn fetch_job(url: String, path: std::path::PathBuf) -> FetchJob {
+        FetchJob {
+            url,
+            http_headers: yt_dlp::model::format::HttpHeaders {
+                user_agent: "video-toolbox-test".to_string(),
+                accept: "*/*".to_string(),
+                accept_language: String::new(),
+                sec_fetch_mode: String::new(),
+            },
+            referer: "https://example.com/",
+            path,
+            control: Arc::new(JobControl::new()),
+            state: Arc::new(Mutex::new(JobState::default())),
+            progress: StreamProgress::default(),
+            id: 0,
+        }
+    }
+
+    #[test]
+    fn a_short_stream_fails_and_leaves_no_partial_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-short-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video_stream.mp4");
+        let (url, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789",
+        );
+
+        let result = super::fetch_stream(&fetch_job(url, path.clone()));
+        assert!(result.is_err(), "提前断流不能算成功");
+        assert!(!path.exists(), "半截文件必须删掉");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_complete_stream_still_downloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-complete-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video_stream.mp4");
+        let (url, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+        );
+
+        let outcome = super::fetch_stream(&fetch_job(url, path.clone())).expect("完整响应应当成功");
+        assert!(matches!(outcome, FetchOutcome::Done(10)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

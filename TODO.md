@@ -22,7 +22,7 @@
 
 ## P0 正确性与数据安全
 
-- [ ] **P0-1 下载流按 Content-Length 校验，提前 EOF 不当成功**
+- [x] **P0-1 下载流按 Content-Length 校验，提前 EOF 不当成功**
   - 现状：[fetch_stream](src/download.rs#L1195) 读到 0 字节就返回 `Done`，只拿 `content_length` 做进度，不比对实际字节。
   - 做法：结束时 `total > 0 && done != total` 判失败；gzip / chunked 场景跳过长度校验或改用传输层错误；失败删除半截文件。可选 `.part` + `Range`，仅在同一次任务的重试内续传。
   - 验收：本地 HTTP server 发完 `Content-Length` 后提前断开，下载返回错误且目标文件不存在；正常流仍成功。
