@@ -14,16 +14,20 @@
 use crate::config::WhisperConfig;
 use crate::session::LockExt as _;
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::unversioned::multipart::Form;
 
 /// 服务首次加载模型可能很久；超过这个时间就判定启动失败。
 const START_TIMEOUT: Duration = Duration::from_secs(300);
-/// 单次转写预算，长音频也能跑完。
-const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(900);
+/// 单次转写的默认预算；调用方会按视频时长放宽 (见 `download::transcription_budget`)。
+pub(crate) const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(900);
+/// 服务启动失败时留在内存里的 stderr 行数。
+const STDERR_TAIL: usize = 8;
 /// 健康检查只用一点点时间：服务没起来时不该把界面卡在探测上。
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -56,6 +60,7 @@ impl WhisperService {
         audio: &Path,
         note: &dyn Fn(&str),
         cancelled: &dyn Fn() -> bool,
+        budget: Duration,
     ) -> Result<String, String> {
         self.ensure_server(exe, config, note, cancelled)?;
         if cancelled() {
@@ -77,7 +82,7 @@ impl WhisperService {
         let mut response = ureq::post(&url)
             .config()
             .http_status_as_error(false)
-            .timeout_global(Some(TRANSCRIBE_TIMEOUT))
+            .timeout_global(Some(budget))
             .build()
             .send(form)
             .map_err(|error| format!("请求转写接口失败：{error}"))?;
@@ -186,7 +191,8 @@ impl WhisperService {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            // 接住 stderr：服务起不来时只报退出码看不出「模型不存在 / 端口被占」。
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -205,6 +211,29 @@ impl WhisperService {
             .spawn()
             .map_err(|error| format!("无法启动 Whisper-Server：{error}"))?;
 
+        // 独立线程把 stderr 读进一个有界的尾巴，失败原因随错误一起交回。
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let mut tail = tail.lock_recovered();
+                    if tail.len() >= STDERR_TAIL {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
+                }
+            });
+        }
+        let stderr_hint = || {
+            let lines: Vec<String> = stderr_tail.lock_recovered().iter().cloned().collect();
+            if lines.is_empty() {
+                String::new()
+            } else {
+                format!("；{}", lines.join("；"))
+            }
+        };
+
         // 等服务就绪；期间子进程先退出 (模型缺失、端口被占) 就立刻报错。
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
@@ -220,12 +249,13 @@ impl WhisperService {
                 .map_err(|error| format!("无法检查 Whisper 服务状态：{error}"))?
             {
                 let code = status.code().unwrap_or(-1);
+                let hint = stderr_hint();
                 crate::logger::error(format!(
-                    "Whisper 服务启动失败，退出码 {code} (端口 {} · 模型 {})",
+                    "Whisper 服务启动失败，退出码 {code} (端口 {} · 模型 {}){hint}",
                     config.port, config.model
                 ));
                 return Err(format!(
-                    "Whisper 服务启动失败 (退出码 {code})，请检查端口 {} 是否被占用、模型 {} 是否存在",
+                    "Whisper 服务启动失败 (退出码 {code}){hint}，请检查端口 {} 是否被占用、模型 {} 是否存在",
                     config.port, config.model
                 ));
             }
@@ -235,13 +265,14 @@ impl WhisperService {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let hint = stderr_hint();
                 crate::logger::error(format!(
-                    "Whisper 服务启动超时 ({} 秒 · 模型 {})",
+                    "Whisper 服务启动超时 ({} 秒 · 模型 {}){hint}",
                     START_TIMEOUT.as_secs(),
                     config.model
                 ));
                 return Err(format!(
-                    "Whisper 服务启动超时 ({} 秒)，首次使用模型 {} 需要先下载权重",
+                    "Whisper 服务启动超时 ({} 秒){hint}，首次使用模型 {} 需要先下载权重",
                     START_TIMEOUT.as_secs(),
                     config.model
                 ));

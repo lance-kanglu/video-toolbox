@@ -389,7 +389,7 @@ fn parse_mediainfo(json: &Value) -> MediaInfo {
                     info.audio.push(AudioStream {
                         codec,
                         sample_rate: number(track.get("SamplingRate")),
-                        bit_rate: number(track.get("BitRate")).map(u64::from),
+                        bit_rate: number_u64(track.get("BitRate")),
                     });
                 }
             }
@@ -529,8 +529,8 @@ fn is_attached_pic(stream: &Value) -> bool {
 /// mkvmerge 封装的文件会把每轨码率写进 `BPS` (ffmpeg 封装的不写)，而 Matroska 头里
 /// 通常没有 `bit_rate` —— 少了这条，绝大多数 MKV 的码率一栏都只能空着。
 fn stream_bit_rate(stream: &Value) -> Option<u64> {
-    if let Some(bit_rate) = number(stream.get("bit_rate")) {
-        return Some(u64::from(bit_rate));
+    if let Some(bit_rate) = number_u64(stream.get("bit_rate")) {
+        return Some(bit_rate);
     }
     let tag = stream.get("tags")?.get("BPS")?;
     let text = match tag {
@@ -542,6 +542,16 @@ fn stream_bit_rate(stream: &Value) -> Option<u64> {
         .parse::<f64>()
         .ok()
         .map(|value| value.round() as u64)
+}
+
+/// 码率用 u64：4.29 Gbps 以上的素材用 u32 会解析失败或显示假值。
+fn number_u64(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    let text = value.as_str()?.trim();
+    text.parse::<f64>().ok().map(|number| number.round() as u64)
 }
 
 fn number(value: Option<&Value>) -> Option<u32> {
@@ -831,6 +841,13 @@ mod tests {
         assert_eq!(bit_depth_from_pix_fmt("p010le"), Some(10));
         assert_eq!(bit_depth_from_pix_fmt("yuv444p16le"), Some(16));
         assert_eq!(bit_depth_from_pix_fmt("nv12"), None);
+    }
+
+    #[test]
+    fn bit_rates_above_4_gbps_are_kept() {
+        let stream = json!({"bit_rate": "5000000000"});
+        assert_eq!(super::stream_bit_rate(&stream), Some(5_000_000_000));
+        assert_eq!(super::format_bit_rate(5_000_000_000), "5000000 kb/s");
     }
 
     #[test]

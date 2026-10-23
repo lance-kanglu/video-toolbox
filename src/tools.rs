@@ -114,8 +114,11 @@ fn detect_quietly(tool: Tool) -> Option<PathBuf> {
     which(tool.exe())
 }
 
-/// 解析用户手动填写的一行。既接受绝对路径，也接受 PATH 里的命令名。
-pub fn resolve_user_path(text: &str) -> Option<PathBuf> {
+/// 解析用户手动填写的一行：可执行文件、工具所在目录，或 PATH 里的命令名。
+///
+/// 与环境变量的口径保持一致：填目录时在目录里找该工具的可执行文件，而不是直接
+/// 当作「没填对」。
+pub fn resolve_user_path(tool: Tool, text: &str) -> Option<PathBuf> {
     let text = text.trim().trim_matches('"');
     if text.is_empty() {
         return None;
@@ -125,6 +128,12 @@ pub fn resolve_user_path(text: &str) -> Option<PathBuf> {
         return Some(path);
     }
     if path.is_dir() {
+        for candidate in exe_candidates(tool.exe()) {
+            let full = path.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
         return None;
     }
     which(text)
@@ -227,8 +236,36 @@ mod tests {
 
     #[test]
     fn empty_or_missing_manual_paths_are_ignored() {
-        assert!(resolve_user_path("").is_none());
-        assert!(resolve_user_path("   ").is_none());
-        assert!(resolve_user_path("C:\\definitely\\missing\\ffprobe.exe").is_none());
+        assert!(resolve_user_path(Tool::Ffprobe, "").is_none());
+        assert!(resolve_user_path(Tool::Ffprobe, "   ").is_none());
+        assert!(resolve_user_path(Tool::Ffprobe, "C:\\definitely\\missing\\ffprobe.exe").is_none());
+    }
+
+    #[test]
+    fn a_manual_directory_is_searched_for_the_tool_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-tool-dir-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = super::exe_candidates(Tool::Ffprobe.exe())[0].clone();
+        std::fs::write(dir.join(&name), b"").unwrap();
+
+        assert_eq!(
+            resolve_user_path(Tool::Ffprobe, dir.to_str().unwrap()),
+            Some(dir.join(&name)),
+            "填目录时应在目录里找到可执行文件"
+        );
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(
+            resolve_user_path(Tool::Ffprobe, empty.to_str().unwrap()).is_none(),
+            "目录里没有对应工具时不能乱指"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

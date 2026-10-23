@@ -34,6 +34,9 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(600);
 const EXTRACT_AUDIO_TIMEOUT: Duration = Duration::from_secs(600);
 /// 首次下载 yt-dlp / ffmpeg 的预算：源站卡住时不能让任务永远停在「正在下载…」。
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// 转写预算的默认值与上限；实际预算按视频时长放宽 (2 倍时长)。
+const DEFAULT_TRANSCRIBE_BUDGET: Duration = crate::whisper::TRANSCRIBE_TIMEOUT;
+const MAX_TRANSCRIBE_BUDGET: Duration = Duration::from_secs(6 * 3600);
 /// 安装期间查看取消开关的间隔。
 const INSTALL_POLL: Duration = Duration::from_millis(200);
 /// 单条 HTTP 流的响应体硬上限。ureq 的 `timeout_recv_body` 是整个 body 的总预算，
@@ -571,7 +574,8 @@ async fn run(
             ensure_record_folder(record, &request.downloads_dir)?;
             let audio = audio_of(record)?;
             let folder = record.folder.clone();
-            let text = transcribe(request, &audio, state, control).await?;
+            let text =
+                transcribe(request, &audio, state, control, DEFAULT_TRANSCRIBE_BUDGET).await?;
             write_transcript(&folder, record, &text).await?;
             Ok(None)
         }
@@ -584,7 +588,9 @@ async fn run(
                     .map_err(|error| RunError::Failed(format!("读取转写结果失败：{error}")))?,
                 None => {
                     let audio = audio_of(record)?;
-                    let text = transcribe(request, &audio, state, control).await?;
+                    let text =
+                        transcribe(request, &audio, state, control, DEFAULT_TRANSCRIBE_BUDGET)
+                            .await?;
                     write_transcript(&folder, record, &text).await?;
                     text
                 }
@@ -868,6 +874,17 @@ async fn replace_old_video(record: &mut DownloadRecord, path: &Path) {
     record.video = Some(path.to_path_buf());
 }
 
+/// 转写预算：至少 15 分钟；按视频时长的 2 倍放宽，封顶 6 小时。
+///
+/// 900 秒对两小时以上的长视频不够用，但也不该让一个坏请求永远挂着。
+fn transcription_budget(duration: Option<i64>) -> Duration {
+    let doubled = duration.unwrap_or(0).max(0) as u64 * 2;
+    Duration::from_secs(doubled.clamp(
+        DEFAULT_TRANSCRIBE_BUDGET.as_secs(),
+        MAX_TRANSCRIBE_BUDGET.as_secs(),
+    ))
+}
+
 fn audio_of(record: &DownloadRecord) -> Result<PathBuf, RunError> {
     record
         .audio
@@ -1101,7 +1118,14 @@ async fn download_with(
     if action.wants_transcript() {
         let audio =
             audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
-        let text = transcribe(request, &audio, state, control).await?;
+        let text = transcribe(
+            request,
+            &audio,
+            state,
+            control,
+            transcription_budget(video.duration),
+        )
+        .await?;
         write_transcript(&folder, record, &text).await?;
         transcript = Some(text);
     }
@@ -1137,6 +1161,7 @@ async fn transcribe(
     audio: &Path,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
+    budget: Duration,
 ) -> Result<String, RunError> {
     check(control)?;
     set_phase(
@@ -1166,6 +1191,7 @@ async fn transcribe(
                 );
             },
             &|| control_for_cancel.is_cancelled(),
+            budget,
         )
     })
     .await
@@ -3087,6 +3113,25 @@ mod tests {
         let second = session.start();
         assert_ne!(id, second);
         assert_eq!(session.active(), Some(second));
+    }
+
+    #[test]
+    fn transcription_budget_grows_with_the_video_duration() {
+        assert_eq!(
+            super::transcription_budget(None),
+            super::DEFAULT_TRANSCRIBE_BUDGET,
+            "时长未知时用默认预算"
+        );
+        assert_eq!(
+            super::transcription_budget(Some(600)),
+            Duration::from_secs(1200),
+            "十分钟的视频给二十分钟预算"
+        );
+        assert_eq!(
+            super::transcription_budget(Some(100_000)),
+            super::MAX_TRANSCRIBE_BUDGET,
+            "长视频也不能无限等"
+        );
     }
 
     #[test]

@@ -112,7 +112,7 @@ impl ToolField {
             .map(str::to_string);
         // 有手动指定就用手动路径，否则跟随自动检测结果。
         let resolved = match &manual {
-            Some(text) => tools::resolve_user_path(text),
+            Some(text) => tools::resolve_user_path(tool, text),
             None => detected.clone(),
         };
         let initial = manual.or_else(|| detected.as_ref().map(|path| display_path(path)));
@@ -1058,7 +1058,7 @@ impl AppView {
                     if query.is_empty() {
                         tools::detect(tool)
                     } else {
-                        tools::resolve_user_path(&query)
+                        tools::resolve_user_path(tool, &query)
                     }
                 })
                 .await;

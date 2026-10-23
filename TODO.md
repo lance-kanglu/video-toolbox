@@ -156,7 +156,7 @@
   - 现状：① `read_to_string().unwrap_or_else(|_| String::new())` 响应体无上限，读失败吞成空串 (src/ai.rs:91-94、src/whisper.rs:85-88)；② 重试忽略 `Retry-After`，5xx 一律重试满 3 次 (src/ai.rs:62-65)；③ `redact_urls` 只裁查询串，不处理 `user:pass@host` 的 userinfo (src/net.rs:20-31)，`host_of` 反而有去凭据逻辑，两函数口径不一致；④ ffmpeg 进度里的 `INT64_MIN` 哨兵值让剩余时间变成天文数字 (src/convert.rs:939-981)。
   - 做法：按 Content-Length 或固定上限截断体读；读 `Retry-After` 并只重试 429/502/503/504 与传输层错误；`redact_urls` 一并抹 userinfo；`elapsed` 越界时丢弃该值。
 
-- [ ] **P2-13 外部工具的诊断信息与输入容错**
+- [x] **P2-13 外部工具的诊断信息与输入容错**
   - 现状：① Whisper-Server 的 stdout/stderr 均 `Stdio::null()` (src/whisper.rs:189-191)，启动失败只报退出码；② 900 秒转写预算是整次上传 + 转写的硬顶 (src/whisper.rs:25)；③ `probe` 数值解析用 u32，超 4.29 Gbps 的码率显示假值或缺失 (src/probe.rs:495-502)；④ `resolve_user_path` 对目录返回 None，与 `resolve_env_candidate` 会在目录里找 exe 的行为相反 (src/tools.rs:127-129 vs 160-167)。
   - 做法：stderr 接管道留尾部几行 (同 convert 的 STDERR_TAIL)；转写预算与时长挂钩；bit_rate 用 u64；手动路径框也认目录。
 
