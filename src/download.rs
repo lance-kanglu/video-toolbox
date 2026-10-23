@@ -32,6 +32,10 @@ use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 const METADATA_TIMEOUT: Duration = Duration::from_secs(600);
 /// 从合流文件抽音频的预算。
 const EXTRACT_AUDIO_TIMEOUT: Duration = Duration::from_secs(600);
+/// 首次下载 yt-dlp / ffmpeg 的预算：源站卡住时不能让任务永远停在「正在下载…」。
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// 安装期间查看取消开关的间隔。
+const INSTALL_POLL: Duration = Duration::from_millis(200);
 /// 单条 HTTP 流的响应体硬上限。ureq 的 `timeout_recv_body` 是整个 body 的总预算，
 /// 不是每次 read 的超时；这里只防连接永久挂起，取消仍要等当前 read 返回。
 const STREAM_BODY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
@@ -608,7 +612,7 @@ async fn redownload(
         PROGRESS_PREPARE,
         "正在准备 yt-dlp 与 ffmpeg…",
     );
-    let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
+    let (ytdlp, ffmpeg) = ensure_binaries(request, state, control).await?;
     check(control)?;
 
     // cookies 只在文件还在时才带：老记录里的路径可能早被删了。
@@ -821,7 +825,7 @@ async fn run_download(
         PROGRESS_PREPARE,
         "正在准备 yt-dlp 与 ffmpeg…",
     );
-    let (ytdlp, ffmpeg) = ensure_binaries(request, state).await?;
+    let (ytdlp, ffmpeg) = ensure_binaries(request, state, control).await?;
     check(control)?;
 
     let mut builder = Downloader::builder(
@@ -2198,7 +2202,8 @@ fn normalize_integers(value: &mut serde_json::Value) {
 async fn ensure_binaries(
     request: &JobRequest,
     state: &Arc<Mutex<JobState>>,
-) -> Result<(PathBuf, PathBuf), String> {
+    control: &Arc<JobControl>,
+) -> Result<(PathBuf, PathBuf), RunError> {
     let bin_dir = &request.bin_dir;
     tokio::fs::create_dir_all(bin_dir)
         .await
@@ -2218,10 +2223,15 @@ async fn ensure_binaries(
                     PROGRESS_TOOL_YTDLP,
                     "首次使用，正在下载 yt-dlp…",
                 );
-                LibraryInstaller::new(bin_dir.clone())
-                    .install_youtube(None)
-                    .await
-                    .map_err(|error| format!("下载 yt-dlp 失败：{}", describe(&error)))?
+                let install = install_tool(
+                    LibraryInstaller::new(bin_dir.clone()).install_youtube(None),
+                    control,
+                    INSTALL_TIMEOUT,
+                )
+                .await?;
+                install.map_err(|error| {
+                    RunError::Failed(format!("下载 yt-dlp 失败：{}", describe(&error)))
+                })?
             }
         },
     };
@@ -2237,10 +2247,15 @@ async fn ensure_binaries(
                     PROGRESS_TOOL_FFMPEG,
                     "首次使用，正在下载 ffmpeg…",
                 );
-                LibraryInstaller::new(bin_dir.clone())
-                    .install_ffmpeg(None)
-                    .await
-                    .map_err(|error| format!("下载 ffmpeg 失败：{}", describe(&error)))?
+                let install = install_tool(
+                    LibraryInstaller::new(bin_dir.clone()).install_ffmpeg(None),
+                    control,
+                    INSTALL_TIMEOUT,
+                )
+                .await?;
+                install.map_err(|error| {
+                    RunError::Failed(format!("下载 ffmpeg 失败：{}", describe(&error)))
+                })?
             }
         },
     };
@@ -2249,6 +2264,39 @@ async fn ensure_binaries(
     log_ytdlp_version(&ytdlp).await;
 
     Ok((ytdlp, ffmpeg))
+}
+
+/// 首次下载工具：带预算，等待期间每 200 毫秒看一次取消开关。
+///
+/// 外层 `Err` 是超时 / 取消；内层保留 crate 自己的结果，调用方补上「下载哪个工具
+/// 失败」的上下文。取消时可能留下半截的可执行文件，下次启动由
+/// [`validate_local_binaries`] 删掉重下。
+async fn install_tool<T, E, F>(
+    future: F,
+    control: &Arc<JobControl>,
+    timeout: Duration,
+) -> Result<Result<T, E>, RunError>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let mut future = std::pin::pin!(future);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            _ = tokio::time::sleep(INSTALL_POLL) => {
+                if control.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(RunError::Failed(format!(
+                        "下载工具超时 ({} 秒)",
+                        timeout.as_secs()
+                    )));
+                }
+            }
+        }
+    }
 }
 
 /// 读一次本次运行用的 yt-dlp 版本；15 秒没回就放弃，别把启动拖住。
@@ -2931,6 +2979,40 @@ mod tests {
         assert_eq!(super::METADATA_TIMEOUT.as_secs(), 600);
         assert_eq!(super::EXTRACT_AUDIO_TIMEOUT.as_secs(), 600);
         assert_eq!(super::HTTP_RETRY.attempts, 3, "三次尝试 = 重试两次");
+        assert_eq!(super::INSTALL_TIMEOUT.as_secs(), 600);
+    }
+
+    /// 首次下载工具既要有预算，也要能及时响应「终止」。
+    #[tokio::test]
+    async fn a_hung_tool_install_times_out_and_honors_cancel() {
+        let control = Arc::new(JobControl::new());
+        let timed_out = super::install_tool(
+            std::future::pending::<Result<(), String>>(),
+            &control,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            matches!(timed_out, Err(super::RunError::Failed(message)) if message.contains("超时")),
+            "挂起的安装必须按超时收尾"
+        );
+
+        let control = Arc::new(JobControl::new());
+        let setter = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.cancel();
+        });
+        let cancelled = super::install_tool(
+            std::future::pending::<Result<(), String>>(),
+            &control,
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(
+            matches!(cancelled, Err(super::RunError::Cancelled)),
+            "点了终止要按取消收尾"
+        );
     }
 
     #[test]
