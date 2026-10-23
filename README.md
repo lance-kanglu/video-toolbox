@@ -76,6 +76,8 @@ pwsh -NoProfile -File .\utils\drop.ps1
 
 安装完成后，`%LocalAppData%\Programs\video-toolbox\video-toolbox.exe` 与桌面快捷方式「视频工具箱」都应存在，双击快捷方式即可启动。
 
+发布 profile 在 `Cargo.toml`：`opt-level = "s"`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`；**不要加 `panic = "abort"`**，下载与转换线程依赖 `catch_unwind` 兜住 panic。本机实测 (Windows，3 次，启动到主窗口句柄可用)：默认 release 41.1 MB / 232~274 ms；当前 profile 27.9 MB / 239~259 ms，体积约降 32%，启动差异在测量噪声内。
+
 > **注意：** `drop.ps1` 需要 `7za.exe` (实测 26.00) 或完整版 7-Zip，以及 `Gen-InstallScript3.exe` (实测 v3.3) 在 `Path` 上；三个脚本都存成 UTF-8 带 BOM，双击 `.ps1` 会被执行策略拦下，请从终端调用 —— 拿到安装包后，双击包里的 `Setup.cmd` 即可安装。
 
 ## 使用说明

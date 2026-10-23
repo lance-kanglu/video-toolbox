@@ -42,3 +42,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [build-dependencies]
 winresource = "0.1"
+
+# 发布包：thin LTO + 单 codegen unit + 去符号，优先压体积。
+# 不要 panic = "abort"：下载 / 转换线程依赖 catch_unwind 兜住 panic。
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

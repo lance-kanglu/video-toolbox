@@ -152,7 +152,7 @@
 
 ## P2 构建与依赖
 
-- [ ] **P2-1 增加 release profile**
+- [x] **P2-1 增加 release profile**
   - 做法：`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`，`opt-level` 在 3 与 s 之间实测体积 / 帧率后二选一；**不要 `panic = "abort"`**，`catch_unwind` 依赖 unwind。
   - 验收：记录改前 / 改后的产物体积与启动时间，写进 AGENTS 或 README。
 
