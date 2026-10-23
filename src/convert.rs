@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::session::{ProgressSignal, SessionCore};
+use crate::session::{LockExt, ProgressSignal, SessionCore};
 
 /// 预设下拉菜单的文字，顺序与 [`PRESETS`] 一致。
 pub const PRESET_LABELS: [&str; 3] = ["SVT-AV1 压制", "H.264 压制", "H.265 压制"];
@@ -636,7 +636,8 @@ pub fn spawn_batch(
         };
         push_echo(&state, summary);
 
-        if let Ok(mut guard) = state.lock() {
+        {
+            let mut guard = state.lock_recovered();
             guard.paused = paused;
             guard.finished = true;
             guard.signal.bump();
@@ -913,10 +914,7 @@ fn run_job(
     };
 
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let progress_signal = state
-        .lock()
-        .map(|state| state.signal.clone())
-        .unwrap_or_default();
+    let progress_signal = state.lock_recovered().signal.clone();
     // 看门狗的活动时间戳：进度线程每读到一行就刷新，主循环按它判断「有没有动静」。
     let activity = Arc::new(AtomicU64::new(now_millis()));
     let progress_activity = activity.clone();
@@ -1036,11 +1034,7 @@ fn run_job(
         // 失败留下的半成品同样删掉，便于用户改完参数后直接重试。
         let _ = std::fs::remove_file(&part);
         let detail = {
-            let guard = tail.lock().ok();
-            let lines = guard
-                .as_ref()
-                .map(|tail| tail.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
+            let lines: Vec<String> = tail.lock_recovered().iter().cloned().collect();
             if !lines.is_empty() {
                 lines.join("；")
             } else if code == 0 {
@@ -1074,9 +1068,8 @@ fn read_progress(
     for line in reader.lines().map_while(Result::ok) {
         // 任何一行都算「ffmpeg 还活着」，看门狗按这个时间戳判断停滞。
         activity.store(now_millis(), Ordering::Relaxed);
-        if parse_progress_line(&line, &mut elapsed, &mut speed)
-            && let Ok(mut row) = row.lock()
-        {
+        if parse_progress_line(&line, &mut elapsed, &mut speed) {
+            let mut row = row.lock_recovered();
             if row.status != ConvertStatus::Running {
                 continue;
             }
@@ -1147,20 +1140,17 @@ fn read_stderr(
             continue;
         }
         push_echo(&state, format!("[{name}] {line}"));
-        if let Ok(mut tail) = tail.lock() {
-            if tail.len() >= STDERR_TAIL {
-                tail.pop_front();
-            }
-            tail.push_back(line.to_string());
+        let mut tail = tail.lock_recovered();
+        if tail.len() >= STDERR_TAIL {
+            tail.pop_front();
         }
+        tail.push_back(line.to_string());
     }
 }
 
 /// 追加一行回显；超出上限时从最旧的一行开始丢。
 fn push_echo(state: &Arc<Mutex<BatchState>>, line: impl AsRef<str>) {
-    let Ok(mut state) = state.lock() else {
-        return;
-    };
+    let mut state = state.lock_recovered();
     state.echo.push_str(line.as_ref());
     state.echo.push('\n');
     state.echo_revision += 1;
@@ -1179,15 +1169,11 @@ fn push_echo(state: &Arc<Mutex<BatchState>>, line: impl AsRef<str>) {
 }
 
 fn bump_state(state: &Arc<Mutex<BatchState>>) {
-    if let Ok(guard) = state.lock() {
-        guard.signal.bump();
-    }
+    state.lock_recovered().signal.bump();
 }
 
 fn set_row(row: &Arc<Mutex<RowState>>, update: impl FnOnce(&mut RowState)) {
-    if let Ok(mut row) = row.lock() {
-        update(&mut row);
-    }
+    update(&mut row.lock_recovered());
 }
 
 /// 改一行状态并唤醒 UI；只在 `run_job` 里用，进度线程走自己的信号。

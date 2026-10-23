@@ -3,6 +3,23 @@
 //! 下载与转换各自还需要不同的结束信号 (结果对象 vs 批次完成标志)，但「谁在跑、
 //! 是否已经点了终止、旧编号要丢弃、结束只收一次」是同一套规则，集中在这里维护。
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// 收编中毒的锁。
+///
+/// 任务线程 panic 时若正持有共享状态，后续 `lock()` 会永久返回 `Err`：结果写不回去、
+/// 日志静默、界面停在「处理中」。这些共享状态里都只是普通数据，拿到中毒的锁继续用
+/// 比直接放弃安全；真正需要一致性的边界 (例如文件写回) 另有自己的校验。
+pub(crate) trait LockExt<T> {
+    fn lock_recovered(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for Mutex<T> {
+    fn lock_recovered(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// 一次任务的公共状态。
 #[derive(Default)]
 pub struct SessionCore {
@@ -65,6 +82,25 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(core.active(), Some(second));
         assert!(!core.is_terminating(), "新任务必须从干净状态开始");
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_recovered_instead_of_dropped() {
+        use super::LockExt as _;
+        use std::sync::{Arc, Mutex};
+
+        let value = Arc::new(Mutex::new(7u32));
+        let poisoned = value.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("毒化这把锁");
+        })
+        .join();
+        assert!(value.lock().is_err(), "先确认锁确实中毒");
+
+        assert_eq!(*value.lock_recovered(), 7, "中毒后仍应读到原值");
+        *value.lock_recovered() = 8;
+        assert_eq!(*value.lock_recovered(), 8, "中毒后仍应能继续写");
     }
 
     #[test]

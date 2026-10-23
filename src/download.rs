@@ -10,7 +10,7 @@
 use crate::ai;
 use crate::config::{AiConfig, WhisperConfig};
 use crate::net::{host_matches, host_of, redact_text, redact_urls};
-use crate::session::{ProgressSignal, SessionCore};
+use crate::session::{LockExt, ProgressSignal, SessionCore};
 use crate::tools;
 use crate::whisper::WhisperService;
 use serde::{Deserialize, Serialize};
@@ -430,7 +430,8 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
         } else {
             crate::logger::info(format!("任务完成：{label}"));
         }
-        if let Ok(mut guard) = state.lock() {
+        {
+            let mut guard = state.lock_recovered();
             if result.cancelled {
                 guard.phase = Phase::Idle;
             } else if result.error.is_some() {
@@ -1195,8 +1196,9 @@ async fn forward_events(
                     files.insert(*download_id, (*downloaded_bytes, *total_bytes));
                     let done: u64 = files.values().map(|(done, _)| *done).sum();
                     let total: u64 = files.values().map(|(_, total)| *total).sum();
-                    if let Ok(mut guard) = state.lock() {
+                    {
                         // 已经进入转写阶段时，迟到的下载事件不该把进度拉回去。
+                        let mut guard = state.lock_recovered();
                         report_download_progress(&mut guard, done, total);
                     }
                 }
@@ -1319,15 +1321,14 @@ impl StreamProgress {
 
     fn report(&self, id: u64, done: u64, total: u64, state: &Arc<Mutex<JobState>>) {
         let (sum_done, sum_total) = {
-            let Ok(mut files) = self.files.lock() else {
-                return;
-            };
+            let mut files = self.files.lock_recovered();
             files.insert(id, (done, total));
             let sum_done: u64 = files.values().map(|(done, _)| *done).sum();
             let sum_total: u64 = files.values().map(|(_, total)| *total).sum();
             (sum_done, sum_total)
         };
-        if let Ok(mut guard) = state.lock() {
+        {
+            let mut guard = state.lock_recovered();
             report_download_progress(&mut guard, sum_done, sum_total);
         }
     }
@@ -2357,7 +2358,8 @@ fn resolve_ffmpeg(bin_dir: &Path) -> Option<PathBuf> {
 
 fn set_phase(state: &Arc<Mutex<JobState>>, phase: Phase, progress: f32, detail: impl Into<String>) {
     let detail = detail.into();
-    if let Ok(mut guard) = state.lock() {
+    {
+        let mut guard = state.lock_recovered();
         // 阶段变化记一条：界面上的文案可能刷得很快，日志里只要骨架。
         if guard.phase != phase {
             crate::logger::info(format!("阶段 {:?} → {:?}：{detail}", guard.phase, phase));

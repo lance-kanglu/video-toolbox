@@ -76,6 +76,13 @@
 - 界面轮询循环无论从哪个出口退出 (状态锁中毒、信号通道关闭)，退出前都会走兜底收尾
   释放会话并置位取消，避免「开始」永久禁用。
 
+## 共享状态与中毒锁
+
+任务线程 panic 时若正持有共享状态，`Mutex` 会中毒，后续 `lock()` 永久返回 `Err`。
+共享状态 (`JobState` / `BatchState` / `RowState` / `StreamProgress` / Whisper 句柄 /
+日志 sink) 一律用 `session::LockExt::lock_recovered` 取锁，不为一次 panic 丢掉结果、
+日志或界面收尾；需要强一致的写回路径 (配置 / 记录) 另有自己的校验。
+
 ## 进度刻度
 
 下载占 2%~70%，转写 74%，总结 88%，完成 100%；常量在 `src/download.rs` 顶部。

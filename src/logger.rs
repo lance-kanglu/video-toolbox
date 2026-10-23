@@ -6,6 +6,7 @@
 //! 托盘是进程级的全局单例：`init` 由 `main` 在读完配置后调用一次；单元测试不初始化，
 //! 所有写日志的调用自动变成空操作。
 
+use crate::session::LockExt as _;
 use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -104,9 +105,7 @@ fn write(level: &str, message: &str) {
     let Some(sink) = SINK.get() else {
         return;
     };
-    let Ok(mut sink) = sink.lock() else {
-        return;
-    };
+    let mut sink = sink.lock_recovered();
     rotate_if_needed(&mut sink);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     // 兜底脱敏：调用方大多已经处理过，但日志是最后一道防线，URL 查询串与

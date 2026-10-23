@@ -12,6 +12,7 @@
 //! 因此给到 300 秒。
 
 use crate::config::WhisperConfig;
+use crate::session::LockExt as _;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -137,10 +138,7 @@ impl WhisperService {
             device: config.device.clone(),
             port: config.port,
         };
-        let mut guard = self
-            .server
-            .lock()
-            .map_err(|_| "Whisper 服务状态已损坏".to_string())?;
+        let mut guard = self.server.lock_recovered();
 
         if cancelled() {
             return Err("已终止当前任务".to_string());
@@ -262,9 +260,7 @@ impl WhisperService {
 
 impl Drop for WhisperService {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.server.lock() {
-            *guard = None;
-        }
+        *self.server.lock_recovered() = None;
     }
 }
 

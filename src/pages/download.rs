@@ -13,7 +13,7 @@ use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
     page_nav, section,
 };
-use crate::session::ProgressSignal;
+use crate::session::{LockExt as _, ProgressSignal};
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -905,9 +905,7 @@ impl AppView {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         let snapshot = {
-                            let Ok(mut guard) = state.lock() else {
-                                return false;
-                            };
+                            let mut guard = state.lock_recovered();
                             (
                                 guard.phase,
                                 guard.progress,

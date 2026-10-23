@@ -14,6 +14,7 @@ use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
     page_nav, section,
 };
+use crate::session::LockExt as _;
 use crate::theme::Palette;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
@@ -179,11 +180,7 @@ impl TableDelegate for ConvertTable {
                 .child(row.subtitle_select.clone())
                 .into_any_element(),
             _ => {
-                let state = row
-                    .state
-                    .lock()
-                    .map(|state| state.clone())
-                    .unwrap_or_default();
+                let state = row.state.lock_recovered().clone();
                 match col_ix {
                     2 => status_cell(&state, cx),
                     3 => div()
@@ -1197,11 +1194,7 @@ impl AppView {
             let output =
                 convert::unique_output_path(&row.path, output_dir.as_deref(), &mut used_outputs);
             let output_ready = output_ready(&output);
-            let status = row
-                .state
-                .lock()
-                .map(|state| state.status)
-                .unwrap_or_default();
+            let status = row.state.lock_recovered().status;
             // 暂停后再次点「开始」：已经完成的文件不要退回等待，也不要重跑。
             if status == ConvertStatus::Done && output_ready {
                 continue;
@@ -1297,9 +1290,7 @@ impl AppView {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         let snapshot = {
-                            let Ok(guard) = state.lock() else {
-                                return false;
-                            };
+                            let guard = state.lock_recovered();
                             (
                                 guard.finished,
                                 guard.paused,
@@ -1377,11 +1368,10 @@ impl AppView {
         let rows = self.convert.table.read(cx).delegate().rows().to_vec();
         let mut revision = 0u64;
         for row in &rows {
-            let (row_revision, progress) = row
-                .state
-                .lock()
-                .map(|state| (state.revision, state.progress))
-                .unwrap_or((0, 0.));
+            let (row_revision, progress) = {
+                let state = row.state.lock_recovered();
+                (state.revision, state.progress)
+            };
             revision = revision.wrapping_add(row_revision);
             row.progress
                 .update(cx, |bar, cx| bar.set_value(progress, cx));
@@ -1423,9 +1413,7 @@ impl AppView {
         let mut cancelled = 0;
         let mut pending = 0;
         for row in self.convert.table.read(cx).delegate().rows() {
-            let Ok(state) = row.state.lock() else {
-                continue;
-            };
+            let state = row.state.lock_recovered();
             match state.status {
                 ConvertStatus::Done => done += 1,
                 ConvertStatus::Failed => failed += 1,
@@ -1513,9 +1501,7 @@ fn output_ready(path: &Path) -> bool {
 }
 
 fn set_convert_row(state: &Arc<Mutex<RowState>>, update: impl FnOnce(&mut RowState)) {
-    if let Ok(mut state) = state.lock() {
-        update(&mut state);
-    }
+    update(&mut state.lock_recovered());
 }
 
 /// 「开始」是否应该被禁用：批次在跑，或还有探测没回来。

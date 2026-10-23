@@ -117,7 +117,7 @@
   - 风险：补下落到 crate 通道时进度条冻在 2%；旧记录是 `video.webm` 而补下得到 `video.mp4` 时一目录两份大文件。
   - 做法：进度订阅挪到两处共用的初始化；视频分支照音频分支删掉扩展名不同的旧 `record.video`。
 
-- [ ] **P2-5 Mutex 中毒时结果被静默丢弃，panic 兜底被自己废掉**
+- [x] **P2-5 Mutex 中毒时结果被静默丢弃，panic 兜底被自己废掉**
   - 现状：`if let Ok(mut guard) = state.lock()` (src/download.rs:433、2262)、`let Ok(guard) = state.lock() else { return false }` (src/pages/download.rs:903)、`logger::write` 同款 (src/logger.rs:107)。
   - 风险：任务线程 panic 时若正持锁，收尾写不进 result、日志永久静默，界面停在「下载中」，恰是注释要防的场景。
   - 做法：`lock().unwrap_or_else(PoisonError::into_inner)` 收编毒化锁。
