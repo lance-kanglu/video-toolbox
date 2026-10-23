@@ -129,7 +129,7 @@
 
 ## P1 测试与门禁
 
-- [ ] **P1-10 新增 utils/check.ps1**
+- [x] **P1-10 新增 utils/check.ps1**
   - 内容：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`；UTF-8 BOM；逐项打印并通过退出码汇总。
   - 边界：**不装 pre-push hook** (已确认)；不依赖 Actions。
   - 验收：一条命令跑完三件套，失败时非 0；README 的部署流程提一句。

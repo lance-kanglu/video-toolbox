@@ -20,7 +20,7 @@
 | Node.js | ≥22 | yt-dlp 解 YouTube 签名用的 JS 运行时；设置里解析到的路径会通过 `--js-runtimes` 交给 yt-dlp |
 | 7-Zip | ≥26.00 | 打包时压 `Setup.7z`、安装时解压；`7za.exe` 在 `Path` 上，或用完整版 7-Zip 的 `7z.exe` |
 | Gen-InstallScript3 | ≥3.2 | 生成 `Setup.ps1` 与 `Setup.cmd` 安装器，实测 v3.3 |
-| PowerShell | 5.1 | 运行 `utils\` 下的三个打包脚本与生成的安装器，Windows 10 及以上自带 |
+| PowerShell | 5.1 | 运行 `utils\` 下的检查脚本、三个打包脚本与生成的安装器，Windows 10 及以上自带 |
 
 7-Zip / Gen-InstallScript3 / PowerShell 只在打包分发时需要，`cargo run` 不需要。
 
@@ -42,6 +42,16 @@ cargo run
 程序图标取仓库根目录的 `icon.ico`：`build.rs` 用 `winresource` 把它编进 exe 的资源段 (ID 1)，而 GPUI 注册窗口类时正好按 ID 1 取图标，所以 exe、标题栏与任务栏用的是同一张图。这一步需要 Windows SDK 的 `rc.exe` (MSVC 工具链默认带)，缺失时编译会直接报错并提示。
 
 调试构建同样是 Windows 窗口子系统：双击与 `cargo run` 都不带控制台，代价是 `println!` 没有输出。程序内调用 `ffprobe` / `mediainfo` / `ffmpeg` / `Whisper-Server` 时一律带 `CREATE_NO_WINDOW`，不会闪黑窗口。
+
+### 本地检查
+
+提交前跑一次三件套 (格式检查、Clippy、测试)，逐项打印并按退出码汇总：
+
+```powershell
+pwsh -NoProfile -File .\utils\check.ps1
+```
+
+三项都会跑完再汇总，任意一项失败就以非 0 退出。**不装 pre-push hook**，由开发者手动执行。
 
 ### 打包与安装
 
