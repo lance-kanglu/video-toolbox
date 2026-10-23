@@ -217,7 +217,7 @@ Mica 材质画在窗口背后，`PrintWindow` 抓不到；要核材质得用屏�
 VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" \
 VIDEO_TOOLBOX_TEST_COOKIES="D:/temp/cookies.txt" \
 VIDEO_TOOLBOX_TEST_ACTION=audio \
-cargo test -- --ignored a_real_download
+cargo test -- --ignored --test-threads=1 a_real_download
 ```
 
 `VIDEO_TOOLBOX_TEST_ACTION` 可取 `audio` (默认) / `video` / `summary`；`summary` 会真的拉起 Whisper-Server 转写，但没有 API Key 时会在总结这一步停下，正好用来核对转写产物。
@@ -225,8 +225,38 @@ cargo test -- --ignored a_real_download
 转换链路有一条真实文件的端到端测试，默认忽略；指向一个带内封文本字幕的视频即可跑通探测、参数构造与字幕烧录：
 
 ```bash
-VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored convert_a_real_video
+VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored --test-threads=1 convert_a_real_video
 ```
+
+### 端到端测试 (默认忽略)
+
+仓库里共有 5 条真环境用例，全部带 `#[ignore]`，默认的 `cargo test` 不会执行。它们会写固定的临时目录，还共用日志单例，**建议加 `--test-threads=1` 逐条跑**，避免并行时互相抢目录与日志。
+
+| 用例 (过滤词) | 环境变量 | 产物核对点 |
+| --- | --- | --- |
+| `analyze_a_real_media_file` | `VIDEO_TOOLBOX_TEST_MEDIA` | 只读素材；加 `--nocapture` 打印归一化后的 `MediaEntry` |
+| `convert_a_real_video_with_the_last_subtitle` | `VIDEO_TOOLBOX_TEST_MEDIA` (素材需带内封文本字幕) | `%TEMP%\video-toolbox-convert-test\` 下的 `..._结果.mp4` 非空；回显含 `-vf` 与 `完成：` |
+| `a_real_download_produces_a_record` | `VIDEO_TOOLBOX_TEST_URL`，可选 `VIDEO_TOOLBOX_TEST_COOKIES` 与 `VIDEO_TOOLBOX_TEST_ACTION` | `%TEMP%\video-toolbox-e2e\downloads\<标题>\` 下的视频 / 音频；日志在 `%TEMP%\video-toolbox-e2e\logs\video-toolbox.log` |
+| `a_real_redownload_writes_the_audio_back` | `VIDEO_TOOLBOX_TEST_URL`，可选 cookies | `%TEMP%\video-toolbox-e2e-redownload\record\audio.*` 存在，记录 id 不变 |
+| `a_real_redownload_writes_the_video_back` | `VIDEO_TOOLBOX_TEST_URL`，可选 cookies | `%TEMP%\video-toolbox-e2e-redownload-video\record\video.mp4` 存在，记录 id 不变 |
+
+```bash
+# 分析 / 转换：指向一个带内封文本字幕的视频
+VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored --test-threads=1 analyze_a_real_media_file
+VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored --test-threads=1 convert_a_real_video
+
+# 下载：真实 URL；YouTube 这类要登录态的站点再加 cookies.txt
+VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" \
+VIDEO_TOOLBOX_TEST_COOKIES="D:/temp/cookies.txt" \
+VIDEO_TOOLBOX_TEST_ACTION=audio \
+cargo test -- --ignored --test-threads=1 a_real_download
+
+# 补下视频 / 音频：换同一个 URL 再跑两条
+VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" cargo test -- --ignored --test-threads=1 a_real_redownload_writes_the_audio_back
+VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" cargo test -- --ignored --test-threads=1 a_real_redownload_writes_the_video_back
+```
+
+> **注意：** 下载类用例会真的联网并调用 yt-dlp / ffmpeg；首次运行时可能先把 yt-dlp 与 ffmpeg 下载到配置目录的 `bin\` 下。转换用例要求素材里至少有一条 SRT / ASS 文本字幕，否则会直接断言「测试素材没有内封软字幕」。
 
 ## 常见问题
 

@@ -143,7 +143,7 @@
   - 做法：用 `std::net::TcpListener` 起本地 HTTP server，模拟正常 / 提前断开 / 403 / Range；用假 ffprobe / ffmpeg 脚本或注入替身，覆盖下载 -> 合流 -> 记录的最小链路。
   - 验收：`cargo test` 默认执行，不依赖网络与真实 ffmpeg。
 
-- [ ] **P1-13 保留 5 个 ignored E2E 并写清触发条件**
+- [x] **P1-13 保留 5 个 ignored E2E 并写清触发条件**
   - 现状：[download](src/download.rs#L2464) 3 条、[probe](src/probe.rs#L628) 1 条、[convert](src/convert.rs#L1256) 1 条，都要真 URL / 真文件。
   - 做法：README 列明环境变量、产物核对点与建议的 `--test-threads=1`。
   - 验收：新机器照文档能跑通至少一条。
