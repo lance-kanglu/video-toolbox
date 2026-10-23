@@ -638,6 +638,10 @@ async fn run_download(
         record,
     )
     .await;
+    // 失败 / 取消后的收尾：目录是 unique_folder 新建的，里面没进记录的都是中间件。
+    if result.is_err() {
+        cleanup_partial_download(record);
+    }
     forwarder.abort();
     result
 }
@@ -2151,6 +2155,44 @@ fn clean_title(title: &str, fallback: &str) -> String {
     }
 }
 
+/// 下载失败或取消后的收尾：删掉新目录里没写进记录的文件，再删掉空目录。
+///
+/// 目录由 [`unique_folder`] 新建，里面的文件只可能来自本次任务，所以可以按记录
+/// 反推「该留哪些」：合成失败时半截的 `video.mp4` 会被清掉，转写失败时已在记录里的
+/// `audio.*` 则会保留。`remove_dir` 只在目录已经空了时才成功，不会误删别人的东西。
+fn cleanup_partial_download(record: &DownloadRecord) {
+    let folder = &record.folder;
+    if folder.as_os_str().is_empty() {
+        return;
+    }
+    let keep = [
+        record.video.as_deref(),
+        record.audio.as_deref(),
+        record.transcript.as_deref(),
+        record.summary.as_deref(),
+    ];
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || keep.iter().flatten().any(|kept| *kept == path.as_path()) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    let _ = std::fs::remove_dir(folder);
+    if removed > 0 {
+        crate::logger::info(format!(
+            "失败收尾：清理 {} 的 {removed} 个中间文件",
+            folder.display()
+        ));
+    }
+}
+
 /// 同名目录已存在时依次尝试 `标题 (2)`、`标题 (3)`。
 fn unique_folder(root: &Path, name: &str) -> PathBuf {
     let first = root.join(name);
@@ -2189,9 +2231,9 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 mod tests {
     use super::{
         DownloadAction, DownloadQuality, FetchJob, FetchOutcome, JobControl, JobState,
-        StreamProgress, clean_title, cookie_header_from_text, douyin_id_from_url, douyin_video,
-        host_of, js_runtime_args, load_records, parse_douyin_router_data, prefer_douyin_hd,
-        save_records, stream_referer,
+        StreamProgress, clean_title, cleanup_partial_download, cookie_header_from_text,
+        douyin_id_from_url, douyin_video, host_of, js_runtime_args, load_records,
+        parse_douyin_router_data, prefer_douyin_hd, save_records, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -2519,6 +2561,43 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_download_cleanup_keeps_only_recorded_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-cleanup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = dir.join("示例视频");
+        std::fs::create_dir_all(&folder).unwrap();
+        let audio = folder.join("audio.m4a");
+        std::fs::write(&audio, b"audio").unwrap();
+        for name in ["video.mp4", "video_stream.mp4", "muxed.mp4"] {
+            std::fs::write(folder.join(name), b"partial").unwrap();
+        }
+
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+        record.folder = folder.clone();
+        record.audio = Some(audio.clone());
+        cleanup_partial_download(&record);
+
+        // 转写失败时音频是产物，保留；合成到一半的文件与中间流全部清掉。
+        assert!(audio.is_file(), "记录里的音频必须保留");
+        for name in ["video.mp4", "video_stream.mp4", "muxed.mp4"] {
+            assert!(!folder.join(name).exists(), "{name} 是中间件，应当清掉");
+        }
+        assert!(folder.is_dir(), "还有产物时目录不能删");
+
+        // 连音频也没写进记录时，目录清空后应当一起删掉。
+        record.audio = None;
+        cleanup_partial_download(&record);
+        assert!(!folder.exists(), "空目录应当删掉");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
