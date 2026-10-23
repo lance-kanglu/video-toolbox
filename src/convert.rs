@@ -242,32 +242,21 @@ pub struct ConvertJob {
 }
 
 /// 探测源文件的内封字幕与时长；转换链路只认 ffprobe。
+///
+/// 走 [`crate::probe::run`] 的超时与管道读取逻辑：假 ffprobe 挂起时 120 秒内必须
+/// 返回错误，而不是让转换页永远停在「正在分析」。
 pub fn probe_source(ffprobe: &Path, path: &Path) -> Result<SourceInfo, String> {
-    let mut command = Command::new(ffprobe);
-    command
-        .args([
-            "-v",
-            "error",
-            "-show_streams",
-            "-show_format",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdin(Stdio::null());
-    hide_console(&mut command);
-    let output = command
-        .output()
-        .map_err(|error| format!("无法启动 ffprobe ({error})"))?;
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if message.is_empty() {
-            format!("ffprobe 退出码 {}", output.status.code().unwrap_or(-1))
-        } else {
-            message
-        });
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let args = [
+        "-v",
+        "error",
+        "-show_streams",
+        "-show_format",
+        "-of",
+        "json",
+    ];
+    let stdout = crate::probe::run(ffprobe, &args, path)
+        .map_err(|error| format!("ffprobe 调用失败：{error}"))?;
+    let text = String::from_utf8_lossy(&stdout);
     let text = text.trim_start_matches('\u{feff}').trim();
     let json: Value =
         serde_json::from_str(text).map_err(|error| format!("ffprobe 输出不是 JSON ({error})"))?;

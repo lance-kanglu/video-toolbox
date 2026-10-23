@@ -57,7 +57,7 @@
   - 做法：保留名加 `_` 前缀；截断后再次 trim 尾随点 / 空格；补单测。
   - 验收：标题为 `CON` / `NUL` / `COM1` / 末尾带点的用例都能成功建目录。
 
-- [ ] **P0-8 转换页 ffprobe 补 120 秒超时**
+- [x] **P0-8 转换页 ffprobe 补 120 秒超时**
   - 现状：[convert::probe_source](src/convert.rs#L245) 用裸 `Command::output()`，没有超时；[README](README.md#L231) 却宣称「ffprobe / mediainfo 单文件 120 秒」。
   - 做法：复用 [probe::run](src/probe.rs#L157) 的超时与管道读取逻辑，或抽公共 process helper；超时 kill 子进程。
   - 验收：假 ffprobe 挂起时 120 秒内返回错误；README 与实际行为一致。

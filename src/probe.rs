@@ -154,14 +154,29 @@ fn mediainfo_info(exe: &Path, path: &Path) -> Result<MediaInfo, String> {
 ///
 /// 失败时不能去掉这个标志重试：去掉之后子进程会拿到一个新控制台，黑窗口一闪而过，
 /// 正是这里要避免的。启动不了就原样报回状态栏。
-fn run(exe: &Path, args: &[&str], file: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn run(exe: &Path, args: &[&str], file: &Path) -> Result<Vec<u8>, String> {
+    run_with_timeout(exe, args, Some(file), PROBE_TIMEOUT)
+}
+
+/// 带超时与 `CREATE_NO_WINDOW` 的进程执行；`file` 为 `None` 时不再追加文件参数。
+///
+/// 单独拆出自定义超时版本，测试可以用几十毫秒验证「到点 kill 子进程」这条路，
+/// 不必真的等 120 秒。
+fn run_with_timeout(
+    exe: &Path,
+    args: &[&str],
+    file: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new(exe);
     command
         .args(args)
-        .arg(file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(file) = file {
+        command.arg(file);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -174,23 +189,25 @@ fn run(exe: &Path, args: &[&str], file: &Path) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("无法启动 ({error})"))?;
     let stdout = child.stdout.take().map(read_all_thread);
     let stderr = child.stderr.take().map(read_all_thread);
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                join(stdout);
-                join(stderr);
-                return Err(format!("分析超时 ({} 秒)", PROBE_TIMEOUT.as_secs()));
+                // 不能在这里 join 读线程：子进程若还有孙进程握着管道，join 会等到
+                // 孙进程退出，超时就形同虚设。读线程靠管道关闭自行结束，这里丢掉句柄。
+                drop(stdout);
+                drop(stderr);
+                return Err(format!("分析超时 ({} 秒)", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(PROBE_POLL),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                join(stdout);
-                join(stderr);
+                drop(stdout);
+                drop(stderr);
                 return Err(format!("等待分析进程失败 ({error})"));
             }
         }
@@ -617,9 +634,34 @@ mod tests {
     use super::{
         AudioStream, MediaEntry, MediaInfo, VideoStream, bit_depth_from_pix_fmt, build_entry,
         container_from_ffprobe, format_bit_rate, format_sample_rate, merge_missing, parse_ffprobe,
+        run_with_timeout,
     };
     use serde_json::json;
     use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// 挂起的子进程必须在到点时被 kill，而不是陪它一起等。
+    ///
+    /// 用 `ping -n 30` 造一个固定跑几十秒的单进程，超时给 200 毫秒；测试只需要
+    /// 验证「很快返回错误」与「错误带超时字样」，不必等满 120 秒。
+    #[test]
+    #[cfg(windows)]
+    fn a_hung_probe_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let error = run_with_timeout(
+            Path::new("ping.exe"),
+            &["-n", "30", "127.0.0.1"],
+            None,
+            Duration::from_millis(200),
+        )
+        .expect_err("挂起的进程应当超时");
+        assert!(error.contains("超时"), "错误里应说明超时：{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "超时后应立即返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
 
     /// 手动端到端检查：设置 `VIDEO_TOOLBOX_TEST_MEDIA` 指向一个真实视频，再运行
     /// `cargo test -- --ignored --nocapture`。走的是与界面完全相同的 ffprobe → mediainfo 链路。
