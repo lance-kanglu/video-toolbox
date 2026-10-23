@@ -40,6 +40,8 @@ const TOP_BAR_HEIGHT: f32 = 48.;
 const STATUS_BAR_HEIGHT: f32 = 26.;
 /// 配置写盘的防抖窗口：连续输入时只在停手后落盘一次。
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(400);
+/// 工具路径解析的防抖窗口：停手后再扫 PATH，别在每个按键上同步走一遍。
+const TOOL_RESOLVE_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -650,6 +652,8 @@ pub(crate) struct AppView {
 
     /// 程序写输入框 (自动 / 浏览) 时置位，避免把写入当成用户编辑。
     suppress_tool_change: bool,
+    /// 每个工具的解析代数：只有最新一次编辑对应的后台结果会生效。
+    tool_generations: [u64; 6],
     /// 配置写盘防抖：每次编辑自增，只有最新一次定时器会真正落盘。
     config_save_generation: u64,
     config_save_dirty: bool,
@@ -1387,6 +1391,7 @@ impl AppView {
             ai_model,
             ai_prompt,
             suppress_tool_change: false,
+            tool_generations: [0; 6],
             config_save_generation: 0,
             config_save_dirty: false,
             config_save_message: None,
@@ -1670,6 +1675,8 @@ impl AppView {
     }
 
     /// 程序写输入框：置位抑制标志，避免这次写入被当成用户编辑。
+    ///
+    /// 同时推进解析代数：还在等防抖的旧解析结果醒来时会被丢弃，不会覆盖这里的结果。
     fn write_tool_text(
         &mut self,
         tool: Tool,
@@ -1677,25 +1684,28 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.bump_tool_generation(tool);
         self.suppress_tool_change = true;
         let input = self.tool_field(tool).input(cx);
         input.update(cx, |state, cx| state.set_value(text, window, cx));
         self.suppress_tool_change = false;
     }
 
+    /// 推进某个工具的解析代数，返回这一次的编号。
+    fn bump_tool_generation(&mut self, tool: Tool) -> u64 {
+        let generation = &mut self.tool_generations[tool.index()];
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    /// 工具路径的编辑：只更新文本与配置字段，停手 300 毫秒后再去后台扫 PATH。
     fn on_tool_edited(&mut self, tool: Tool, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        let auto = text.is_empty();
-        let resolved = if auto {
-            tools::detect(tool)
+        let stored = if text.is_empty() {
+            None
         } else {
-            tools::resolve_user_path(&text)
+            Some(text.clone())
         };
-        {
-            let field = self.tool_field_mut(tool);
-            field.resolved = resolved;
-        }
-        let stored = if auto { None } else { Some(text.clone()) };
         match tool {
             Tool::Ffmpeg => self.config.ffmpeg = stored,
             Tool::Ffprobe => self.config.ffprobe = stored,
@@ -1704,14 +1714,43 @@ impl AppView {
             Tool::Ytdlp => self.config.ytdlp = stored,
             Tool::Node => self.config.node = stored,
         }
+        // 先把文本标成待落盘：解析还没跑完就失焦 / 关窗，配置也不会丢。
+        self.config_save_dirty = true;
 
-        let resolved = self
-            .tool_field(tool)
-            .resolved
-            .as_ref()
-            .map(|path| display_path(path));
-        let message = match resolved {
-            Some(path) => format!("{} 路径：{path}", tool.label()),
+        let generation = self.bump_tool_generation(tool);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOOL_RESOLVE_DELAY).await;
+            let query = text.clone();
+            let resolved = cx
+                .background_spawn(async move {
+                    if query.is_empty() {
+                        tools::detect(tool)
+                    } else {
+                        tools::resolve_user_path(&query)
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.tool_generations[tool.index()] != generation {
+                    return;
+                }
+                this.apply_tool_resolution(tool, resolved, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 后台解析完成：更新实际生效的路径，写盘并在状态栏提示一次。
+    fn apply_tool_resolution(
+        &mut self,
+        tool: Tool,
+        resolved: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_field_mut(tool).resolved = resolved;
+        let message = match self.tool_field(tool).resolved.as_ref() {
+            Some(path) => format!("{} 路径：{}", tool.label(), display_path(path)),
             None => format!("未找到 {}，请手动指定可执行文件", tool.label()),
         };
         self.schedule_config_save(message, cx);

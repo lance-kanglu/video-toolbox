@@ -65,6 +65,18 @@ impl Tool {
             Tool::Node => "未检测到 Node.js，YouTube 的部分格式将取不到",
         }
     }
+
+    /// 固定槽位：界面上的工具数组与防抖代数按它对齐。
+    pub fn index(self) -> usize {
+        match self {
+            Tool::Ffmpeg => 0,
+            Tool::Ffprobe => 1,
+            Tool::Mediainfo => 2,
+            Tool::Whisper => 3,
+            Tool::Ytdlp => 4,
+            Tool::Node => 5,
+        }
+    }
 }
 
 /// 配置目录 `bin` 下由程序托管的可执行文件路径 (下载回来的那份)。
@@ -187,8 +199,23 @@ pub fn is_video_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_video_path, resolve_user_path};
+    use super::{Tool, is_video_path, resolve_user_path};
     use std::path::Path;
+
+    #[test]
+    fn tool_indices_are_unique() {
+        let tools = [
+            Tool::Ffmpeg,
+            Tool::Ffprobe,
+            Tool::Mediainfo,
+            Tool::Whisper,
+            Tool::Ytdlp,
+            Tool::Node,
+        ];
+        let mut indices: Vec<usize> = tools.iter().map(|tool| tool.index()).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 5]);
+    }
 
     #[test]
     fn only_video_extensions_are_accepted() {
