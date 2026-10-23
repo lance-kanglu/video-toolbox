@@ -48,6 +48,8 @@ const PIX_FMT_VALUES_8_10: &[&str] = &["yuv420p", "yuv420p10le"];
 const ECHO_LIMIT: usize = 24 * 1024;
 /// 失败时留在内存里的 stderr 行数。
 const STDERR_TAIL: usize = 8;
+/// 进度时间戳的合理上限 (30 天)：`-progress` 偶发 INT64_MIN 哨兵，不能拿它算剩余时间。
+const MAX_PROGRESS_SECONDS: f64 = 30. * 24. * 3600.;
 /// 等待子进程与轮询终止标志的间隔。
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// 抽取内封字幕的预算：与探测同一口径，坏文件或网络盘卡住时不能把批次拖死。
@@ -1143,6 +1145,10 @@ fn apply_progress(
     }
     let duration = duration.filter(|duration| *duration > 0.);
     if let (Some(elapsed), Some(duration)) = (elapsed, duration) {
+        // INT64_MIN 哨兵 (或别的越界值) 直接丢弃：否则剩余时间会变成天文数字。
+        if !(0.0..=MAX_PROGRESS_SECONDS).contains(&elapsed) {
+            return;
+        }
         row.progress = (((elapsed / duration) * 100.) as f32).clamp(0., 99.9);
         if let Some(speed) = speed.filter(|speed| *speed > 0.) {
             row.remaining = format_duration((duration - elapsed).max(0.) / speed);
@@ -2020,6 +2026,26 @@ goto loop
         apply_progress(&mut row, elapsed, speed, Some(120.));
         assert!((row.progress - 25.).abs() < 0.01);
         assert_eq!(row.speed, "2.00x");
+        assert_eq!(row.remaining, "0:45");
+    }
+
+    #[test]
+    fn the_int64_sentinel_does_not_produce_an_astronomical_remaining() {
+        let mut row = RowState {
+            status: ConvertStatus::Running,
+            progress: 42.,
+            ..Default::default()
+        };
+        apply_progress(
+            &mut row,
+            Some(-9.223_372_036_854_775e18),
+            Some(2.0),
+            Some(120.),
+        );
+        assert_eq!(row.remaining, "", "越界时间戳不能算出剩余时间");
+        assert_eq!(row.progress, 42., "越界值不该改动已有进度");
+
+        apply_progress(&mut row, Some(30.), Some(2.0), Some(120.));
         assert_eq!(row.remaining, "0:45");
     }
 

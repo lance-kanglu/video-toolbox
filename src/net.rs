@@ -19,12 +19,45 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// 主机与路径，排障时仍能看出是哪一台服务器。
 pub(crate) fn redact_urls(text: &str) -> String {
     map_words(text, |token| {
-        if token.contains("://") {
-            token.split(['?', '#']).next().unwrap_or(token).to_string()
-        } else {
-            token.to_string()
+        if !token.contains("://") {
+            return token.to_string();
         }
+        let without_query = token.split(['?', '#']).next().unwrap_or(token);
+        strip_userinfo(without_query)
     })
+}
+
+/// 去掉 URL 里的 `user:pass@`：凭据不能进日志。
+fn strip_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!("{}***@{}", &url[..scheme_end + 3], &rest[at + 1..])
+}
+
+/// 读取 HTTP 响应体，带硬上限：网关挂死或返回超大页面时不能把内存吃光。
+///
+/// 读失败不再吞成空串：调用方要拿到错误，而不是把空响应当成「接口返回空内容」。
+pub(crate) fn read_limited_body(
+    reader: impl std::io::Read,
+    limit: usize,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取响应体失败：{error}"))?;
+    if bytes.len() > limit {
+        return Err(format!("响应体超过 {limit} 字节上限"));
+    }
+    String::from_utf8(bytes).map_err(|error| format!("响应体不是 UTF-8：{error}"))
 }
 
 /// 抹掉常见的密钥写法：`Bearer <token>` 与 `sk-` 开头的密钥。
@@ -179,6 +212,33 @@ mod tests {
         assert!(!super::is_http_url("ftp://example.com/v"));
         assert!(!super::is_http_url("file:///C:/v.mp4"));
         assert!(!super::is_http_url("www.bilibili.com/video/BV1"));
+    }
+
+    #[test]
+    fn userinfo_is_stripped_from_urls() {
+        assert_eq!(
+            super::redact_text("https://user:pass@host.example/v?token=1"),
+            "https://***@host.example/v"
+        );
+        assert_eq!(
+            super::redact_text("见 http://a:b@x.example:8080/y 处"),
+            "见 http://***@x.example:8080/y 处"
+        );
+        // 没有 userinfo 的地址原样保留。
+        assert_eq!(
+            super::redact_text("https://host.example/v"),
+            "https://host.example/v"
+        );
+    }
+
+    #[test]
+    fn oversized_bodies_are_rejected_instead_of_read_to_end() {
+        let body = std::io::Cursor::new(vec![b'a'; 32]);
+        let error = super::read_limited_body(body, 8).unwrap_err();
+        assert!(error.contains("上限"), "{error}");
+
+        let body = std::io::Cursor::new(b"hello".to_vec());
+        assert_eq!(super::read_limited_body(body, 8).unwrap(), "hello");
     }
 
     #[test]

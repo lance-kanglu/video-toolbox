@@ -28,6 +28,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(900);
 /// 服务启动失败时留在内存里的 stderr 行数。
 const STDERR_TAIL: usize = 8;
+/// 单次读取响应体的上限：转写结果是 JSON，8 MiB 已经远超正常体量。
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// 健康检查只用一点点时间：服务没起来时不该把界面卡在探测上。
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -88,10 +90,9 @@ impl WhisperService {
             .map_err(|error| format!("请求转写接口失败：{error}"))?;
 
         let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("读取转写结果失败：{error}"))?;
+        let text =
+            crate::net::read_limited_body(response.body_mut().as_reader(), MAX_RESPONSE_BYTES)
+                .map_err(|error| format!("读取转写结果失败：{error}"))?;
         if !(200..300).contains(&status) {
             let message = describe_failure(status, &text);
             crate::logger::error(format!("Whisper 转写失败 (HTTP {status})：{message}"));

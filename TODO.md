@@ -152,7 +152,7 @@
   - 风险：改样式要同步改两处，undo 修 bug 要修两次。
   - 做法：封装 `enabled_pair()` 或推动组件库支持运行时 `disabled`；undo 栈与轮询循环抽成泛型小件 (`session.rs` 已是好的开始)。
 
-- [ ] **P2-12 网络侧的健壮性欠账**
+- [x] **P2-12 网络侧的健壮性欠账**
   - 现状：① `read_to_string().unwrap_or_else(|_| String::new())` 响应体无上限，读失败吞成空串 (src/ai.rs:91-94、src/whisper.rs:85-88)；② 重试忽略 `Retry-After`，5xx 一律重试满 3 次 (src/ai.rs:62-65)；③ `redact_urls` 只裁查询串，不处理 `user:pass@host` 的 userinfo (src/net.rs:20-31)，`host_of` 反而有去凭据逻辑，两函数口径不一致；④ ffmpeg 进度里的 `INT64_MIN` 哨兵值让剩余时间变成天文数字 (src/convert.rs:939-981)。
   - 做法：按 Content-Length 或固定上限截断体读；读 `Retry-After` 并只重试 429/502/503/504 与传输层错误；`redact_urls` 一并抹 userinfo；`elapsed` 越界时丢弃该值。
 

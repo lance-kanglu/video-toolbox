@@ -15,6 +15,12 @@ const SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 转写文字超过这个长度就截断：再长会撞上模型的上下文上限，而且总结也不需要全文。
 const MAX_TRANSCRIPT_CHARS: usize = 60_000;
+/// 单次读取响应体的上限：网关错误页可能很大，不能无限读进内存。
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// 重试等待的上限：防止服务端给出夸张的 `Retry-After`。
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// 值得重试的状态码：限流与网关 / 服务端临时故障；500 这类服务端代码错误重试也没用。
+const RETRYABLE_STATUSES: [u16; 4] = [429, 502, 503, 504];
 
 /// 把一段转写文字总结成 Markdown。
 pub fn summarize(config: &AiConfig, transcript: &str) -> Result<String, String> {
@@ -51,7 +57,7 @@ pub fn summarize(config: &AiConfig, transcript: &str) -> Result<String, String> 
     Ok(strip_code_fence(&content).to_string())
 }
 
-/// 发一次 chat 请求：最多四趟，只对网络错误与 429 / 5xx 重试。
+/// 发一次 chat 请求：最多四趟，只对网络错误与 429 / 502 / 503 / 504 重试。
 fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<String, String> {
     let url = config.chat_endpoint();
     let payload =
@@ -59,9 +65,12 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
     let authorization = format!("Bearer {}", config.api_key.trim());
 
     let mut last_error: Option<String> = None;
+    // 服务端给了 Retry-After 就按它等，否则按指数退避。
+    let mut wait: Option<Duration> = None;
     for attempt in 0..4u32 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(800 * (1 << attempt.min(2))));
+            let backoff = Duration::from_millis(800 * (1 << attempt.min(2)));
+            std::thread::sleep(wait.take().unwrap_or(backoff).min(MAX_RETRY_WAIT));
         }
 
         let response = ureq::post(&url)
@@ -89,10 +98,16 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         };
 
         let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .unwrap_or_else(|_| String::new());
+        // 先读 Retry-After：后面要把 body 借走。
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get("Retry-After")
+                .and_then(|value| value.to_str().ok()),
+        );
+        let text =
+            crate::net::read_limited_body(response.body_mut().as_reader(), MAX_RESPONSE_BYTES)
+                .map_err(|error| format!("总结接口返回 {status} 后读取响应体失败：{error}"))?;
         if (200..300).contains(&status) {
             return Ok(text);
         }
@@ -100,18 +115,33 @@ fn post_chat(config: &AiConfig, body: &Value, timeout: Duration) -> Result<Strin
         let detail = extract_error_message(&text).unwrap_or_else(|| truncate(&text, 300));
         // 服务商的报错里可能回显请求地址或 key，进日志与状态栏之前先脱敏。
         let message = crate::net::redact_text(&describe_status(status, &detail));
-        if status != 429 && status < 500 {
+        if !should_retry(status) {
             crate::logger::error(format!("总结接口返回 {status}：{message}"));
             return Err(message);
         }
-        crate::logger::warn(format!(
-            "总结接口返回 {status} (第 {} 次)，稍后重试",
-            attempt + 1
-        ));
+        if attempt + 1 < 4 {
+            crate::logger::warn(format!(
+                "总结接口返回 {status} (第 {} 次)，{:?} 后重试",
+                attempt + 1,
+                retry_after
+                    .unwrap_or_else(|| Duration::from_millis(800 * (1 << (attempt + 1).min(2))))
+            ));
+        }
+        wait = retry_after;
         last_error = Some(message);
     }
 
     Err(last_error.unwrap_or_else(|| "请求接口失败".to_string()))
+}
+
+/// 这个状态码值不值得重试。
+fn should_retry(status: u16) -> bool {
+    RETRYABLE_STATUSES.contains(&status)
+}
+
+/// `Retry-After` 的秒数写法；日期写法少见，交给指数退避兜底。
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    value?.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
 /// 状态码 + 服务商给的原文，拼成一句能照着排查的中文。
@@ -318,6 +348,25 @@ mod tests {
         assert!(describe_status(401, "bad key").contains("API Key"));
         assert!(describe_status(404, "nope").contains("/v1"));
         assert!(describe_status(503, "down").contains("服务端"));
+    }
+
+    #[test]
+    fn only_transient_statuses_are_retried() {
+        for status in [429, 502, 503, 504] {
+            assert!(super::should_retry(status), "{status} 应当重试");
+        }
+        for status in [400, 401, 403, 404, 500, 501, 505] {
+            assert!(!super::should_retry(status), "{status} 不该重试");
+        }
+        assert_eq!(
+            super::parse_retry_after(Some(" 7 ")),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            super::parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(super::parse_retry_after(None), None);
     }
 
     #[test]
