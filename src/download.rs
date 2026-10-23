@@ -5,7 +5,7 @@
 //! Whisper 转写、再调用 AI 做总结，最后把文件路径写进记录。
 //!
 //! 进度只经 [`JobState`] 这一条共享通道回到界面：下载过程中的字节进度来自 yt-dlp 的
-//! 事件总线，转写 / 总结是阶段性的常量进度。界面每 100 毫秒读一次，不在回调里碰 GPUI。
+//! 事件总线，转写 / 总结是阶段性的常量进度。有变化时经 `ProgressSignal` 唤醒界面读快照，不在回调里碰 GPUI。
 
 use crate::ai;
 use crate::config::{AiConfig, WhisperConfig};
@@ -2743,6 +2743,13 @@ mod tests {
             super::check(&control),
             Err(super::RunError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn documented_download_timeouts_match_the_code() {
+        assert_eq!(super::METADATA_TIMEOUT.as_secs(), 600);
+        assert_eq!(super::EXTRACT_AUDIO_TIMEOUT.as_secs(), 600);
+        assert_eq!(super::HTTP_RETRY.attempts, 3, "三次尝试 = 重试两次");
     }
 
     #[test]

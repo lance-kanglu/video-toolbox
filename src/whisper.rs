@@ -339,4 +339,9 @@ mod tests {
         assert!(message.contains("500"));
         assert!(message.contains("没有返回内容"));
     }
+    #[test]
+    fn the_documented_whisper_timeouts_match_the_code() {
+        assert_eq!(super::START_TIMEOUT.as_secs(), 300);
+        assert_eq!(super::TRANSCRIBE_TIMEOUT.as_secs(), 900);
+    }
 }

@@ -61,7 +61,7 @@ pwsh -NoProfile -File .\utils\check.ps1
 
 ## 打包与安装
 
-日常开发只要 `cargo run`；要分发或本机安装时用 `utils/` 下的三个 PowerShell 脚本。产物是「压缩包 + 安装器脚本」共三件 (安装器本身是 `Setup.ps1` 本体加 `Setup.cmd` 启动层)：安装器把程序装到 `%LocalAppData%\Programs\video-toolbox\`，并按询问创建桌面快捷方式「视频工具箱」。
+日常开发只要 `cargo run`；要分发或本机安装时用 `utils/` 下的三个打包脚本与 `check.ps1`。产物是「压缩包 + 安装器脚本」共三件 (安装器本身是 `Setup.ps1` 本体加 `Setup.cmd` 启动层)：安装器把程序装到 `%LocalAppData%\Programs\video-toolbox\`，并按询问创建桌面快捷方式「视频工具箱」。
 
 | 脚本 | 作用 | 产物 |
 | --- | --- | --- |

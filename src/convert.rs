@@ -5,7 +5,7 @@
 //!
 //! 一次批量转换跑在一个后台线程里，逐个文件起 ffmpeg 子进程。进度经
 //! `-progress pipe:1` 的 `out_time_us` / `speed` 解析，命令回显经共享的
-//! [`BatchState`] 回到界面；界面每 100 毫秒取一次快照，不在回调里碰 GPUI。
+//! [`BatchState`] 回到界面；有变化时经 `ProgressSignal` 唤醒界面读快照，不在回调里碰 GPUI。
 
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};

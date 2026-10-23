@@ -311,4 +311,8 @@ mod tests {
         assert_eq!(truncate("中文", 10), "中文");
         assert_eq!(truncate("一二三四", 2), "一二…");
     }
+    #[test]
+    fn the_documented_summary_timeout_is_180_seconds() {
+        assert_eq!(super::SUMMARY_TIMEOUT.as_secs(), 180);
+    }
 }

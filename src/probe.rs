@@ -645,6 +645,11 @@ mod tests {
     /// 用 `ping -n 30` 造一个固定跑几十秒的单进程，超时给 200 毫秒；测试只需要
     /// 验证「很快返回错误」与「错误带超时字样」，不必等满 120 秒。
     #[test]
+    fn the_documented_probe_timeout_is_120_seconds() {
+        assert_eq!(super::PROBE_TIMEOUT.as_secs(), 120);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn a_hung_probe_is_killed_at_the_deadline() {
         let started = Instant::now();

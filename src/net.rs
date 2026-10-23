@@ -13,6 +13,23 @@ pub(crate) fn host_of(url: &str) -> &str {
     host.rsplit('@').next().unwrap_or(host)
 }
 
+/// 把文本里 URL 的查询串裁掉；错误 / 日志落盘前统一过一遍。
+///
+/// 签名直链、tracking 参数与某些服务的 key 都可能出现在查询串里；只保留协议、
+/// 主机与路径，排障时仍能看出是哪一台服务器。
+pub(crate) fn redact_urls(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            if token.contains("://") {
+                token.split(['?', '#']).next().unwrap_or(token)
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 域名后缀匹配：裸域或 `.后缀`；大小写由调用方先归一。
 pub(crate) fn host_matches(host: &str, suffix: &str) -> bool {
     host == suffix
@@ -49,21 +66,4 @@ mod tests {
         assert!(!host_matches("bilibili.com.evil.example", "bilibili.com"));
         assert!(!host_matches("notb23.tv", "b23.tv"));
     }
-}
-
-/// 把文本里 URL 的查询串裁掉；错误 / 日志落盘前统一过一遍。
-///
-/// 签名直链、tracking 参数与某些服务的 key 都可能出现在查询串里；只保留协议、
-/// 主机与路径，排障时仍能看出是哪一台服务器。
-pub(crate) fn redact_urls(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            if token.contains("://") {
-                token.split(['?', '#']).next().unwrap_or(token)
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }

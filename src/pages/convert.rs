@@ -1,7 +1,7 @@
 //! 转换界面：左侧「转换导航」+ 右侧四节主体 (输入视频 / 转换预设 / 输出选项 / 命令回显)。
 //!
 //! 拖入视频后就地探测内封字幕与时长，每行一个「字幕」下拉菜单；表格里的进度、速度与
-//! 剩余时间由后台线程写入共享状态，界面每 100 毫秒取一次快照。预设与 ffmpeg 参数口径
+//! 剩余时间由后台线程写入共享状态，界面由 `ProgressSignal` 唤醒读快照。预设与 ffmpeg 参数口径
 //! 参考 Batch-Encode，详见 [`crate::convert`]。
 
 use crate::app::{AppView, display_name, field_input, field_text, text_field};
@@ -1196,10 +1196,7 @@ impl AppView {
         for row in rows {
             let output =
                 convert::unique_output_path(&row.path, output_dir.as_deref(), &mut used_outputs);
-            let output_ready = output
-                .metadata()
-                .map(|meta| meta.len() > 0)
-                .unwrap_or(false);
+            let output_ready = output_ready(&output);
             let status = row
                 .state
                 .lock()
@@ -1473,6 +1470,13 @@ impl AppView {
 }
 
 /// 改一行共享状态。
+/// 目标文件已存在且非空：按「已存在，跳过」处理，避免覆盖用户的结果。
+fn output_ready(path: &Path) -> bool {
+    path.metadata()
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+}
+
 fn set_convert_row(state: &Arc<Mutex<RowState>>, update: impl FnOnce(&mut RowState)) {
     if let Ok(mut state) = state.lock() {
         update(&mut state);
@@ -1488,6 +1492,25 @@ fn batch_blocked(running: bool, pending: usize) -> bool {
 mod tests {
     use super::{batch_blocked, subtitle_options};
     use crate::convert::SubtitleTrack;
+
+    #[test]
+    fn existing_non_empty_outputs_are_skipped() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-output-ready-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("output.mp4");
+        assert!(!super::output_ready(&path), "不存在的输出不能算就绪");
+        std::fs::write(&path, b"").unwrap();
+        assert!(!super::output_ready(&path), "空文件不能算就绪");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(super::output_ready(&path), "非空输出应当跳过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pending_probes_block_starting_a_batch() {
