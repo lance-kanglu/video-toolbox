@@ -86,7 +86,7 @@
   - 做法：按「输出字节 / 进度行持续 N 分钟无增长」做停滞看门狗，超时 kill 并报「转换停滞」；轮询循环的非 Finish 出口强制 `session.finish()`，`pause` / `abort` 的拒绝分支回显原因。
   - 验收：假 ffmpeg 卡住时看门狗能收尾并解锁界面；构造锁中毒路径后「开始」仍可再点。
 
-- [ ] **P1-8 文档与代码互相矛盾的三处口径**
+- [x] **P1-8 文档与代码互相矛盾的三处口径**
   - 现状：① rust-toolchain.toml:1-2 注释写 `rust-version = "1.88"` 与 `cargo +1.88 check`，实际 Cargo.toml 是 `1.95`、AGENTS.md 写 `cargo +1.95`；② `tests/fixtures/douyin/README.md:11` 自称「域名、ID、作者与标题都已脱敏」，`normal.html` 里却是 19 位真实形态 `aweme_id`、「瑜伽老师JJ」「肩颈脊椎友好的五个动作」与 `aweme.snssdk.com`；③ `utils/check.ps1:1` 自称「三件套 / 三项」，实际跑四项 (含版本一致性)。
   - 风险：按注释装 1.88 验证 MSRV 必然编译失败；真实内容随仓库分发且后续贡献者以为可以照此保留；维护者误以为没有版本一致性门禁。
   - 做法：三处分别改成 1.95 / 明显占位值 (`aweme_id` 全 0、昵称「作者A」、域名 example.com，结构不变) / 四项并点名版本一致性。

@@ -2994,7 +2994,7 @@ mod tests {
     fn douyin_pages_get_the_douyin_referer() {
         let douyin = Some("https://www.douyin.com/");
         assert_eq!(
-            stream_referer("https://www.douyin.com/video/7687984383789174035"),
+            stream_referer("https://www.douyin.com/video/0000000000000000000"),
             douyin
         );
         assert_eq!(stream_referer("https://v.douyin.com/W0wo60dbWgo/"), douyin);

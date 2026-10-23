@@ -1,5 +1,5 @@
-# 发布工具链固定在这里；Cargo.toml 的 rust-version = "1.88" 是 MSRV (最低支持版本)。
-# 验证 MSRV：rustup toolchain install 1.88 && cargo +1.88 check --all-targets
+# 发布工具链固定在这里；Cargo.toml 的 rust-version = "1.95" 是 MSRV (最低支持版本)。
+# 验证 MSRV：rustup toolchain install 1.95 && cargo +1.95 check --all-targets
 [toolchain]
 channel = "1.96.1"
 components = ["rustfmt", "clippy"]

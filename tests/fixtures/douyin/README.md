@@ -8,4 +8,5 @@
 | `image_post.html` | 图文：没有 `video` 字段，不能当视频下载 |
 | `no_media.html` | 有 `video` 字段但没有 `play_addr` / `download_addr` |
 
-其中的域名、ID、作者与标题都已脱敏，只保留解析需要的结构。
+其中的域名、ID、作者与标题都已脱敏：ID 用全 0 占位，昵称统一为「作者A」，媒体地址
+用 `example.com`，只保留解析需要的结构。

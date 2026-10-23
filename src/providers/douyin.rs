@@ -439,15 +439,15 @@ mod tests {
     #[test]
     fn douyin_urls_yield_the_video_id() {
         assert_eq!(
-            douyin_id_from_url("https://www.douyin.com/video/7687984383789174035").as_deref(),
-            Some("7687984383789174035")
+            douyin_id_from_url("https://www.douyin.com/video/0000000000000000000").as_deref(),
+            Some("0000000000000000000")
         );
         assert_eq!(
             douyin_id_from_url(
-                "https://www.iesdouyin.com/share/video/7687984383789174035/?region=CN"
+                "https://www.iesdouyin.com/share/video/0000000000000000000/?region=CN"
             )
             .as_deref(),
-            Some("7687984383789174035")
+            Some("0000000000000000000")
         );
         // 短链不含 ID，要先跟重定向。
         assert_eq!(
@@ -459,23 +459,23 @@ mod tests {
     #[test]
     fn normal_share_page_becomes_a_muxed_format() {
         let media = parse_douyin_router_data(NORMAL_HTML).expect("分享页数据");
-        assert_eq!(media.title, "肩颈脊椎友好的五个动作");
-        assert_eq!(media.uploader.as_deref(), Some("瑜伽老师JJ"));
+        assert_eq!(media.title, "占位标题");
+        assert_eq!(media.uploader.as_deref(), Some("作者A"));
         assert_eq!(media.duration, Some(118));
         assert!(!media.play_url.contains("/playwm/"));
         assert!(media.play_url.contains("/play/"));
         assert!(media.play_url.contains("ratio=1080p"));
 
         let video = douyin_video(media).expect("构造视频模型");
-        assert_eq!(video.id, "7687984383789174035");
-        assert_eq!(video.title, "肩颈脊椎友好的五个动作");
+        assert_eq!(video.id, "0000000000000000000");
+        assert_eq!(video.title, "占位标题");
         assert_eq!(video.duration, Some(118));
         assert_eq!(video.formats.len(), 1);
         assert!(video.formats[0].format_type().is_audio_and_video());
         assert_eq!(video.formats[0].download_info.ext.as_str(), "mp4");
         assert_eq!(
             video.webpage_url.as_deref(),
-            Some("https://www.douyin.com/video/7687984383789174035")
+            Some("https://www.douyin.com/video/0000000000000000000")
         );
     }
 

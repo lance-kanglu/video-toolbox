@@ -1,9 +1,9 @@
-﻿# 本地门禁脚本：格式检查、Clippy 与测试三件套，逐项打印并用退出码汇总。
+﻿# 本地门禁脚本：格式检查、Clippy、测试与版本一致性四项，逐项打印并用退出码汇总。
 #
 # 用法 (在项目根目录)：
 #   pwsh -NoProfile -File .\utils\check.ps1
 #
-# 不装 pre-push hook：提交前手动跑一次。三项都会跑完再汇总，
+# 不装 pre-push hook：提交前手动跑一次。四项都会跑完再汇总，
 # 一项失败也继续下一项，方便一次看清全部问题。
 
 $ErrorActionPreference = 'Stop'
