@@ -1155,6 +1155,34 @@ fn stream_kind(format: &yt_dlp::model::format::Format) -> &'static str {
     }
 }
 
+/// 站点分派表：命中 host 的页面走「自研下载器 + 该站 Referer」。
+///
+/// 新增站点只改这张表，别再把域名判断散进注释与 if 里。`suffix` 同时匹配裸域与
+/// 子域；`evilbilibili.com` 这类只共享后缀的伪域名不会命中。
+struct SiteRule {
+    suffix: &'static str,
+    referer: &'static str,
+}
+
+const SITE_RULES: &[SiteRule] = &[
+    SiteRule {
+        suffix: "bilibili.com",
+        referer: "https://www.bilibili.com/",
+    },
+    SiteRule {
+        suffix: "b23.tv",
+        referer: "https://www.bilibili.com/",
+    },
+    SiteRule {
+        suffix: "douyin.com",
+        referer: DOUYIN_REFERER,
+    },
+    SiteRule {
+        suffix: "iesdouyin.com",
+        referer: DOUYIN_REFERER,
+    },
+];
+
 /// 媒体流的防盗链要求请求带 `Referer`，取值只需要站点根地址。
 ///
 /// 实测 `upos-*.bilivideo.com` 源站：无 Referer 一律 403，补上 Referer 立刻 206；
@@ -1163,26 +1191,43 @@ fn stream_kind(format: &yt_dlp::model::format::Format) -> &'static str {
 /// `play` / `playwm` 直链也走同一套自带下载器。
 fn stream_referer(page_url: &str) -> Option<&'static str> {
     let host = host_of(page_url);
-    let host = host.split(':').next().unwrap_or(host);
-    let is_bilibili = host == "bilibili.com"
-        || host.ends_with(".bilibili.com")
-        || host == "b23.tv"
-        || host.ends_with(".b23.tv");
-    if is_bilibili {
-        return Some("https://www.bilibili.com/");
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    SITE_RULES
+        .iter()
+        .find(|rule| host_matches(&host, rule.suffix))
+        .map(|rule| rule.referer)
+}
+
+/// 域名后缀匹配：裸域或 `.后缀`；大小写由调用方先归一。
+fn host_matches(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || host
+            .strip_suffix(suffix)
+            .is_some_and(|head| head.ends_with('.'))
+}
+
+/// 下载通道：有站点 Referer 且是单文件直链才自己抓，其余交给 crate。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StreamLane {
+    Native(&'static str),
+    Crate,
+}
+
+fn stream_lane(referer: Option<&'static str>, direct: bool) -> StreamLane {
+    match referer {
+        Some(referer) if direct => StreamLane::Native(referer),
+        _ => StreamLane::Crate,
     }
-    if is_douyin_host(host) {
-        return Some(DOUYIN_REFERER);
-    }
-    None
 }
 
 /// 单文件直链才自己抓：m3u8 / mpd 这类清单要按分片下载，仍交给 crate。
 fn is_direct_media(format: &yt_dlp::model::format::Format) -> bool {
-    if format.download_info.manifest_url.is_some() {
-        return false;
-    }
-    let Some(url) = format.download_info.url.as_deref() else {
+    format.download_info.manifest_url.is_none()
+        && is_direct_url(format.download_info.url.as_deref())
+}
+
+fn is_direct_url(url: Option<&str>) -> bool {
+    let Some(url) = url else {
         return false;
     };
     let path = url.split('?').next().unwrap_or(url);
@@ -1255,19 +1300,21 @@ async fn download_stream(
     // 格式号与主机是排障的两把钥匙：失败时先看落在源站还是边缘节点、选中的是哪条流。
     let kind = stream_kind(format);
     let host = host_of(&url);
-    let referer = target.referer.filter(|_| is_direct_media(format));
-    let lane = match referer {
-        Some(_) => "自带下载器 (附 Referer)",
-        None => "crate 下载器",
+    let lane = stream_lane(target.referer, is_direct_media(format));
+    let lane_label = match lane {
+        StreamLane::Native(_) => "自带下载器 (附 Referer)",
+        StreamLane::Crate => "crate 下载器",
     };
     crate::logger::info(format!(
-        "下载{kind}：格式 {} · 主机 {host} · {lane}",
+        "下载{kind}：格式 {} · 主机 {host} · {lane_label}",
         format.format_id
     ));
 
-    match referer {
-        Some(referer) => download_stream_http(target, format, &url, referer, path).await,
-        None => download_stream_crate(target, format, &url, path).await,
+    match lane {
+        StreamLane::Native(referer) => {
+            download_stream_http(target, format, &url, referer, path).await
+        }
+        StreamLane::Crate => download_stream_crate(target, format, &url, path).await,
     }
 }
 
@@ -2030,10 +2077,8 @@ fn is_douyin_url(url: &str) -> bool {
 }
 
 fn is_douyin_host(host: &str) -> bool {
-    host == "douyin.com"
-        || host.ends_with(".douyin.com")
-        || host == "iesdouyin.com"
-        || host.ends_with(".iesdouyin.com")
+    let host = host.to_ascii_lowercase();
+    host_matches(&host, "douyin.com") || host_matches(&host, "iesdouyin.com")
 }
 
 /// 分享页把数据放在 `window._ROUTER_DATA = {...}` 里；从标记后截出配对的花括号。
@@ -2784,10 +2829,11 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 mod tests {
     use super::{
         DownloadAction, DownloadQuality, FetchFailure, HttpDownloadError, HttpStream, JobControl,
-        JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamProgress, clean_title,
-        cleanup_partial_download, cookie_header_from_text, douyin_id_from_url, douyin_video,
-        host_of, js_runtime_args, load_records, parse_content_range, parse_douyin_router_data,
-        parse_retry_after, prefer_douyin_hd, sanitize_urls, save_records, stream_referer,
+        JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamLane, StreamProgress,
+        clean_title, cleanup_partial_download, cookie_header_from_text, douyin_id_from_url,
+        douyin_video, host_of, is_direct_url, js_runtime_args, load_records, parse_content_range,
+        parse_douyin_router_data, parse_retry_after, prefer_douyin_hd, sanitize_urls, save_records,
+        stream_lane, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -2871,9 +2917,36 @@ mod tests {
         );
         assert_eq!(stream_referer("https://bilibili.com/video/BV1x"), bilibili);
         assert_eq!(stream_referer("https://b23.tv/abc"), bilibili);
+        // 域名大小写不敏感。
+        assert_eq!(
+            stream_referer("https://WWW.BILIBILI.COM/video/BV1"),
+            bilibili
+        );
         assert_eq!(stream_referer("https://www.youtube.com/watch?v=x"), None);
-        // 只认域名后缀，别把 bilibili.com.evil.example 这类伪域名放进来。
+        // 只认域名后缀，别把伪域名与只是包含站名的域名放进来。
         assert_eq!(stream_referer("https://bilibili.com.evil.example/v"), None);
+        assert_eq!(stream_referer("https://evilbilibili.com/v"), None);
+        assert_eq!(stream_referer("https://notbilibili.com/v"), None);
+        assert_eq!(stream_referer("https://b23.tv.evil.example/v"), None);
+    }
+
+    #[test]
+    fn the_lane_table_keeps_direct_streams_on_the_native_downloader() {
+        let bilibili = stream_referer("https://www.bilibili.com/video/BV1x");
+        assert_eq!(
+            stream_lane(bilibili, true),
+            StreamLane::Native("https://www.bilibili.com/")
+        );
+        // m3u8 / mpd 这类清单即使站点命中 Referer 规则，也交给 crate。
+        assert_eq!(stream_lane(bilibili, false), StreamLane::Crate);
+        // 没有站点规则的直链仍走 crate。
+        assert_eq!(stream_lane(None, true), StreamLane::Crate);
+
+        assert!(!is_direct_url(Some("https://cdn.example/x.m3u8?e=1")));
+        assert!(!is_direct_url(Some("https://cdn.example/x.mpd")));
+        assert!(is_direct_url(Some("https://cdn.example/x.m4s?e=1")));
+        assert!(is_direct_url(Some("https://cdn.example/x.mp4")));
+        assert!(!is_direct_url(None));
     }
 
     #[test]

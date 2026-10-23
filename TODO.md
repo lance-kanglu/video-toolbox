@@ -110,7 +110,7 @@
   - 做法：`.part` + `Range` (同任务内重试优先)、`HTTPS_PROXY` / `ALL_PROXY`、指数退避 + 429 的 `Retry-After`；日志只留 host、格式号与状态码。
   - 验收：服务端支持 Range 时中断续传不从头开始；代理环境变量生效；日志 grep 不到 `upsig=` / `e=` 等签名参数。
 
-- [ ] **P1-7 站点分派规则表格化并测试**
+- [x] **P1-7 站点分派规则表格化并测试**
   - 现状：[stream_referer](src/download.rs#L981) 返回 `Option<&'static str>`，按 host 后缀判断，规则散在注释里。
   - 做法：明确表格：B 站 -> 自研 + Referer；抖音 -> 自研 + Referer；m3u8 / mpd -> crate；其它 -> crate。补 host 边界单测。
   - 验收：`evilbilibili.com` 不命中；新增站点只改表。
