@@ -311,7 +311,6 @@ pub(crate) struct ConvertPageState {
     pub(crate) output_kept: String,
     pub(crate) source_mode: bool,
     pub(crate) to_source: Entity<ChoiceCheckbox>,
-    pub(crate) to_source_disabled: Entity<ChoiceCheckbox>,
     pub(crate) browse: ButtonPair,
     pub(crate) open: Entity<GradientButton>,
     pub(crate) pick: Entity<GradientButton>,
@@ -389,12 +388,6 @@ impl ConvertPageState {
                     })
             })
         };
-        let to_source_disabled = cx.new(|cx| {
-            ChoiceCheckbox::new(cx)
-                .label("输出到源目录")
-                .text_nudge(checkbox_nudge)
-                .disabled(true)
-        });
         let browse = ButtonPair::new(cx, {
             let view = view.clone();
             move || {
@@ -484,7 +477,6 @@ impl ConvertPageState {
             output_kept: String::new(),
             source_mode: false,
             to_source,
-            to_source_disabled,
             browse,
             open,
             pick,
@@ -622,11 +614,7 @@ fn convert_output_section(state: &ConvertPageState, palette: Palette) -> AnyElem
     // 点过「暂停」后按钮立即禁用，不等当前文件跑完。
     let pause = state.pause.show(running && !state.session.pausing());
     let abort = state.abort.show(running);
-    let to_source = if running {
-        state.to_source_disabled.clone()
-    } else {
-        state.to_source.clone()
-    };
+    let to_source = state.to_source.clone();
     section("输出选项", "仅支持输出到文件夹", palette)
         .child(
             div().mt(px(BLOCK_GAP_FIRST)).child(field_column(
@@ -992,12 +980,9 @@ impl AppView {
             return;
         }
         self.convert.source_mode = checked;
-        // 勾选状态与输入框、按钮同源：即使以后有代码路径直接改这个字段，两个勾选框也跟着。
+        // 勾选状态与输入框、按钮同源：即使以后有代码路径直接改这个字段，勾选框也跟着。
         self.convert
             .to_source
-            .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
-        self.convert
-            .to_source_disabled
             .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
         if checked {
             // 先记住勾选前的路径，取消勾选时原样恢复。
@@ -1286,8 +1271,9 @@ impl AppView {
             .update(cx, |field, cx| field.set_disabled(true, cx));
         let checked = self.convert.source_mode;
         self.convert
-            .to_source_disabled
+            .to_source
             .update(cx, |checkbox, cx| checkbox.set_checked(checked, cx));
+        self.set_convert_source_checkbox_enabled(false, cx);
         self.set_subtitle_selects_disabled(true, cx);
         self.convert.echo = SharedString::default();
         self.convert.echo_revision = 0;
@@ -1338,6 +1324,7 @@ impl AppView {
             .output
             .update(cx, |field, cx| field.set_disabled(output_disabled, cx));
         self.set_subtitle_selects_disabled(false, cx);
+        self.set_convert_source_checkbox_enabled(true, cx);
         self.set_status("转换轮询中断，已释放界面；后台会在下一个检查点收尾", cx);
         cx.notify();
     }
@@ -1392,6 +1379,7 @@ impl AppView {
                 .output
                 .update(cx, |field, cx| field.set_disabled(output_disabled, cx));
             self.set_subtitle_selects_disabled(false, cx);
+            self.set_convert_source_checkbox_enabled(true, cx);
             let (done, failed, cancelled, skipped, pending) = self.convert_counts(cx);
             let message = if paused {
                 format!(
@@ -1467,6 +1455,13 @@ impl AppView {
     }
 
     /// 转换期间禁用每行的字幕下拉菜单；重建控件时保留原来的选中项。
+    /// 「输出到源目录」勾选框在批次运行期间禁用；组件库 v0.2.3 起可原地切换。
+    fn set_convert_source_checkbox_enabled(&self, enabled: bool, cx: &mut Context<Self>) {
+        self.convert.to_source.update(cx, |checkbox, cx| {
+            checkbox.set_disabled(!enabled, cx);
+        });
+    }
+
     fn set_subtitle_selects_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         let rows = self.convert.table.read(cx).delegate().rows().to_vec();
         let selects: Vec<Entity<GradientSelect>> = rows

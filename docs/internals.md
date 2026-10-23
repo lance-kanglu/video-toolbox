@@ -117,7 +117,8 @@
 ## 页面共用件
 
 - 组件库的 `GradientButton` 禁用态只在构造时决定，页面用 `pages::ButtonPair` 管理
-  「可用 / 禁用」孪生实体；`ChoiceCheckbox` 同样没有运行时禁用，仍保留孪生。
+  「可用 / 禁用」孪生实体；`ChoiceCheckbox` / `ChoiceSwitch` / `ChoiceRadioGroup`
+  自组件库 v0.2.3 起提供运行时 `set_disabled`，转换页的「输出到源目录」直接原地切换。
 - 表格撤销栈是泛型 `pages::UndoStack<D, C>`，信息表与下载表共用，载荷各自留泛型参数。
 - 下载与转换的「快照 - 等待」轮询由 `pages::spawn_progress_loop` 统一驱动，退出后的
   兜底回调也一并收口。
