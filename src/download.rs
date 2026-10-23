@@ -189,7 +189,10 @@ impl DownloadRecord {
 
     /// 四个文件里存在任意一个，才算一次有效的下载。
     pub fn has_files(&self) -> bool {
-        self.video.is_some() || self.audio.is_some() || self.summary.is_some()
+        self.video.is_some()
+            || self.audio.is_some()
+            || self.transcript.is_some()
+            || self.summary.is_some()
     }
 }
 
@@ -2724,6 +2727,14 @@ mod tests {
         assert!(!folder.exists(), "空目录应当删掉");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_with_only_a_transcript_still_counts_as_downloaded() {
+        let mut record = super::DownloadRecord::new("https://example.com/v");
+        assert!(!record.has_files(), "空记录不算有效下载");
+        record.transcript = Some(std::path::PathBuf::from("C:/videos/transcript.txt"));
+        assert!(record.has_files(), "只剩转写文件时记录仍应保留");
     }
 
     #[test]

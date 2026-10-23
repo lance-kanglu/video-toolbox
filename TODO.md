@@ -47,7 +47,7 @@
   - 做法：编辑期间只更新文本，防抖 300ms 或失焦后再解析并写配置；检测放到后台。
   - 验收：长 PATH 下连续输入 20 个字符不卡顿；状态栏只在解析完成后更新一次。
 
-- [ ] **P0-6 has_files 补上 transcript**
+- [x] **P0-6 has_files 补上 transcript**
   - 现状：[has_files](src/download.rs#L191) 只看 video / audio / summary；只剩转写文件的记录会被判「没落文件」而不保存。
   - 做法：加入 `transcript`，并补一条「只有 transcript」的单测。
   - 验收：删掉音视频后重跑转写，记录仍保留。
