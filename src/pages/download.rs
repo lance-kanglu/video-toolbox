@@ -6,7 +6,7 @@
 use crate::app::{AppView, field_input, field_text};
 use crate::download::{
     self, DownloadAction, DownloadQuality, DownloadRecord, JobControl, JobOutcome, JobRequest,
-    JobState, JobTask, Phase,
+    JobState, JobTask, Phase, PollAction,
 };
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
@@ -276,8 +276,8 @@ impl TableDelegate for DownloadsTable {
 impl AppView {
     pub(crate) fn download_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        // 任务收尾期间 (`download_job` 还在) 也不让改选项，避免看起来像能起新任务。
-        let busy = self.download_job.is_some();
+        // 任务收尾期间 (`download_session` 还占着) 也不让改选项，避免看起来像能起新任务。
+        let busy = self.download_session.active().is_some();
         // 顶栏的折叠开关收起左侧导航时，右栏按整宽分配等分控件。
         let collapsed = self.nav_collapsed(cx);
         // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
@@ -314,10 +314,10 @@ impl AppView {
 
     /// 第一节：链接、cookies、执行操作、按钮与进度条。
     fn form_section(&self, palette: Palette, column_width: Pixels) -> AnyElement {
-        // 任务收尾期间 (`download_job` 还在) 也不能再起一个：终止后旧线程可能仍在
+        // 任务收尾期间 (`download_session` 还占着) 也不能再起一个：终止后旧线程可能仍在
         // 转写，两个任务会共用同一个 Whisper 服务。进度条只表达「正在跑」，
         // 收尾期间先收掉。
-        let start = if self.download_job.is_some() {
+        let start = if self.download_session.active().is_some() {
             self.download_start_disabled.clone()
         } else {
             self.download_start.clone()
@@ -512,10 +512,10 @@ impl AppView {
     /// 终止之后旧线程可能还在收尾 (转写或总结不可中断)，必须等它把结果交回来，
     /// 否则新任务会和它抢同一个 Whisper 服务，旧任务的记录也会丢。
     fn idle_for_new_job(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.download_job.is_none() {
+        if self.download_session.active().is_none() {
             return true;
         }
-        let message = if self.download_cancelled {
+        let message = if self.download_session.cancel_requested() {
             "正在终止上一个任务，请等它收尾后再开始"
         } else {
             "已有任务在进行中，请等待完成或点「终止」"
@@ -636,11 +636,8 @@ impl AppView {
         let control = Arc::new(JobControl::new());
 
         // 任务号自增：旧任务即使还在收尾，它的轮询也会因为对不上号而退出。
-        self.download_job_counter += 1;
-        let job_id = self.download_job_counter;
-        self.download_job = Some(job_id);
+        let job_id = self.download_session.start();
         self.download_control = Some(control.clone());
-        self.download_cancelled = false;
         self.download_progress_visible = true;
         self.download_phase = Phase::Preparing;
         self.download_task = label;
@@ -689,21 +686,21 @@ impl AppView {
         result: Option<JobOutcome>,
         cx: &mut Context<Self>,
     ) -> bool {
-        // 已被新任务取代：这一轮之后不再更新界面。
-        if self.download_job != Some(job_id) {
-            return false;
-        }
-
-        // 点了「终止」：阶段与进度都不再采纳，但必须继续轮询到 result 出现。
-        // 后台线程可能还在转写 / 总结，提前退出轮询会把它的部分记录一起丢掉。
-        if self.download_cancelled {
-            if let Some(outcome) = result {
-                self.absorb_outcome(outcome, cx);
+        match self.download_session.poll(job_id, result) {
+            // 已被新任务取代：这一轮之后不再更新界面。
+            PollAction::Ignore => return false,
+            // 点了「终止」：阶段与进度都不再采纳，但必须继续轮询到 result 出现。
+            // 后台线程可能还在转写 / 总结，提前退出轮询会把它的部分记录一起丢掉。
+            PollAction::WaitForResult => return true,
+            PollAction::Finish { outcome, cancelled } => {
+                self.absorb_outcome(*outcome, cx);
                 self.finish_job(cx);
-                self.set_status("已终止当前任务", cx);
+                if cancelled {
+                    self.set_status("已终止当前任务", cx);
+                }
                 return false;
             }
-            return true;
+            PollAction::Continue => {}
         }
 
         self.download_phase = phase;
@@ -718,11 +715,6 @@ impl AppView {
             }
         }
 
-        if let Some(outcome) = result {
-            self.absorb_outcome(outcome, cx);
-            self.finish_job(cx);
-            return false;
-        }
         true
     }
 
@@ -752,9 +744,8 @@ impl AppView {
 
     /// 收尾：进度条消失、任务号清空。
     fn finish_job(&mut self, cx: &mut Context<Self>) {
-        self.download_job = None;
+        self.download_session.finish();
         self.download_control = None;
-        self.download_cancelled = false;
         self.download_progress_visible = false;
         self.download_phase = Phase::Idle;
         self.download_progress.update(cx, |bar, cx| {
@@ -766,21 +757,20 @@ impl AppView {
 
     /// 终止当前任务：进度条立即消失，后台线程在下一个检查点收尾。
     ///
-    /// 这里不清 `download_job`：轮询还要靠它把任务收尾，等 result 到了
+    /// 这里不清会话：轮询还要靠它把任务收尾，等 result 到了
     /// `apply_job_progress` 才会调 `finish_job`。
     pub(crate) fn terminate_download(&mut self, cx: &mut Context<Self>) {
-        if self.download_job.is_none() {
+        if self.download_session.active().is_none() {
             self.set_status("当前没有正在进行的任务", cx);
             return;
         }
-        if self.download_cancelled {
+        if !self.download_session.request_cancel() {
             self.set_status("正在终止当前任务，请稍候", cx);
             return;
         }
         if let Some(control) = &self.download_control {
             control.cancel();
         }
-        self.download_cancelled = true;
         self.download_progress_visible = false;
         self.download_phase = Phase::Idle;
         self.download_detail = SharedString::default();

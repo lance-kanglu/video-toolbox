@@ -6,7 +6,7 @@
 
 use crate::app::{AppView, display_name, field_input, field_text};
 use crate::convert::{
-    self, BatchState, ConvertJob, ConvertParams, ConvertStatus, RowState, SubtitleTrack,
+    self, BatchPoll, BatchState, ConvertJob, ConvertParams, ConvertStatus, RowState, SubtitleTrack,
 };
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
@@ -223,7 +223,7 @@ impl TableDelegate for ConvertTable {
         let running = self
             .view
             .upgrade()
-            .map(|view| view.read(cx).convert_running)
+            .map(|view| view.read(cx).convert_session.running())
             .unwrap_or(false);
         menu.item(PopupMenuItem::new("打开目录").on_click(move |_, _, cx| {
             cx.reveal_path(&path);
@@ -290,7 +290,7 @@ impl AppView {
         let collapsed = self.nav_collapsed(cx);
         // 四个下拉菜单各自持有状态，宽度与禁用态在渲染前同步到组件上。
         let column_width = equal_column_width(window, !collapsed, 3, 12.);
-        let running = self.convert_running;
+        let running = self.convert_session.running();
         for select in [
             &self.convert_preset_select,
             &self.convert_speed_select,
@@ -328,7 +328,7 @@ impl AppView {
 
     /// 第一节：拖放区与输入表格。
     fn convert_input_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let desc = if self.convert_running {
+        let desc = if self.convert_session.running() {
             "正在转换，暂时无法添加新视频，右击仍可执行一些操作"
         } else if self.convert_pending > 0 {
             "正在分析视频，全部完成后才能开始转换，右击仍可执行一些操作"
@@ -351,7 +351,7 @@ impl AppView {
                     .mt(px(BLOCK_GAP))
                     // 转换期间干脆不接 drop，让系统的「不可放置」光标也体现出来；
                     // handle_convert_drop 里还有一道运行状态兜底。
-                    .when(!self.convert_running, |this| {
+                    .when(!self.convert_session.running(), |this| {
                         this.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                             this.handle_convert_drop(paths, window, cx);
                         }))
@@ -406,7 +406,7 @@ impl AppView {
 
     /// 第三节：输出目录、开始 / 暂停 / 中止。
     fn convert_output_section(&self, palette: Palette) -> AnyElement {
-        let running = self.convert_running;
+        let running = self.convert_session.running();
         let browse = if self.convert_source_mode || running {
             self.convert_browse_disabled.clone()
         } else {
@@ -420,7 +420,7 @@ impl AppView {
             self.convert_start.clone()
         };
         // 点过「暂停」后按钮立即禁用，不等当前文件跑完。
-        let pause = if running && !self.convert_pausing {
+        let pause = if running && !self.convert_session.pausing() {
             self.convert_pause.clone()
         } else {
             self.convert_pause_disabled.clone()
@@ -479,7 +479,7 @@ impl AppView {
     fn convert_echo_section(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let empty = self.convert_echo.is_empty();
-        let running = self.convert_running;
+        let running = self.convert_session.running();
         let weak = cx.entity().downgrade();
         section("命令回显", "实时显示外部程序运行情况", palette)
             .child(
@@ -535,7 +535,7 @@ impl AppView {
 
     /// 「重置回显」：把回显内容恢复成初始的空态；转换进行中不允许。
     pub(crate) fn reset_convert_echo(&mut self, cx: &mut Context<Self>) {
-        if self.convert_running {
+        if self.convert_session.running() {
             return;
         }
         self.convert_echo = SharedString::default();
@@ -545,7 +545,7 @@ impl AppView {
 
     /// 「选择文件」：文件对话框与拖放走同一条探测链路。
     pub(crate) fn pick_convert_files(&mut self, cx: &mut Context<Self>) {
-        if self.convert_running {
+        if self.convert_session.running() {
             self.set_status("正在转换，暂时无法添加新视频", cx);
             return;
         }
@@ -584,7 +584,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.convert_running {
+        if self.convert_session.running() {
             self.set_status("正在转换，暂时无法添加新视频", cx);
             return;
         }
@@ -659,7 +659,7 @@ impl AppView {
         // 正常路径下开始按钮会在 pending 归零前保持禁用；这里再兜一道：
         // 万一探测结果还是在批次运行中回来，行照常加入，但字幕下拉菜单先禁用，
         // 等下一批开始前统一下发启用态。
-        let select = new_subtitle_select(cx, &subtitles, Some(0), self.convert_running);
+        let select = new_subtitle_select(cx, &subtitles, Some(0), self.convert_session.running());
         let progress = cx.new(|_| ThemeProgress::new());
 
         self.convert_table.update(cx, |table, cx| {
@@ -695,7 +695,7 @@ impl AppView {
         }
 
         // 勾着「输出到源目录」时，输入框要跟着第一条视频的目录走；转换期间不动它。
-        if self.convert_source_mode && !self.convert_running {
+        if self.convert_source_mode && !self.convert_session.running() {
             self.sync_convert_source_path(window, cx);
             cx.notify();
         }
@@ -703,7 +703,7 @@ impl AppView {
 
     /// 移除一行；转换进行中不允许移除，避免后台任务写一个已经消失的行。
     pub(crate) fn remove_convert_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
-        if self.convert_running {
+        if self.convert_session.running() {
             self.set_status("转换进行中，暂不能移除文件", cx);
             return;
         }
@@ -734,7 +734,7 @@ impl AppView {
     /// 一次 `update_in` 里 (回调没有可用的 `Window` 引用)。
     pub(crate) fn set_convert_preset(&mut self, index: usize, cx: &mut Context<Self>) {
         // 转换期间预设控件是禁用的，状态不应再被改动；这里兜底防一次意外重置。
-        if self.convert_running || index == self.convert_preset {
+        if self.convert_session.running() || index == self.convert_preset {
             return;
         }
         let Some(spec) = convert::PRESETS.get(index) else {
@@ -872,7 +872,7 @@ impl AppView {
 
     /// 按界面参数启动一批转换。
     pub(crate) fn start_convert(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.convert_running {
+        if self.convert_session.running() {
             self.set_status("已有转换任务在进行中，请等待完成或点「中止」", cx);
             return;
         }
@@ -1055,13 +1055,9 @@ impl AppView {
         let state = Arc::new(Mutex::new(BatchState::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
-        self.convert_job_counter += 1;
-        let job_id = self.convert_job_counter;
-        self.convert_active_job = Some(job_id);
+        let job_id = self.convert_session.start();
         self.convert_cancel = Some(cancel.clone());
         self.convert_pause_signal = Some(pause.clone());
-        self.convert_running = true;
-        self.convert_pausing = false;
         self.set_convert_preset_enabled(false, cx);
         self.convert_output
             .update(cx, |field, cx| field.set_disabled(true, cx));
@@ -1114,7 +1110,8 @@ impl AppView {
         echo_revision: u64,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.convert_active_job != Some(job_id) {
+        let action = self.convert_session.poll(job_id, finished);
+        if matches!(&action, BatchPoll::Ignore) {
             return false;
         }
 
@@ -1143,12 +1140,11 @@ impl AppView {
             self.convert_table.update(cx, |_, cx| cx.notify());
         }
 
-        if finished {
-            self.convert_running = false;
-            self.convert_pausing = false;
+        if let BatchPoll::Finish { cancelled: aborted } = &action {
+            let aborted = *aborted;
+            self.convert_session.finish();
             self.convert_cancel = None;
             self.convert_pause_signal = None;
-            self.convert_active_job = None;
             self.set_convert_preset_enabled(true, cx);
             let output_disabled = self.convert_source_mode;
             self.convert_output
@@ -1157,7 +1153,7 @@ impl AppView {
             let (done, failed, cancelled, pending) = self.convert_counts(cx);
             let message = if paused {
                 format!("转换已暂停：完成 {done} 个，失败 {failed} 个，剩余 {pending} 个等待继续")
-            } else if cancelled > 0 {
+            } else if aborted || cancelled > 0 {
                 format!("转换已中止：完成 {done} 个，失败 {failed} 个，中止 {cancelled} 个")
             } else {
                 format!("转换完成：成功 {done} 个，失败 {failed} 个")
@@ -1191,14 +1187,13 @@ impl AppView {
 
     /// 暂停：当前文件继续跑完，后台线程在下一个文件边界处停下。
     pub(crate) fn pause_convert(&mut self, cx: &mut Context<Self>) {
-        if !self.convert_running {
+        if !self.convert_session.running() {
             self.set_status("当前没有正在进行的转换", cx);
             return;
         }
-        if self.convert_pausing {
+        if !self.convert_session.request_pause() {
             return;
         }
-        self.convert_pausing = true;
         if let Some(pause) = &self.convert_pause_signal {
             pause.store(true, Ordering::SeqCst);
         }
@@ -1234,8 +1229,11 @@ impl AppView {
 
     /// 中止当前批次：后台线程在下一次检查点杀掉子进程。
     pub(crate) fn abort_convert(&mut self, cx: &mut Context<Self>) {
-        if !self.convert_running {
+        if !self.convert_session.running() {
             self.set_status("当前没有正在进行的转换", cx);
+            return;
+        }
+        if !self.convert_session.request_abort() {
             return;
         }
         if let Some(cancel) = &self.convert_cancel {

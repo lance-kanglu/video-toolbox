@@ -307,7 +307,7 @@ impl AppView {
         self.config.convert_dir = stored;
         let new_default = self.config.convert_dir().display().to_string();
         let current = field_text(&self.convert_output, cx).trim().to_string();
-        let follow = !self.convert_running
+        let follow = !self.convert_session.running()
             && !self.convert_source_mode
             && (current.is_empty() || current == previous_default);
         if follow {
@@ -347,7 +347,7 @@ impl AppView {
                     this.config.convert_dir = Some(text.clone());
                     let input = field_input(&this.convert_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    if !this.convert_running && !this.convert_source_mode {
+                    if !this.convert_session.running() && !this.convert_source_mode {
                         let current = field_text(&this.convert_output, cx).trim().to_string();
                         if current.is_empty() || current == previous_default {
                             let output = field_input(&this.convert_output, cx);

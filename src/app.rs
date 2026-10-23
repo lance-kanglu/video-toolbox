@@ -4,8 +4,8 @@
 //! 表格的右键菜单拿不到外壳，所以委托里存一份 `WeakEntity<AppView>` 把动作送回来。
 
 use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
-use crate::convert;
-use crate::download::{self, DownloadAction, DownloadQuality, JobControl, Phase};
+use crate::convert::{self, ConvertSession};
+use crate::download::{self, DownloadAction, DownloadQuality, JobControl, JobSession, Phase};
 use crate::icon_toggle::{IconToggle, startup_pinned};
 use crate::pages::SectionScroll;
 use crate::pages::convert::ConvertTable;
@@ -568,12 +568,9 @@ pub(crate) struct AppView {
     /// 主题色进度条只在任务运行期间挂在页面上。
     pub(crate) download_progress: Entity<ThemeProgress>,
     pub(crate) download_progress_visible: bool,
-    /// 当前轮询的任务号；启动新任务时自增，旧任务的迟到结果会被丢掉。
-    pub(crate) download_job: Option<u64>,
-    pub(crate) download_job_counter: u64,
+    /// 当前下载会话：任务号、终止标记与「结果只收一次」都由它管。
+    pub(crate) download_session: JobSession,
     pub(crate) download_control: Option<Arc<JobControl>>,
-    /// 用户点了「终止」：忽略随后到达的阶段与进度，只保留可能的部分记录。
-    pub(crate) download_cancelled: bool,
     /// 当前任务的短名：下载 / 转写 / 总结，用来拼状态栏文案。
     pub(crate) download_task: &'static str,
     /// 当前阶段的说明文字，只用于状态栏，进度条本身不带标签。
@@ -626,11 +623,8 @@ pub(crate) struct AppView {
     pub(crate) convert_row_revision: u64,
     /// 正在探测字幕的视频数。
     pub(crate) convert_pending: usize,
-    pub(crate) convert_running: bool,
-    /// 暂停已点击：按钮立即禁用，等当前文件跑完再真正停下。
-    pub(crate) convert_pausing: bool,
-    pub(crate) convert_job_counter: u64,
-    pub(crate) convert_active_job: Option<u64>,
+    /// 当前转换会话：任务号、暂停 / 中止标记与「结束只收一次」都由它管。
+    pub(crate) convert_session: ConvertSession,
     pub(crate) convert_cancel: Option<Arc<AtomicBool>>,
     /// 用户点了「暂停」：后台线程在下一个文件边界处停下。
     pub(crate) convert_pause_signal: Option<Arc<AtomicBool>>,
@@ -1335,10 +1329,8 @@ impl AppView {
             download_phase: Phase::Idle,
             download_progress,
             download_progress_visible: false,
-            download_job: None,
-            download_job_counter: 0,
+            download_session: JobSession::default(),
             download_control: None,
-            download_cancelled: false,
             download_task: "",
             download_detail: SharedString::default(),
             download_summary: SharedString::default(),
@@ -1373,10 +1365,7 @@ impl AppView {
             convert_echo_revision: 0,
             convert_row_revision: 0,
             convert_pending: 0,
-            convert_running: false,
-            convert_pausing: false,
-            convert_job_counter: 0,
-            convert_active_job: None,
+            convert_session: ConvertSession::default(),
             convert_cancel: None,
             convert_pause_signal: None,
             whisper_model_select,

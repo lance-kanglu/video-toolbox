@@ -309,6 +309,86 @@ impl From<String> for RunError {
     }
 }
 
+/// 界面侧的一次下载会话：谁在跑、用户是否点了终止、结果只收一次。
+///
+/// 纯状态机，不碰 GPUI 控件；页面只把 [`JobSession::poll`] 的返回值映射成画面。
+#[derive(Default)]
+pub struct JobSession {
+    next_id: u64,
+    active: Option<u64>,
+    cancel_requested: bool,
+}
+
+/// 一次轮询快照该怎样处理。
+pub enum PollAction {
+    /// 旧任务的迟到快照，直接丢弃。
+    Ignore,
+    /// 用户点了终止，后台还在收尾；继续轮询等结果。
+    WaitForResult,
+    /// 任务仍在进行。
+    Continue,
+    /// 收到结果，会话已结束；`cancelled` 表示用户点过终止。
+    Finish {
+        outcome: Box<JobOutcome>,
+        cancelled: bool,
+    },
+}
+
+impl JobSession {
+    /// 开始一次新任务：分配新编号并清掉上一次的终止标记。
+    pub fn start(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.active = Some(self.next_id);
+        self.cancel_requested = false;
+        self.next_id
+    }
+
+    pub fn active(&self) -> Option<u64> {
+        self.active
+    }
+
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel_requested
+    }
+
+    /// 点「终止」：已经在终止中或没有任务时返回 `false`。
+    pub fn request_cancel(&mut self) -> bool {
+        if self.active.is_none() || self.cancel_requested {
+            return false;
+        }
+        self.cancel_requested = true;
+        true
+    }
+
+    /// 收一次轮询结果；旧编号与结束后的重复轮询都返回 [`PollAction::Ignore`]。
+    pub fn poll(&mut self, id: u64, result: Option<JobOutcome>) -> PollAction {
+        if self.active != Some(id) {
+            return PollAction::Ignore;
+        }
+        if self.cancel_requested && result.is_none() {
+            return PollAction::WaitForResult;
+        }
+        match result {
+            Some(outcome) => {
+                let cancelled = self.cancel_requested;
+                self.active = None;
+                self.cancel_requested = false;
+                PollAction::Finish {
+                    outcome: Box::new(outcome),
+                    cancelled,
+                }
+            }
+            None => PollAction::Continue,
+        }
+    }
+
+    /// 收尾兜底：任务号与终止标记一起清掉；重复调用无副作用。
+    pub fn finish(&mut self) {
+        self.active = None;
+        self.cancel_requested = false;
+    }
+}
+
 /// 起一个后台线程跑完整任务；返回后由界面轮询 [`JobState`]。
 pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<JobControl>) {
     let label = describe_task(&request.task);
@@ -2478,13 +2558,82 @@ pub fn save_records(path: &Path, records: &[DownloadRecord]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadAction, DownloadQuality, FetchJob, FetchOutcome, JobControl, JobState,
-        StreamProgress, clean_title, cleanup_partial_download, cookie_header_from_text,
-        douyin_id_from_url, douyin_video, host_of, js_runtime_args, load_records,
-        parse_douyin_router_data, prefer_douyin_hd, save_records, stream_referer,
+        DownloadAction, DownloadQuality, FetchJob, FetchOutcome, JobControl, JobOutcome,
+        JobSession, JobState, PollAction, StreamProgress, clean_title, cleanup_partial_download,
+        cookie_header_from_text, douyin_id_from_url, douyin_video, host_of, js_runtime_args,
+        load_records, parse_douyin_router_data, prefer_douyin_hd, save_records, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
+
+    fn empty_outcome() -> JobOutcome {
+        JobOutcome {
+            record: None,
+            summary: None,
+            error: None,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn a_stale_job_id_is_ignored() {
+        let mut session = JobSession::default();
+        let first = session.start();
+        let second = session.start();
+        assert_ne!(first, second, "每次开始都该分配新编号");
+
+        assert!(matches!(
+            session.poll(first, Some(empty_outcome())),
+            PollAction::Ignore
+        ));
+        assert_eq!(session.active(), Some(second));
+        assert!(matches!(session.poll(second, None), PollAction::Continue));
+    }
+
+    #[test]
+    fn cancel_waits_for_the_result_and_finishes_once() {
+        let mut session = JobSession::default();
+        let id = session.start();
+        assert!(session.request_cancel());
+        assert!(!session.request_cancel(), "已经在终止中，不再重复置位");
+        assert!(matches!(session.poll(id, None), PollAction::WaitForResult));
+
+        match session.poll(id, Some(empty_outcome())) {
+            PollAction::Finish { cancelled, .. } => assert!(cancelled),
+            _ => panic!("收到结果后应当结束"),
+        }
+        assert_eq!(session.active(), None);
+        assert!(!session.cancel_requested());
+        assert!(
+            matches!(session.poll(id, None), PollAction::Ignore),
+            "结束后的重复轮询不能再收一次"
+        );
+    }
+
+    #[test]
+    fn finishing_clears_the_session_for_the_next_job() {
+        let mut session = JobSession::default();
+        let first = session.start();
+        session.finish();
+        assert_eq!(session.active(), None);
+        session.finish();
+        assert_eq!(session.active(), None);
+
+        let second = session.start();
+        assert_ne!(first, second);
+        assert_eq!(session.active(), Some(second));
+    }
+
+    #[test]
+    fn cancellation_is_seen_at_every_phase_boundary() {
+        let control = JobControl::new();
+        assert!(super::check(&control).is_ok(), "未点终止时检查点应当放行");
+        control.cancel();
+        assert!(matches!(
+            super::check(&control),
+            Err(super::RunError::Cancelled)
+        ));
+    }
 
     #[test]
     fn bilibili_pages_get_a_referer_and_others_do_not() {

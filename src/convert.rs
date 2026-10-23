@@ -231,6 +231,91 @@ pub struct BatchState {
     pub finished: bool,
 }
 
+/// 界面侧的一批转换会话：任务号、暂停 / 中止标记、结束只收一次。
+///
+/// 纯状态机，不碰 GPUI 控件；页面只把 [`ConvertSession::poll`] 的返回值映射成画面。
+#[derive(Default)]
+pub struct ConvertSession {
+    next_id: u64,
+    active: Option<u64>,
+    pausing: bool,
+    cancelled: bool,
+}
+
+/// 一次转换轮询快照该怎样处理。
+pub enum BatchPoll {
+    /// 旧批次的迟到快照，直接丢弃。
+    Ignore,
+    /// 批次还在跑。
+    Continue,
+    /// 批次已结束；`cancelled` 表示用户点过中止。
+    Finish { cancelled: bool },
+}
+
+impl ConvertSession {
+    /// 开始新一批：分配新编号，暂停 / 中止标记归零。
+    pub fn start(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.active = Some(self.next_id);
+        self.pausing = false;
+        self.cancelled = false;
+        self.next_id
+    }
+
+    pub fn running(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn pausing(&self) -> bool {
+        self.pausing
+    }
+
+    #[cfg(test)]
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    /// 点「暂停」：没有任务、已在暂停中或已中止时返回 `false`。
+    pub fn request_pause(&mut self) -> bool {
+        if self.active.is_none() || self.pausing || self.cancelled {
+            return false;
+        }
+        self.pausing = true;
+        true
+    }
+
+    /// 点「中止」：没有任务或已经中止时返回 `false`。
+    pub fn request_abort(&mut self) -> bool {
+        if self.active.is_none() || self.cancelled {
+            return false;
+        }
+        self.cancelled = true;
+        true
+    }
+
+    /// 收一次轮询结果；旧编号与结束后的重复轮询都返回 [`BatchPoll::Ignore`]。
+    pub fn poll(&mut self, id: u64, finished: bool) -> BatchPoll {
+        if self.active != Some(id) {
+            return BatchPoll::Ignore;
+        }
+        if !finished {
+            return BatchPoll::Continue;
+        }
+        let cancelled = self.cancelled;
+        self.active = None;
+        self.pausing = false;
+        self.cancelled = false;
+        BatchPoll::Finish { cancelled }
+    }
+
+    /// 收尾兜底：任务号与暂停 / 中止标记一起清掉；重复调用无副作用。
+    pub fn finish(&mut self) {
+        self.active = None;
+        self.pausing = false;
+        self.cancelled = false;
+    }
+}
+
 /// 一个待转换的文件。
 pub struct ConvertJob {
     /// 与表格行共享的进度状态。
@@ -1060,9 +1145,9 @@ fn hide_console(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioMode, ConvertParams, ConvertStatus, RowState, SubtitleTrack, apply_progress,
-        build_args, format_duration, output_path, parse_progress_line, parse_source, preset,
-        subtitles_filter, unique_output_path,
+        AudioMode, BatchPoll, ConvertParams, ConvertSession, ConvertStatus, RowState,
+        SubtitleTrack, apply_progress, build_args, format_duration, output_path,
+        parse_progress_line, parse_source, preset, subtitles_filter, unique_output_path,
     };
     use serde_json::json;
     use std::collections::HashSet;
@@ -1081,6 +1166,54 @@ mod tests {
             audio_bitrate: "128k".to_string(),
             faststart: true,
         }
+    }
+
+    #[test]
+    fn pause_finishes_once_and_resume_starts_clean() {
+        let mut session = ConvertSession::default();
+        assert!(!session.request_pause(), "没有任务时暂停无效");
+
+        let id = session.start();
+        assert!(session.running());
+        assert!(session.request_pause());
+        assert!(!session.request_pause(), "已经在暂停中，不能重复置位");
+        assert!(matches!(session.poll(id, false), BatchPoll::Continue));
+
+        match session.poll(id, true) {
+            BatchPoll::Finish { cancelled } => assert!(!cancelled),
+            _ => panic!("批次结束后应当收尾"),
+        }
+        assert!(!session.running());
+        assert!(!session.pausing(), "结束后暂停状态要清掉");
+
+        // 继续 = 开一批新任务：编号递进，暂停 / 中止标记都是干净的。
+        let resumed = session.start();
+        assert_ne!(id, resumed);
+        assert!(!session.pausing());
+        assert!(!session.cancelled());
+    }
+
+    #[test]
+    fn abort_wins_over_pause_and_stale_batches_are_ignored() {
+        let mut session = ConvertSession::default();
+        let id = session.start();
+        assert!(session.request_pause());
+        assert!(session.request_abort());
+        assert!(session.cancelled());
+        match session.poll(id, true) {
+            BatchPoll::Finish { cancelled } => assert!(cancelled, "中止应当压过暂停"),
+            _ => panic!("批次结束后应当收尾"),
+        }
+        assert!(
+            matches!(session.poll(id, true), BatchPoll::Ignore),
+            "结束后的重复轮询不能再收一次"
+        );
+
+        // 新批次开始后，旧批次的快照必须丢弃。
+        let first = session.start();
+        let second = session.start();
+        assert!(matches!(session.poll(first, true), BatchPoll::Ignore));
+        assert!(matches!(session.poll(second, false), BatchPoll::Continue));
     }
 
     /// 用假 ffprobe (一个回固定 JSON 的 .cmd) 跑真实的进程调用与解析链路。
