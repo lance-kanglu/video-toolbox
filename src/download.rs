@@ -10,7 +10,7 @@
 use crate::ai;
 use crate::config::{AiConfig, WhisperConfig};
 use crate::net::{host_matches, host_of};
-use crate::session::SessionCore;
+use crate::session::{ProgressSignal, SessionCore};
 use crate::tools;
 use crate::whisper::WhisperService;
 use serde::{Deserialize, Serialize};
@@ -274,6 +274,8 @@ pub struct JobState {
     /// 当前阶段没有可信总量：进度条走不确定动画。
     pub indeterminate: bool,
     pub result: Option<JobOutcome>,
+    /// 有变化就 bump；UI 侧 await 这个信号，不再定时轮询。
+    pub signal: ProgressSignal,
 }
 
 /// 任务结束时的产出：记录、总结预览与错误各一份，互不排斥。
@@ -439,6 +441,7 @@ pub fn spawn_job(request: JobRequest, state: Arc<Mutex<JobState>>, control: Arc<
             }
             guard.indeterminate = false;
             guard.result = Some(result);
+            guard.signal.bump();
         }
     });
 }
@@ -2269,6 +2272,7 @@ fn set_phase(state: &Arc<Mutex<JobState>>, phase: Phase, progress: f32, detail: 
         guard.progress = progress;
         guard.detail = detail;
         guard.indeterminate = phase.is_indeterminate();
+        guard.signal.bump();
     }
 }
 
@@ -2284,6 +2288,7 @@ fn report_download_progress(state: &mut JobState, done: u64, total: u64) {
         }
         None => state.indeterminate = true,
     }
+    state.signal.bump();
 }
 
 /// 下载阶段内部的线性插值：2% ~ 70%；总量为 0 时返回 `None`，不假装确定。
@@ -2681,6 +2686,24 @@ mod tests {
         let second = session.start();
         assert_ne!(first, second);
         assert_eq!(session.active(), Some(second));
+    }
+
+    #[test]
+    fn a_failed_outcome_finishes_the_session_with_its_error() {
+        let mut session = JobSession::default();
+        let id = session.start();
+        let outcome = JobOutcome {
+            error: Some("测试失败".to_string()),
+            ..empty_outcome()
+        };
+        match session.poll(id, Some(outcome)) {
+            PollAction::Finish { outcome, cancelled } => {
+                assert!(!cancelled);
+                assert_eq!(outcome.error.as_deref(), Some("测试失败"));
+            }
+            _ => panic!("失败结果也应当结束会话"),
+        }
+        assert!(matches!(session.poll(id, None), PollAction::Ignore));
     }
 
     #[test]

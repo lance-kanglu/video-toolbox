@@ -78,3 +78,51 @@ mod tests {
         assert_ne!(id, 0);
     }
 }
+
+/// 进度信号：生产端 `bump` 一次，UI 侧的 `changed()` 只被唤醒一次。
+///
+/// 高频进度不逐条发消息，值仍放在共享快照里；watch 只负责「有变化」，
+/// 读的时候自然合并成最新一帧，空闲时不会像 100ms 定时器那样反复唤醒。
+#[derive(Clone, Default)]
+pub struct ProgressSignal {
+    sender: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl ProgressSignal {
+    pub fn bump(&self) {
+        self.sender
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub fn subscribe(&self) -> ProgressReceiver {
+        ProgressReceiver {
+            receiver: self.sender.subscribe(),
+        }
+    }
+}
+
+pub struct ProgressReceiver {
+    receiver: tokio::sync::watch::Receiver<u64>,
+}
+
+impl ProgressReceiver {
+    /// 等到下一次 `bump`；发送端消失时返回 `false`。
+    pub async fn changed(&mut self) -> bool {
+        self.receiver.changed().await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::ProgressSignal;
+
+    #[tokio::test]
+    async fn a_bump_wakes_the_receiver_once_per_change() {
+        let signal = ProgressSignal::default();
+        let mut receiver = signal.subscribe();
+        signal.bump();
+        assert!(receiver.changed().await);
+        signal.bump();
+        assert!(receiver.changed().await);
+    }
+}

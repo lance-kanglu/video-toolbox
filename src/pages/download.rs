@@ -11,6 +11,7 @@ use crate::download::{
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, equal_column_width, field_column, page_body, page_nav, section,
 };
+use crate::session::ProgressSignal;
 use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -20,7 +21,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// 导航条目与右栏三节一一对应，文案是同一套说法。
 const NAV: Nav = Nav::new(
@@ -32,9 +32,6 @@ const NAV: Nav = Nav::new(
 const SUMMARY_MIN_HEIGHT: f32 = 200.;
 /// 下载管理表格的固定高度。
 const TABLE_HEIGHT: f32 = 480.;
-/// 轮询共享状态的间隔。
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// 下载管理表格的委托：行数据在这里，右键菜单把动作送回外壳。
 pub(crate) struct DownloadsTable {
     pub(crate) rows: Vec<DownloadRecord>,
@@ -628,9 +625,12 @@ impl AppView {
             ai: self.config.ai.clone(),
             whisper_service: self.whisper_service.clone(),
         };
+        let signal = ProgressSignal::default();
+        let mut events = signal.subscribe();
         let state: Arc<Mutex<JobState>> = Arc::new(Mutex::new(JobState {
             phase: Phase::Preparing,
             detail: "正在准备…".to_string(),
+            signal,
             ..Default::default()
         }));
         let control = Arc::new(JobControl::new());
@@ -651,25 +651,30 @@ impl AppView {
 
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
-                let snapshot = {
-                    let Ok(mut guard) = state.lock() else { break };
-                    (
-                        guard.phase,
-                        guard.progress,
-                        guard.indeterminate,
-                        guard.detail.clone(),
-                        guard.result.take(),
-                    )
-                };
+                // 先读一次当前快照，再等下一次信号；这样启动与结束时都不会漏。
                 let keep_going = this
                     .update(cx, |this, cx| {
+                        let snapshot = {
+                            let Ok(mut guard) = state.lock() else {
+                                return false;
+                            };
+                            (
+                                guard.phase,
+                                guard.progress,
+                                guard.indeterminate,
+                                guard.detail.clone(),
+                                guard.result.take(),
+                            )
+                        };
                         this.apply_job_progress(
                             job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.4, cx,
                         )
                     })
                     .unwrap_or(false);
                 if !keep_going {
+                    break;
+                }
+                if !events.changed().await {
                     break;
                 }
             }

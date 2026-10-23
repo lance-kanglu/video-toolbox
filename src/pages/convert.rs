@@ -22,7 +22,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// 导航条目与右栏四节一一对应，文案是同一套说法。
 const NAV: Nav = Nav::new(
@@ -34,9 +33,6 @@ const NAV: Nav = Nav::new(
 const TABLE_HEIGHT: f32 = 300.;
 /// 表格里每行字幕下拉菜单的宽度；列宽 160 扣掉左右各 8px 内边距后正好放得下。
 const SUBTITLE_SELECT_WIDTH: f32 = 140.;
-/// 轮询共享状态的间隔。
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// 字幕下拉菜单的选项：有软字幕时在最后追加「关闭」。
 ///
 /// 选「关闭」时下标正好等于字幕数量，`subtitles.get(index)` 取不到，
@@ -1053,6 +1049,13 @@ impl AppView {
         }
 
         let state = Arc::new(Mutex::new(BatchState::default()));
+        let mut events = {
+            let Ok(guard) = state.lock() else {
+                self.set_status("无法初始化转换状态", cx);
+                return;
+            };
+            guard.signal.subscribe()
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
         let job_id = self.convert_session.start();
@@ -1075,24 +1078,29 @@ impl AppView {
 
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
-                let snapshot = {
-                    let Ok(guard) = state.lock() else { break };
-                    (
-                        guard.finished,
-                        guard.paused,
-                        guard.echo.clone(),
-                        guard.echo_revision,
-                    )
-                };
+                // 先读当前快照，再等下一次信号；启动与结束都不会漏。
                 let keep_going = this
                     .update(cx, |this, cx| {
+                        let snapshot = {
+                            let Ok(guard) = state.lock() else {
+                                return false;
+                            };
+                            (
+                                guard.finished,
+                                guard.paused,
+                                guard.echo.clone(),
+                                guard.echo_revision,
+                            )
+                        };
                         this.apply_convert_snapshot(
                             job_id, snapshot.0, snapshot.1, snapshot.2, snapshot.3, cx,
                         )
                     })
                     .unwrap_or(false);
                 if !keep_going {
+                    break;
+                }
+                if !events.changed().await {
                     break;
                 }
             }

@@ -306,12 +306,15 @@ impl ConfigFile {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return Self::default();
         };
-        let mut file = Self::default();
-        file.version = value
+        let version = value
             .get("version")
             .and_then(serde_json::Value::as_u64)
             .and_then(|version| u32::try_from(version).ok())
             .unwrap_or(CONFIG_VERSION);
+        let mut file = Self {
+            version,
+            ..Default::default()
+        };
         if let Ok(Some(text)) = serde_json::from_value::<Option<String>>(value_of(&value, "ffmpeg"))
         {
             file.ffmpeg = normalize_optional(text);

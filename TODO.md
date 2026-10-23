@@ -76,7 +76,7 @@
 
 ## P1 架构与并发 (分阶段)
 
-- [ ] **P1-1 用事件通道替换 100ms 轮询**
+- [x] **P1-1 用事件通道替换 100ms 轮询**
   - 现状：[下载页](src/pages/download.rs#L657) 与 [转换页](src/pages/convert.rs#L1082) 各自定时轮询 `Arc<Mutex<...>>`，再靠 `job_counter` 与 `result.take()` 处理旧任务与只收一次结果。
   - 做法：生产端发 `JobEvent { id, kind, phase, progress, detail, result }`，高频进度用 `watch` 合并，完成事件只发一次；UI 侧一个 await 循环，事件到达才更新。
   - 验收：空闲时没有定时器唤醒；取消 / 完成 / 失败三条路径都有状态机单测；旧任务事件按 id 丢弃。

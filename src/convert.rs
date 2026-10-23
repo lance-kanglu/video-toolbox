@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::session::SessionCore;
+use crate::session::{ProgressSignal, SessionCore};
 
 /// 预设下拉菜单的文字，顺序与 [`PRESETS`] 一致。
 pub const PRESET_LABELS: [&str; 3] = ["SVT-AV1 压制", "H.264 压制", "H.265 压制"];
@@ -231,6 +231,8 @@ pub struct BatchState {
     /// 用户点了「暂停」：当前文件跑完后停下，剩余文件保持等待。
     pub paused: bool,
     pub finished: bool,
+    /// 有变化就 bump；UI 侧 await 这个信号，不再定时轮询。
+    pub signal: ProgressSignal,
 }
 
 /// 界面侧的一批转换会话：任务号、暂停 / 中止标记、结束只收一次。
@@ -564,6 +566,7 @@ pub fn spawn_batch(
                         row.remaining.clear();
                         row.revision += 1;
                     });
+                    bump_state(&state);
                     cancelled += 1;
                     processed += 1;
                     continue;
@@ -622,6 +625,7 @@ pub fn spawn_batch(
         if let Ok(mut guard) = state.lock() {
             guard.paused = paused;
             guard.finished = true;
+            guard.signal.bump();
         }
     });
 }
@@ -722,7 +726,7 @@ fn run_job(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    set_row(&job.row, |row| {
+    set_row_and_bump(state, &job.row, |row| {
         row.status = ConvertStatus::Running;
         row.progress = 0.;
         row.speed.clear();
@@ -752,7 +756,7 @@ fn run_job(
                     let message = format!("提取字幕失败：{message}");
                     push_echo(state, format!("失败：{name} · {message}"));
                     crate::logger::error(format!("转换失败：{name} · {message}"));
-                    set_row(&job.row, |row| {
+                    set_row_and_bump(state, &job.row, |row| {
                         row.status = ConvertStatus::Failed;
                         row.error = message.clone();
                         row.revision += 1;
@@ -783,7 +787,7 @@ fn run_job(
             let message = format!("无法启动 FFmpeg ({error})");
             push_echo(state, format!("失败：{name} · {message}"));
             crate::logger::error(format!("转换失败：{name} · {message}"));
-            set_row(&job.row, |row| {
+            set_row_and_bump(state, &job.row, |row| {
                 row.status = ConvertStatus::Failed;
                 row.error = message.clone();
                 row.revision += 1;
@@ -793,10 +797,14 @@ fn run_job(
     };
 
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let progress_signal = state
+        .lock()
+        .map(|state| state.signal.clone())
+        .unwrap_or_default();
     let progress_thread = child.stdout.take().map(|stream| {
         let row = job.row.clone();
         let duration = job.duration;
-        std::thread::spawn(move || read_progress(stream, row, duration))
+        std::thread::spawn(move || read_progress(stream, row, duration, progress_signal))
     });
     let log_thread = child.stderr.take().map(|stream| {
         let state = state.clone();
@@ -832,7 +840,7 @@ fn run_job(
     if cancelled {
         // 中止时 ffmpeg 已经写了一半的 MP4 不能留：下次「开始」会把它当成已完成而跳过。
         let _ = std::fs::remove_file(&job.output);
-        set_row(&job.row, |row| {
+        set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Cancelled;
             row.speed.clear();
             row.remaining.clear();
@@ -846,7 +854,7 @@ fn run_job(
     if let Some(message) = wait_error {
         let _ = std::fs::remove_file(&job.output);
         crate::logger::error(format!("转换失败：{name} · {message}"));
-        set_row(&job.row, |row| {
+        set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Failed;
             row.error = message.clone();
             row.revision += 1;
@@ -860,7 +868,7 @@ fn run_job(
         .map(|meta| meta.len())
         .unwrap_or(0);
     if code == 0 && output_size > 0 {
-        set_row(&job.row, |row| {
+        set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Done;
             row.progress = 100.;
             row.speed.clear();
@@ -892,7 +900,7 @@ fn run_job(
                 format!("退出码 {code}")
             }
         };
-        set_row(&job.row, |row| {
+        set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Failed;
             row.error = detail.clone();
             row.revision += 1;
@@ -904,7 +912,12 @@ fn run_job(
 }
 
 /// 读 `-progress pipe:1` 的键值流，换算进度、速度与剩余时间。
-fn read_progress(stream: impl Read, row: Arc<Mutex<RowState>>, duration: Option<f64>) {
+fn read_progress(
+    stream: impl Read,
+    row: Arc<Mutex<RowState>>,
+    duration: Option<f64>,
+    signal: ProgressSignal,
+) {
     let reader = BufReader::new(stream);
     let mut elapsed: Option<f64> = None;
     let mut speed: Option<f64> = None;
@@ -917,6 +930,8 @@ fn read_progress(stream: impl Read, row: Arc<Mutex<RowState>>, duration: Option<
             }
             apply_progress(&mut row, elapsed, speed, duration);
         }
+        // 每处理一行进度就唤醒一次；watch 会把高频更新合并成最新一帧。
+        signal.bump();
     }
 }
 
@@ -1008,12 +1023,29 @@ fn push_echo(state: &Arc<Mutex<BatchState>>, line: impl AsRef<str>) {
             .unwrap_or(cut);
         state.echo.drain(..cut);
     }
+    state.signal.bump();
+}
+
+fn bump_state(state: &Arc<Mutex<BatchState>>) {
+    if let Ok(guard) = state.lock() {
+        guard.signal.bump();
+    }
 }
 
 fn set_row(row: &Arc<Mutex<RowState>>, update: impl FnOnce(&mut RowState)) {
     if let Ok(mut row) = row.lock() {
         update(&mut row);
     }
+}
+
+/// 改一行状态并唤醒 UI；只在 `run_job` 里用，进度线程走自己的信号。
+fn set_row_and_bump(
+    state: &Arc<Mutex<BatchState>>,
+    row: &Arc<Mutex<RowState>>,
+    update: impl FnOnce(&mut RowState),
+) {
+    set_row(row, update);
+    bump_state(state);
 }
 
 /// 给回显用的命令行：含空白或引号的参数加双引号。
