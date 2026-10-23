@@ -2400,9 +2400,40 @@ fn cleanup_partial_download(record: &DownloadRecord) {
     }
 }
 
+/// Windows 传统路径上限 260；留出目录内文件名与 ` (999)` 后缀的余量。
+const FOLDER_PATH_BUDGET: usize = 240;
+const FOLDER_FILES_MARGIN: usize = 32;
+
+/// 按下载根目录的深度动态缩短目录名，避免「短标题 + 深目录」拼出超长路径。
+///
+/// `clean_title` 只保证标题本身不超过 80 字符；根目录很深时 80 字符仍可能让
+/// `video_stream.mp4` 这类中间文件越过 260。这里按根路径长度再收一次，预算按
+/// 字节算 (CJK 的 UTF-16 长度更小，偏保守)。
+fn fit_folder_name(root: &Path, name: &str) -> String {
+    let root_len = root.as_os_str().to_string_lossy().len();
+    let budget = FOLDER_PATH_BUDGET
+        .saturating_sub(root_len + 1 + FOLDER_FILES_MARGIN)
+        .max(8);
+    // 预算按字节算：CJK 标题每个字占 3 字节，按字符截会低估路径长度。
+    let mut trimmed = String::new();
+    for ch in name.chars() {
+        if trimmed.len() + ch.len_utf8() > budget {
+            break;
+        }
+        trimmed.push(ch);
+    }
+    let trimmed = trimmed.trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        "未命名视频".to_string()
+    } else {
+        avoid_reserved_device_name(trimmed.to_string())
+    }
+}
+
 /// 同名目录已存在时依次尝试 `标题 (2)`、`标题 (3)`。
 fn unique_folder(root: &Path, name: &str) -> PathBuf {
-    let first = root.join(name);
+    let name = fit_folder_name(root, name);
+    let first = root.join(&name);
     if !first.exists() {
         return first;
     }
@@ -2621,6 +2652,7 @@ mod tests {
         clean_title, cleanup_partial_download, douyin_fallback_error, download_progress,
         is_direct_url, js_runtime_args, load_records, parse_content_range, parse_retry_after,
         redact_urls, report_download_progress, save_records, stream_lane, stream_referer,
+        unique_folder,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -2937,6 +2969,33 @@ mod tests {
 
         let spaced = format!("{} tail", "a".repeat(79));
         assert_eq!(clean_title(&spaced, "id"), "a".repeat(79));
+    }
+
+    #[test]
+    fn deep_roots_shorten_the_folder_name() {
+        let root = std::env::temp_dir().join("x".repeat(110));
+        std::fs::create_dir_all(&root).unwrap();
+        let title = format!("{}...", "很长的标题".repeat(50));
+        let name = clean_title(&title, "id");
+        let folder = unique_folder(&root, &name);
+        let folder_len = folder.as_os_str().to_string_lossy().len();
+        assert!(folder_len <= 240, "目录路径过长：{folder_len}");
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in [
+            "video_stream.mp4",
+            "audio.m4a",
+            "transcript.txt",
+            "summary.md",
+        ] {
+            let path = folder.join(file);
+            std::fs::write(&path, b"x").unwrap_or_else(|error| {
+                panic!(
+                    "深目录下写入 {file} 失败：{error}；目录 {}",
+                    folder.display()
+                )
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
