@@ -162,6 +162,41 @@ pub fn record_instance_window(window: &Window, config_dir: &Path) {
     }
 }
 
+/// 退出时删掉 PID 文件：留着会让下一次启动误以为窗口还在。
+pub fn release_instance_window(config_dir: &Path) {
+    #[cfg(windows)]
+    {
+        let path = config_dir.join("instance.pid");
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::logger::info("单实例 PID 已删除"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => crate::logger::warn(format!("删除单实例 PID 失败：{error}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_dir;
+    }
+}
+
+/// 启动失败的最后出口：窗口没开起来时连状态栏都没有，只能弹系统对话框。
+pub fn fatal_dialog(message: &str) {
+    crate::logger::error(message);
+    #[cfg(windows)]
+    {
+        let text = wide(message);
+        let caption = wide(&window_title());
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        unsafe {
+            ffi::MessageBoxW(0, text.as_ptr(), caption.as_ptr(), MB_ICONERROR);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{message}");
+    }
+}
+
 #[cfg(windows)]
 static TARGET_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
@@ -178,34 +213,27 @@ extern "system" fn find_window_by_pid(hwnd: isize, _: isize) -> i32 {
     1
 }
 
-/// 激活同配置目录的已有窗口：优先按 PID 文件精确找，找不到再退回标题。
+/// 激活同配置目录的已有窗口：只按 PID 文件精确找。
+///
+/// 标题对不同 `--config-dir` 是相同的，PID 缺失时按标题查找会激活另一份实例；
+/// 这时宁可不动作，也不能把用户带到错误的窗口。
 #[cfg(windows)]
 fn activate_existing_window(config_dir: &Path) {
     let pid_file = config_dir.join("instance.pid");
-    let pid = std::fs::read_to_string(&pid_file)
+    let Some(pid) = std::fs::read_to_string(&pid_file)
         .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok());
-    let hwnd = if let Some(pid) = pid {
-        TARGET_PID.store(pid, Ordering::Relaxed);
-        FOUND_HWND.store(0, Ordering::Relaxed);
-        unsafe { ffi::EnumWindows(find_window_by_pid, 0) };
-        FOUND_HWND.load(Ordering::Relaxed)
-    } else {
-        0
-    };
-    // PID 文件存在但找不到窗口：可能正在启动或刚退出，不要退回标题去激活
-    // 另一个配置目录的实例。
-    let hwnd = if hwnd != 0 {
-        hwnd
-    } else if pid.is_some() {
-        crate::logger::warn("同配置目录的实例窗口尚未就绪");
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    else {
+        crate::logger::warn("已有实例，但没有 PID 文件；不按标题猜测，避免激活别的配置目录");
         return;
-    } else {
-        let title = wide(&window_title());
-        unsafe { ffi::FindWindowW(std::ptr::null(), title.as_ptr()) }
     };
+    TARGET_PID.store(pid, Ordering::Relaxed);
+    FOUND_HWND.store(0, Ordering::Relaxed);
+    unsafe { ffi::EnumWindows(find_window_by_pid, 0) };
+    let hwnd = FOUND_HWND.load(Ordering::Relaxed);
     if hwnd == 0 {
-        crate::logger::warn("已有实例，但还没找到它的窗口");
+        // PID 文件在、窗口还没出来：可能正在启动或刚退出，别去猜。
+        crate::logger::warn("同配置目录的实例窗口尚未就绪");
         return;
     }
     unsafe {
@@ -519,7 +547,12 @@ mod ffi {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        pub fn MessageBoxW(
+            hwnd: isize,
+            text: *const u16,
+            caption: *const u16,
+            box_type: u32,
+        ) -> i32;
         pub fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, lparam: isize)
         -> i32;
         pub fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
@@ -646,6 +679,28 @@ mod tests {
         assert_eq!(abgr_to_rgb(0x00D47800), 0x0000_78D4);
         assert_eq!(abgr_to_rgb(0xFF00B9FF), 0x00FF_B900);
         assert_eq!(abgr_to_rgb(0xFFC06700), 0x0000_67C0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn releasing_the_instance_removes_the_pid_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-instance-pid-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = dir.join("instance.pid");
+        std::fs::write(&pid, b"1234").unwrap();
+
+        super::release_instance_window(&dir);
+        assert!(!pid.exists(), "退出时要删掉 PID 文件");
+        // 重复调用无副作用。
+        super::release_instance_window(&dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// FFI 结构一旦对齐错了，SetInformationJobObject 会静默失败，子进程照样成孤儿。

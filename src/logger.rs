@@ -38,11 +38,36 @@ pub fn init(config_dir: &Path) {
     }
     let dir = config_dir.join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    let Ok(file) = open(&dir) else {
+    if let Ok(file) = open(&dir) {
+        let _ = LOG_DIR.set(dir.clone());
+        let _ = SINK.set(Mutex::new(Sink { dir, file }));
         return;
-    };
-    let _ = LOG_DIR.set(dir.clone());
-    let _ = SINK.set(Mutex::new(Sink { dir, file }));
+    }
+
+    // 配置目录不可写：退到 %TEMP%，至少让 panic 与错误留在能找到的地方。
+    let fallback = std::env::temp_dir().join("video-toolbox-logs");
+    let _ = std::fs::create_dir_all(&fallback);
+    if let Ok(file) = open(&fallback) {
+        let _ = LOG_DIR.set(fallback.clone());
+        if SINK
+            .set(Mutex::new(Sink {
+                dir: fallback.clone(),
+                file,
+            }))
+            .is_ok()
+        {
+            warn(format!(
+                "日志目录 {} 不可用，已改用 {}",
+                dir.display(),
+                fallback.display()
+            ));
+        }
+    }
+}
+
+/// 当前真正在写的日志文件；日志初始化失败时为 `None`。
+pub fn active_log_file() -> Option<PathBuf> {
+    LOG_DIR.get().map(|dir| dir.join(FILE_NAME))
 }
 
 pub fn info(message: impl AsRef<str>) {

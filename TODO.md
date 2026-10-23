@@ -165,7 +165,7 @@
   - 风险：手改 config.json 后表现为「莫名其妙的网络错误」；保存后立刻掉电可能留下空 config.json，再叠加 P1-5 就是丢配置。
   - 做法：加载时校验并把非法值退回默认、记进 `load_warnings`；写用 `File::sync_all` 后 rename。
 
-- [ ] **P2-15 单实例与启动失败出口**
+- [x] **P2-15 单实例与启动失败出口**
   - 现状：pid 文件只写不删 (src/platform.rs:145-163)，pid 缺失时退回按标题查找，而标题对不同 `--config-dir` 是相同的 (src/platform.rs:196-206)；`main.rs:123` 用 `expect("打开窗口失败")`，日志初始化失败时 `SINK` 未设，panic 信息无处可写 (src/logger.rs:38-40)。
   - 风险：多开不同配置目录时激活错窗口；崩溃兜底在最需要排障的场景失效，用户只看到程序消失。
   - 做法：pid 缺失时不退回标题查找，退出时删 `instance.pid`；日志初始化失败退化为 MessageBox 或写 %TEMP%，主启动失败用对话框报错而非 panic。

@@ -84,7 +84,7 @@ fn main() {
                     .unwrap_or_else(|| "未取到".to_string())
             ));
 
-            gpui_kit::open_window(
+            let opened = gpui_kit::open_window(
                 WindowOptions {
                     // 客户区逻辑像素：1024 × 640，取显示器可见区域的中心。
                     window_bounds: Some(WindowBounds::centered(size(px(1024.), px(640.)), cx)),
@@ -119,7 +119,13 @@ fn main() {
                         )
                     })
                 },
-            )
-            .expect("打开窗口失败");
+            );
+            // 窗口没开起来时状态栏都没有，只能弹系统对话框。
+            if let Err(error) = opened {
+                let message = format!("打开窗口失败：{error:?}");
+                logger::error(message.clone());
+                platform::fatal_dialog(&message);
+                std::process::exit(1);
+            }
         });
 }

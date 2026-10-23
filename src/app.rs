@@ -727,6 +727,8 @@ impl AppView {
         if let Some(pause) = &self.convert.pause_signal {
             pause.store(true, Ordering::SeqCst);
         }
+        // 正常退出删掉 PID 文件：留着会让下一次启动误以为窗口还在。
+        crate::platform::release_instance_window(&self.config.dir);
         crate::logger::info("窗口关闭：已通知后台任务停止");
         self.set_status("正在退出，已通知后台任务停止", cx);
         // 关窗是最后一次落盘机会：攒着的编辑不能因为没等防抖计时就丢。
@@ -1198,7 +1200,9 @@ impl AppView {
 
     /// 状态栏「打开日志」：有日志文件就打开文件，否则打开日志目录。
     pub(crate) fn open_log(&mut self, cx: &mut Context<Self>) {
-        let path = crate::logger::log_file(&self.config.dir);
+        // 日志目录不可写时实跑的是 %TEMP% 里的那份，优先打开真正在写的文件。
+        let path = crate::logger::active_log_file()
+            .unwrap_or_else(|| crate::logger::log_file(&self.config.dir));
         if path.is_file() {
             cx.open_with_system(&path);
             self.set_status("已打开日志文件", cx);
