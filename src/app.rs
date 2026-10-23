@@ -1183,6 +1183,7 @@ impl AppView {
             _ => self.info.table.read(cx).delegate().len(),
         };
         div()
+            .id("status-bar")
             .h(px(STATUS_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
@@ -1194,6 +1195,16 @@ impl AppView {
             .text_color(palette.status_text)
             .border_t_1()
             .border_color(palette.border)
+            // 日志与复制不再占文字位置：双击打开日志，右键复制完整状态。
+            .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.open_log(cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.copy_status(cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1202,27 +1213,9 @@ impl AppView {
                     .child(self.status.clone()),
             )
             .child(
-                h_flex()
+                div()
                     .flex_shrink_0()
-                    .items_center()
-                    .gap(px(12.))
                     .ml(px(12.))
-                    .child(
-                        div()
-                            .id("status-open-log")
-                            .cursor_pointer()
-                            .text_color(palette.accent_foreground)
-                            .child("打开日志")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_log(cx))),
-                    )
-                    .child(
-                        div()
-                            .id("status-copy-status")
-                            .cursor_pointer()
-                            .text_color(palette.accent_foreground)
-                            .child("复制状态")
-                            .on_click(cx.listener(|this, _, _, cx| this.copy_status(cx))),
-                    )
                     .child(format!("共 {count} 条")),
             )
             .into_any_element()
