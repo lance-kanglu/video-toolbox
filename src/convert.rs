@@ -50,6 +50,8 @@ const ECHO_LIMIT: usize = 24 * 1024;
 const STDERR_TAIL: usize = 8;
 /// 等待子进程与轮询终止标志的间隔。
 const CANCEL_POLL: Duration = Duration::from_millis(100);
+/// 抽取内封字幕的预算：与探测同一口径，坏文件或网络盘卡住时不能把批次拖死。
+const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 临时字幕文件的序号：与进程号拼在一起，避免同一进程内重名。
 static TEMP_SUBTITLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -639,15 +641,25 @@ impl Drop for TempFile {
     }
 }
 
+/// 字幕提取的两种失败：用户中止与真失败对应不同的行状态，不能混成一句「失败」。
+enum ExtractFailure {
+    Cancelled,
+    Failed(String),
+}
+
 /// 源文件路径里有单引号时，`subtitles` 滤镜的引号转义在 Windows 上会被命令行层再剥一次。
 /// 这种少见路径改用「先把选中字幕抽到临时文件，再烧录临时文件」：临时文件名只含 ASCII，
 /// 滤镜不需要再处理原路径里的引号。
+///
+/// 提取本身也走 [`crate::probe::run_cancellable`]：限时 120 秒，等待期间每 50 毫秒看
+/// 一次终止开关，卡住或点了中止都会 kill 子进程，不会让整批转换永远停在「转换中」。
 fn extract_subtitle(
     ffmpeg: &Path,
     source: &Path,
     track: &SubtitleTrack,
     state: &Arc<Mutex<BatchState>>,
-) -> Result<PathBuf, String> {
+    cancel: &Arc<AtomicBool>,
+) -> Result<PathBuf, ExtractFailure> {
     let (extension, copy) = subtitle_temp_format(&track.codec);
     let path = std::env::temp_dir().join(format!(
         "video-toolbox-sub-{}-{}.{extension}",
@@ -672,27 +684,27 @@ fn extract_subtitle(
     ];
     push_echo(state, format!("$ {}", command_line(ffmpeg, &args)));
 
-    let mut command = Command::new(ffmpeg);
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    hide_console(&mut command);
-    let output = command
-        .output()
-        .map_err(|error| format!("无法启动 FFmpeg ({error})"))?;
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&path);
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if message.is_empty() {
-            format!("退出码 {}", output.status.code().unwrap_or(-1))
-        } else {
-            message
-        });
+    // 输出路径已经在参数里，`file` 传 `None`，回显与真正执行的是同一条命令。
+    match crate::probe::run_cancellable(
+        ffmpeg,
+        &args,
+        None,
+        SUBTITLE_TIMEOUT,
+        "字幕提取",
+        &|| cancel.load(Ordering::SeqCst),
+    ) {
+        Ok(crate::probe::RunOutcome::Done(_)) => {}
+        Ok(crate::probe::RunOutcome::Cancelled) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(ExtractFailure::Cancelled);
+        }
+        Err(message) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(ExtractFailure::Failed(message));
+        }
     }
     if !path.is_file() {
-        return Err("没有生成临时字幕文件".to_string());
+        return Err(ExtractFailure::Failed("没有生成临时字幕文件".to_string()));
     }
     Ok(path)
 }
@@ -747,12 +759,23 @@ fn run_job(
                 state,
                 format!("[{name}] 文件名含单引号，先把字幕提取到临时文件"),
             );
-            match extract_subtitle(ffmpeg, &job.source, track, state) {
+            match extract_subtitle(ffmpeg, &job.source, track, state, cancel) {
                 Ok(path) => {
                     temp_subtitle = Some(TempFile(path.clone()));
                     Some((path, 0))
                 }
-                Err(message) => {
+                Err(ExtractFailure::Cancelled) => {
+                    set_row_and_bump(state, &job.row, |row| {
+                        row.status = ConvertStatus::Cancelled;
+                        row.speed.clear();
+                        row.remaining.clear();
+                        row.revision += 1;
+                    });
+                    push_echo(state, format!("已中止：{name}"));
+                    crate::logger::warn(format!("转换中止：{name}"));
+                    return ConvertStatus::Cancelled;
+                }
+                Err(ExtractFailure::Failed(message)) => {
                     let message = format!("提取字幕失败：{message}");
                     push_echo(state, format!("失败：{name} · {message}"));
                     crate::logger::error(format!("转换失败：{name} · {message}"));
@@ -1175,7 +1198,7 @@ mod tests {
     use serde_json::json;
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1237,6 +1260,74 @@ mod tests {
         let second = session.start();
         assert!(matches!(session.poll(first, true), BatchPoll::Ignore));
         assert!(matches!(session.poll(second, false), BatchPoll::Continue));
+    }
+
+    #[test]
+    fn the_documented_subtitle_timeout_is_120_seconds() {
+        assert_eq!(super::SUBTITLE_TIMEOUT.as_secs(), 120);
+    }
+
+    /// 字幕提取卡住时点中止：秒级返回 `Cancelled`，临时字幕文件不留。
+    #[test]
+    #[cfg(windows)]
+    fn aborting_a_hung_subtitle_extraction_returns_promptly() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-hung-subtitle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 假 ffmpeg：不碰参数，跑一个 4 秒的 ping 模拟「卡在网络盘上」。
+        let ffmpeg = dir.join("hang-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            "@echo off\r\nping -n 5 127.0.0.1 >nul\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let track = SubtitleTrack {
+            ordinal: 0,
+            label: "测试".to_string(),
+            codec: "subrip".to_string(),
+            text: true,
+        };
+
+        let started = Instant::now();
+        let result = super::extract_subtitle(
+            &ffmpeg,
+            Path::new(r"C:\videos\x.mkv"),
+            &track,
+            &state,
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(super::ExtractFailure::Cancelled)),
+            "中止必须按取消收尾"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "中止后应秒级返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+
+        let prefix = format!("video-toolbox-sub-{}-", std::process::id());
+        let leftovers = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .count();
+        assert_eq!(leftovers, 0, "中止后不能留下临时字幕文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 用假 ffprobe (一个回固定 JSON 的 .cmd) 跑真实的进程调用与解析链路。

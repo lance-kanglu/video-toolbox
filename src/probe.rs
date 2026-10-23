@@ -158,6 +158,30 @@ pub(crate) fn run(exe: &Path, args: &[&str], file: &Path) -> Result<Vec<u8>, Str
     run_with_timeout(exe, args, Some(file), PROBE_TIMEOUT)
 }
 
+/// 一次带超时执行的结局：正常跑完，还是被调用方的取消开关中止。
+pub(crate) enum RunOutcome {
+    /// 正常退出，stdout 原样带回。
+    Done(Vec<u8>),
+    /// 等待期间取消开关被置位，子进程已被终止。
+    Cancelled,
+}
+
+/// 执行外部命令，除超时外还可以按调用方的开关中止。
+///
+/// 字幕提取这类「可能卡在坏文件或网络盘上」的步骤复用它：超时与取消都走
+/// 「kill + wait」同一条收尾路径，调用方拿到 [`RunOutcome::Cancelled`] 后按取消
+/// 处理，而不是报成失败。
+pub(crate) fn run_cancellable(
+    exe: &Path,
+    args: &[String],
+    file: Option<&Path>,
+    timeout: Duration,
+    what: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<RunOutcome, String> {
+    run_process(exe, args, file, timeout, what, Some(cancelled))
+}
+
 /// 带超时与 `CREATE_NO_WINDOW` 的进程执行；`file` 为 `None` 时不再追加文件参数。
 ///
 /// 单独拆出自定义超时版本，测试可以用几十毫秒验证「到点 kill 子进程」这条路，
@@ -168,6 +192,22 @@ fn run_with_timeout(
     file: Option<&Path>,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    match run_process(exe, &args, file, timeout, "分析", None)? {
+        RunOutcome::Done(stdout) => Ok(stdout),
+        // 没有取消开关，进程内不会走到这一支。
+        RunOutcome::Cancelled => Err("分析已取消".to_string()),
+    }
+}
+
+fn run_process(
+    exe: &Path,
+    args: &[String],
+    file: Option<&Path>,
+    timeout: Duration,
+    what: &str,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<RunOutcome, String> {
     let mut command = Command::new(exe);
     command
         .args(args)
@@ -186,11 +226,19 @@ fn run_with_timeout(
 
     let mut child = command
         .spawn()
-        .map_err(|error| format!("无法启动 ({error})"))?;
+        .map_err(|error| format!("无法启动{what}进程 ({error})"))?;
     let stdout = child.stdout.take().map(read_all_thread);
     let stderr = child.stderr.take().map(read_all_thread);
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            // 与超时同一条路径：不能 join 读线程，孙进程可能还握着管道。
+            drop(stdout);
+            drop(stderr);
+            return Ok(RunOutcome::Cancelled);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
@@ -200,7 +248,7 @@ fn run_with_timeout(
                 // 孙进程退出，超时就形同虚设。读线程靠管道关闭自行结束，这里丢掉句柄。
                 drop(stdout);
                 drop(stderr);
-                return Err(format!("分析超时 ({} 秒)", timeout.as_secs()));
+                return Err(format!("{what}超时 ({} 秒)", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(PROBE_POLL),
             Err(error) => {
@@ -208,11 +256,15 @@ fn run_with_timeout(
                 let _ = child.wait();
                 drop(stdout);
                 drop(stderr);
-                return Err(format!("等待分析进程失败 ({error})"));
+                return Err(format!("等待{what}进程失败 ({error})"));
             }
         }
     };
-    finish(status, join(stdout), join(stderr))
+    Ok(RunOutcome::Done(finish(
+        status,
+        join(stdout),
+        join(stderr),
+    )?))
 }
 
 /// 在独立线程里把管道读空：只 `try_wait` 不读，子进程写满管道后会卡死。
@@ -632,12 +684,14 @@ fn audio_codec_mediainfo(format: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioStream, MediaEntry, MediaInfo, VideoStream, bit_depth_from_pix_fmt, build_entry,
-        container_from_ffprobe, format_bit_rate, format_sample_rate, merge_missing, parse_ffprobe,
-        run_with_timeout,
+        AudioStream, MediaEntry, MediaInfo, RunOutcome, VideoStream, bit_depth_from_pix_fmt,
+        build_entry, container_from_ffprobe, format_bit_rate, format_sample_rate, merge_missing,
+        parse_ffprobe, run_cancellable, run_with_timeout,
     };
     use serde_json::json;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     /// 挂起的子进程必须在到点时被 kill，而不是陪它一起等。
@@ -664,6 +718,35 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "超时后应立即返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 点中止时不能等超时：取消开关一置位就 kill 子进程并返回 `Cancelled`。
+    #[test]
+    #[cfg(windows)]
+    fn a_cancelled_run_is_killed_before_the_deadline() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let setter = cancelled.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            setter.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let outcome = run_cancellable(
+            Path::new("ping.exe"),
+            &["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+            None,
+            Duration::from_secs(30),
+            "分析",
+            &|| cancelled.load(Ordering::SeqCst),
+        )
+        .expect("取消不是失败");
+        assert!(matches!(outcome, RunOutcome::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "取消后应立即返回，实际耗时 {:?}",
             started.elapsed()
         );
     }
