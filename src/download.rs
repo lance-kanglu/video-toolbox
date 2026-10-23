@@ -2208,23 +2208,148 @@ fn unique_folder(root: &Path, name: &str) -> PathBuf {
     first
 }
 
-/// 读取下载记录；文件缺失或损坏都当作空列表。
+/// 读取下载记录；文件缺失当作空列表，内容损坏则留档并逐条抢救。
+///
+/// 记录是用户唯一能看见「下过什么」的地方，不能因为一处截断就整份丢掉：
+/// 先把坏文件改名成 `downloads.corrupt-<时间>.json`，再从原文里逐个扫出完整的
+/// 记录对象，救回来多少算多少，最后把抢救结果写回原路径，避免下次启动重复报错。
 pub fn load_records(path: &Path) -> Vec<DownloadRecord> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            crate::logger::error(format!("读取 {} 失败：{error}", path.display()));
+            return Vec::new();
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_str::<Vec<DownloadRecord>>(&text) {
+        Ok(records) => records,
+        Err(error) => {
+            let backup = preserve_corrupt_records(path);
+            let records = salvage_records(&text);
+            match &backup {
+                Some(backup) => crate::logger::error(format!(
+                    "下载记录解析失败：{error}；原文件已留档为 {}，抢救出 {} 条记录",
+                    backup.display(),
+                    records.len()
+                )),
+                None => crate::logger::error(format!(
+                    "下载记录解析失败：{error}；留档失败，抢救出 {} 条记录",
+                    records.len()
+                )),
+            }
+            // 写回抢救结果：坏文件已经留档，原路径继续放一份可用的。
+            save_records(path, &records);
+            records
+        }
+    }
 }
 
-/// 写回下载记录。失败保持静默：记录丢失不该挡住界面。
-pub fn save_records(path: &Path, records: &[DownloadRecord]) {
-    let Ok(text) = serde_json::to_string_pretty(records) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// 把损坏的记录文件改名留档；返回留档路径，改名失败时返回 `None`。
+fn preserve_corrupt_records(path: &Path) -> Option<PathBuf> {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "downloads".to_string());
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    for attempt in 0..100 {
+        let name = if attempt == 0 {
+            format!("{stem}.corrupt-{stamp}.json")
+        } else {
+            format!("{stem}.corrupt-{stamp}-{attempt}.json")
+        };
+        let backup = path.with_file_name(name);
+        if backup.exists() {
+            continue;
+        }
+        match std::fs::rename(path, &backup) {
+            Ok(()) => return Some(backup),
+            Err(error) => {
+                crate::logger::error(format!("下载记录留档到 {} 失败：{error}", backup.display()));
+                return None;
+            }
+        }
     }
-    let _ = std::fs::write(path, text);
+    None
+}
+
+/// 从损坏的数组文本里逐个扫出完整的记录对象。
+///
+/// 只认最外层花括号配平的片段，字符串里的 `{}` 按转义规则跳过；最后一个被截断的
+/// 对象因为配不平会被丢弃，前面的记录仍能救回来。
+fn salvage_records(text: &str) -> Vec<DownloadRecord> {
+    let mut records = Vec::new();
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find('{') {
+        let start = cursor + offset;
+        let Some(end) = balanced_object_end(text, start) else {
+            break;
+        };
+        if let Ok(record) = serde_json::from_str::<DownloadRecord>(&text[start..=end]) {
+            records.push(record);
+        }
+        cursor = end + 1;
+    }
+    records
+}
+
+/// 从 `start` 处的 `{` 找到与之配平的 `}` 的字节下标。
+fn balanced_object_end(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 写回下载记录：先写同目录的临时文件，再原子替换，避免写一半留下坏 JSON。
+pub fn save_records(path: &Path, records: &[DownloadRecord]) {
+    let text = match serde_json::to_string_pretty(records) {
+        Ok(text) => text,
+        Err(error) => {
+            crate::logger::error(format!("下载记录序列化失败：{error}"));
+            return;
+        }
+    };
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        crate::logger::error(format!("无法创建目录 {}：{error}", parent.display()));
+        return;
+    }
+    // 临时文件与目标同目录，`rename` 才是同卷的原子替换。
+    let temp = path.with_extension("json.tmp");
+    if let Err(error) = std::fs::write(&temp, text) {
+        crate::logger::error(format!("写入 {} 失败：{error}", temp.display()));
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        crate::logger::error(format!("替换下载记录 {} 失败：{error}", path.display()));
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 #[cfg(test)]
@@ -2597,6 +2722,51 @@ mod tests {
         record.audio = None;
         cleanup_partial_download(&record);
         assert!(!folder.exists(), "空目录应当删掉");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_truncated_records_file_is_backed_up_and_salvaged() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-corrupt-records-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let mut first = super::DownloadRecord::new("https://example.com/1");
+        first.title = "第一条".to_string();
+        let mut second = super::DownloadRecord::new("https://example.com/2");
+        second.title = "第二条".to_string();
+        // 第三条只写了个开头：整份数组解析失败，但前两条是完整的。
+        let text = format!(
+            "[{},{},{{\"id\":3",
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let loaded = load_records(&path);
+        assert_eq!(loaded.len(), 2, "完整的两条应当救回来");
+        assert_eq!(loaded[0].title, "第一条");
+        assert_eq!(loaded[1].title, "第二条");
+
+        // 坏文件留档，原路径换成可解析的抢救结果，临时文件不残留。
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("downloads.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "坏文件应当留档一次");
+        let repaired = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<super::DownloadRecord> = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(!dir.join("downloads.json.tmp").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

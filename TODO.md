@@ -32,7 +32,7 @@
   - 做法：用守卫结构或统一收尾清理本次任务新建、且未写进 `DownloadRecord` 的文件与空目录。
   - 验收：模拟音频下载或合流失败后，目录里只剩可解释的文件，无 `video_stream.*`、无空目录；转写失败时 `audio.*` 仍在。
 
-- [ ] **P0-3 downloads.json 损坏不再静默清空**
+- [x] **P0-3 downloads.json 损坏不再静默清空**
   - 现状：[load_records](src/download.rs#L2151) 用 `unwrap_or_default()`，文件一坏历史记录全没；[save_records](src/download.rs#L2159) 直接覆盖写。
   - 做法：解析失败先把原文件改名 `downloads.corrupt-<时间>.json`，再按数组逐条 salvage；写入改临时文件 + `rename` 原子替换。
   - 验收：手工截断 JSON 后启动，能救的记录还在，坏文件留档，日志有记录。
