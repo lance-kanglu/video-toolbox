@@ -160,7 +160,7 @@
   - 现状：① Whisper-Server 的 stdout/stderr 均 `Stdio::null()` (src/whisper.rs:189-191)，启动失败只报退出码；② 900 秒转写预算是整次上传 + 转写的硬顶 (src/whisper.rs:25)；③ `probe` 数值解析用 u32，超 4.29 Gbps 的码率显示假值或缺失 (src/probe.rs:495-502)；④ `resolve_user_path` 对目录返回 None，与 `resolve_env_candidate` 会在目录里找 exe 的行为相反 (src/tools.rs:127-129 vs 160-167)。
   - 做法：stderr 接管道留尾部几行 (同 convert 的 STDERR_TAIL)；转写预算与时长挂钩；bit_rate 用 u64；手动路径框也认目录。
 
-- [ ] **P2-14 配置字段零校验，原子写不刷盘**
+- [x] **P2-14 配置字段零校验，原子写不刷盘**
   - 现状：端口 0、无 scheme 的 `base_url`、越界的 `temperature` 都能写进配置并静默生效 (src/config.rs:27、80-83)；`fs::write` 后直接 `rename`，没有 `sync_all` (src/config.rs:229-236)。
   - 风险：手改 config.json 后表现为「莫名其妙的网络错误」；保存后立刻掉电可能留下空 config.json，再叠加 P1-5 就是丢配置。
   - 做法：加载时校验并把非法值退回默认、记进 `load_warnings`；写用 `File::sync_all` 后 rename。

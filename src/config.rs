@@ -194,7 +194,41 @@ impl Config {
             ));
         }
         config.apply(ConfigFile::prepare(file));
+        config.validate();
         config
+    }
+
+    /// 加载后的字段校验：手改 config.json 写进非法值时退回默认值，并留下提示。
+    ///
+    /// 端口 0、没有 scheme 的接口地址、越界的 temperature 都不会立刻报错，只会表现成
+    /// 「莫名其妙的网络错误」；这里统一收口，别让坏值静默生效。
+    fn validate(&mut self) {
+        if self.whisper.port == 0 {
+            self.whisper.port = WhisperConfig::default().port;
+            self.load_warnings.push(format!(
+                "Whisper 端口 0 无效，已退回默认 {}",
+                self.whisper.port
+            ));
+        }
+
+        if !crate::net::is_http_url(&self.ai.base_url) {
+            let bad = self.ai.base_url.trim().to_string();
+            self.ai.base_url = AiConfig::default().base_url;
+            self.load_warnings.push(if bad.is_empty() {
+                "AI 接口地址为空，已退回默认地址".to_string()
+            } else {
+                format!("AI 接口地址「{bad}」缺少 http(s):// 前缀，已退回默认地址")
+            });
+        }
+
+        let temperature = self.ai.temperature;
+        if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+            self.ai.temperature = AiConfig::default().temperature;
+            self.load_warnings.push(format!(
+                "AI temperature {temperature} 超出 0 ~ 2，已退回默认 {}",
+                self.ai.temperature
+            ));
+        }
     }
 
     /// 损坏配置的统一收尾：留档成功就按默认值继续 (之后允许写回新文件)，
@@ -277,7 +311,8 @@ impl Config {
         // 临时文件与目标同目录，`rename` 才是同卷的原子替换。
         let path = self.path();
         let temp = path.with_extension("json.tmp");
-        if let Err(error) = std::fs::write(&temp, text) {
+        // 写完先 `sync_all` 再 rename：掉电时不能留下 0 字节的 config.json。
+        if let Err(error) = write_and_sync(&temp, &text) {
             let _ = std::fs::remove_file(&temp);
             return Err(format!("写入 {} 失败：{error}", temp.display()));
         }
@@ -444,6 +479,14 @@ fn preserve_corrupt_config(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 写临时文件并刷盘；只有 `sync_all` 成功才算写完。
+fn write_and_sync(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 fn value_of(value: &serde_json::Value, key: &str) -> serde_json::Value {
@@ -638,6 +681,54 @@ mod tests {
         assert!(config.save().is_err(), "只读配置不能写回");
         let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
         assert!(text.contains("\"version\": 99"), "版本号不能被降级：{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_values_fall_back_to_defaults_with_warnings() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-config-invalid-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"whisper":{"port":0},"ai":{"base_url":"api.example.com/v1","temperature":9.0}}"#,
+        )
+        .unwrap();
+
+        let config = Config::load_from(dir.clone());
+        assert_eq!(config.whisper.port, 8000, "端口 0 要退回默认值");
+        assert_eq!(
+            config.ai.base_url,
+            AiConfig::default().base_url,
+            "没有 scheme 的地址要退回默认值"
+        );
+        assert_eq!(
+            config.ai.temperature,
+            AiConfig::default().temperature,
+            "越界的 temperature 要退回默认值"
+        );
+
+        let warnings = config.load_warnings;
+        assert!(
+            warnings.iter().any(|warning| warning.contains("端口")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|warning| warning.contains("http(s)")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("temperature")),
+            "{warnings:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
