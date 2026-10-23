@@ -1319,8 +1319,36 @@ impl AppView {
                     break;
                 }
             }
+            // 兜底：不管是哪个出口退出的轮询 (锁中毒、信号通道关闭、界面被丢弃)，
+            // 都要把会话从「转换中」放出来，否则「开始」永远禁用、中止也按不动。
+            this.update(cx, |this, cx| this.release_convert_session(job_id, cx))
+                .ok();
         })
         .detach();
+    }
+
+    /// 轮询循环的兜底收尾：只有当前批次还占着会话时才动手。
+    ///
+    /// 后台线程可能还在跑，所以在放行的同时把取消置位，让它在下个检查点收尾；
+    /// 状态栏说清「已释放界面」而不是假装转换成功。
+    fn release_convert_session(&mut self, job_id: u64, cx: &mut Context<Self>) {
+        if self.convert.session.active() != Some(job_id) {
+            return;
+        }
+        if let Some(cancel) = &self.convert.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.convert.session.finish();
+        self.convert.cancel = None;
+        self.convert.pause_signal = None;
+        self.set_convert_preset_enabled(true, cx);
+        let output_disabled = self.convert.source_mode;
+        self.convert
+            .output
+            .update(cx, |field, cx| field.set_disabled(output_disabled, cx));
+        self.set_subtitle_selects_disabled(false, cx);
+        self.set_status("转换轮询中断，已释放界面；后台会在下一个检查点收尾", cx);
+        cx.notify();
     }
 
     /// 把一次轮询快照写进界面；返回是否继续轮询。
@@ -1416,6 +1444,12 @@ impl AppView {
             return;
         }
         if !self.convert.session.request_pause() {
+            let message = if self.convert.session.cancelled() {
+                "正在中止转换，无法暂停"
+            } else {
+                "已经在暂停中，当前文件跑完就会停下"
+            };
+            self.set_status(message, cx);
             return;
         }
         if let Some(pause) = &self.convert.pause_signal {
@@ -1460,6 +1494,7 @@ impl AppView {
             return;
         }
         if !self.convert.session.request_abort() {
+            self.set_status("正在中止转换，请稍候", cx);
             return;
         }
         if let Some(cancel) = &self.convert.cancel {

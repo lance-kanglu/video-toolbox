@@ -52,6 +52,9 @@ const STDERR_TAIL: usize = 8;
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// 抽取内封字幕的预算：与探测同一口径，坏文件或网络盘卡住时不能把批次拖死。
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 进度持续这么久没有一行更新就判定转换停滞：ffmpeg 卡在网络盘或死锁时，
+/// 不能让它把整个批次永远挂在「转换中」。
+const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// 临时字幕文件的序号：与进程号拼在一起，避免同一进程内重名。
 static TEMP_SUBTITLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -263,6 +266,10 @@ impl ConvertSession {
         self.core.start()
     }
 
+    pub fn active(&self) -> Option<u64> {
+        self.core.active()
+    }
+
     pub fn running(&self) -> bool {
         self.core.active().is_some()
     }
@@ -271,7 +278,6 @@ impl ConvertSession {
         self.pausing
     }
 
-    #[cfg(test)]
     pub fn cancelled(&self) -> bool {
         self.core.is_terminating()
     }
@@ -583,7 +589,7 @@ pub fn spawn_batch(
                 if pause.load(Ordering::SeqCst) {
                     break;
                 }
-                match run_job(&ffmpeg, &params, job, &state, &cancel) {
+                match run_job(&ffmpeg, &params, job, &state, &cancel, STALL_TIMEOUT) {
                     ConvertStatus::Done => done += 1,
                     ConvertStatus::Failed => failed += 1,
                     ConvertStatus::Cancelled => cancelled += 1,
@@ -665,6 +671,33 @@ impl Drop for ChildGuard {
             let _ = self.0.wait();
         }
     }
+}
+
+/// 等待 ffmpeg 的出口：正常退出、用户中止、看门狗判定停滞、等待本身失败。
+enum WaitExit {
+    Exited,
+    Cancelled,
+    Stalled,
+    Failed(String),
+}
+
+/// 看门狗文案：秒数超过一分钟时换算成分钟，日志与界面都更好读。
+fn stall_message(timeout: Duration) -> String {
+    let seconds = timeout.as_secs();
+    let span = if seconds >= 60 {
+        format!("{} 分钟", seconds / 60)
+    } else {
+        format!("{seconds} 秒")
+    };
+    format!("转换停滞：{span}没有进度更新，已终止 FFmpeg")
+}
+
+/// 当前时间的毫秒表示，只用来做「多久没动静」的差值。
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 上次异常退出 (被杀 / 崩溃) 留下的临时字幕：只清理 24 小时前的。
@@ -781,6 +814,7 @@ fn run_job(
     job: ConvertJob,
     state: &Arc<Mutex<BatchState>>,
     cancel: &Arc<AtomicBool>,
+    stall_timeout: Duration,
 ) -> ConvertStatus {
     let name = job
         .source
@@ -883,10 +917,15 @@ fn run_job(
         .lock()
         .map(|state| state.signal.clone())
         .unwrap_or_default();
+    // 看门狗的活动时间戳：进度线程每读到一行就刷新，主循环按它判断「有没有动静」。
+    let activity = Arc::new(AtomicU64::new(now_millis()));
+    let progress_activity = activity.clone();
     let progress_thread = child.0.stdout.take().map(|stream| {
         let row = job.row.clone();
         let duration = job.duration;
-        std::thread::spawn(move || read_progress(stream, row, duration, progress_signal))
+        std::thread::spawn(move || {
+            read_progress(stream, row, duration, progress_signal, progress_activity)
+        })
     });
     let log_thread = child.0.stderr.take().map(|stream| {
         let state = state.clone();
@@ -895,22 +934,32 @@ fn run_job(
         std::thread::spawn(move || read_stderr(stream, state, tail, name))
     });
 
-    let mut wait_error = None;
-    let cancelled = loop {
+    let mut exit = WaitExit::Exited;
+    loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.0.kill();
-            break true;
+            exit = WaitExit::Cancelled;
+            break;
         }
         match child.0.try_wait() {
-            Ok(Some(_)) => break false,
-            Ok(None) => std::thread::sleep(CANCEL_POLL),
+            Ok(Some(_)) => break,
             Err(error) => {
-                wait_error = Some(format!("等待 FFmpeg 失败 ({error})"));
                 let _ = child.0.kill();
-                break false;
+                exit = WaitExit::Failed(format!("等待 FFmpeg 失败 ({error})"));
+                break;
             }
+            Ok(None) => {}
         }
-    };
+        // 看门狗：进度线程长时间没有任何新行，说明 ffmpeg 卡住了。
+        if now_millis().saturating_sub(activity.load(Ordering::Relaxed))
+            >= stall_timeout.as_millis() as u64
+        {
+            let _ = child.0.kill();
+            exit = WaitExit::Stalled;
+            break;
+        }
+        std::thread::sleep(CANCEL_POLL);
+    }
     let status = child.0.wait().ok();
     if let Some(handle) = progress_thread {
         let _ = handle.join();
@@ -919,7 +968,7 @@ fn run_job(
         let _ = handle.join();
     }
 
-    if cancelled {
+    if let WaitExit::Cancelled = exit {
         // 中止时 ffmpeg 已经写了一半的 `.part` 不能留，否则会一直躺在输出目录里。
         let _ = std::fs::remove_file(&part);
         set_row_and_bump(state, &job.row, |row| {
@@ -933,7 +982,12 @@ fn run_job(
         return ConvertStatus::Cancelled;
     }
 
-    if let Some(message) = wait_error {
+    let exit_message = match exit {
+        WaitExit::Stalled => Some(stall_message(stall_timeout)),
+        WaitExit::Failed(message) => Some(message),
+        _ => None,
+    };
+    if let Some(message) = exit_message {
         let _ = std::fs::remove_file(&part);
         crate::logger::error(format!("转换失败：{name} · {message}"));
         set_row_and_bump(state, &job.row, |row| {
@@ -1012,11 +1066,14 @@ fn read_progress(
     row: Arc<Mutex<RowState>>,
     duration: Option<f64>,
     signal: ProgressSignal,
+    activity: Arc<AtomicU64>,
 ) {
     let reader = BufReader::new(stream);
     let mut elapsed: Option<f64> = None;
     let mut speed: Option<f64> = None;
     for line in reader.lines().map_while(Result::ok) {
+        // 任何一行都算「ffmpeg 还活着」，看门狗按这个时间戳判断停滞。
+        activity.store(now_millis(), Ordering::Relaxed);
         if parse_progress_line(&line, &mut elapsed, &mut speed)
             && let Ok(mut row) = row.lock()
         {
@@ -1380,7 +1437,14 @@ mod tests {
             subtitle: None,
         };
 
-        let status = super::run_job(&ffmpeg, &params(), job, &state, &cancel);
+        let status = super::run_job(
+            &ffmpeg,
+            &params(),
+            job,
+            &state,
+            &cancel,
+            super::STALL_TIMEOUT,
+        );
         assert_eq!(
             status,
             ConvertStatus::Done,
@@ -1432,12 +1496,84 @@ mod tests {
             subtitle: None,
         };
 
-        let status = super::run_job(&ffmpeg, &params(), job, &state, &cancel);
+        let status = super::run_job(
+            &ffmpeg,
+            &params(),
+            job,
+            &state,
+            &cancel,
+            super::STALL_TIMEOUT,
+        );
         assert_eq!(status, ConvertStatus::Failed);
         assert!(!output.exists(), "失败不能留下最终文件");
         assert!(!super::part_path(&output).exists(), "失败后不能留下 .part");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ffmpeg 卡住不出进度时，看门狗必须自己收尾并把界面从「转换中」放出来。
+    #[test]
+    #[cfg(windows)]
+    fn a_stalled_ffmpeg_is_killed_by_the_watchdog() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-stalled-ffmpeg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 只在 cmd 里自旋，不拉子进程：kill 后管道立刻关闭，join 不会卡住。
+        let ffmpeg = dir.join("hang-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            "@echo off
+:loop
+goto loop
+",
+        )
+        .unwrap();
+        let output = dir.join("out_结果.mp4");
+        let row = Arc::new(Mutex::new(RowState::default()));
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = super::ConvertJob {
+            row: row.clone(),
+            source: dir.join("source.mkv"),
+            output: output.clone(),
+            duration: Some(10.),
+            subtitle: None,
+        };
+
+        let started = Instant::now();
+        let status = super::run_job(
+            &ffmpeg,
+            &params(),
+            job,
+            &state,
+            &cancel,
+            Duration::from_millis(300),
+        );
+        assert_eq!(status, ConvertStatus::Failed);
+        assert!(
+            row.lock().unwrap().error.contains("转换停滞"),
+            "错误里应说明停滞：{}",
+            row.lock().unwrap().error
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "看门狗应在超时后立即收尾，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(!output.exists(), "停滞不能留下最终文件");
+        assert!(!super::part_path(&output).exists(), "停滞不能留下 .part");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_documented_stall_timeout_is_5_minutes() {
+        assert_eq!(super::STALL_TIMEOUT.as_secs(), 300);
     }
 
     #[test]

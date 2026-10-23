@@ -80,7 +80,7 @@
   - 做法：`backup == None` 时跳过写回 (或先复制一份再覆盖)。
   - 验收：锁住 downloads.json 时模拟损坏，原件仍在，日志明确写出「留档失败」。
 
-- [ ] **P1-7 转换页 ffmpeg 主执行无超时、无停滞检测，转换会话缺兜底收尾**
+- [x] **P1-7 转换页 ffmpeg 主执行无超时、无停滞检测，转换会话缺兜底收尾**
   - 现状：`run_job` 的等待循环只有「进程退出」与「用户中止」两个出口 (src/convert.rs:816-831)；「暂停」语义是「当前文件跑完才停」，等于永远停不下来。UI 侧 `ConvertSession` 只在 `poll(finished=true)` 时清 `active`，轮询循环一旦提前退出 (锁中毒时 `let Ok(guard) = state.lock() else { return false }`，src/pages/convert.rs:1300-1302) 就没有任何入口调 `session.finish()`，此时 `abort_convert` 的 `request_abort()` 返回 `false` 且无提示。
   - 风险：批次卡死后界面永久停在「正在中止转换…」或「开始」禁用态，只能重启程序。
   - 做法：按「输出字节 / 进度行持续 N 分钟无增长」做停滞看门狗，超时 kill 并报「转换停滞」；轮询循环的非 Finish 出口强制 `session.finish()`，`pause` / `abort` 的拒绝分支回显原因。
