@@ -1272,6 +1272,7 @@ struct FetchJob {
 }
 
 /// 自带下载器的结果：写完了多少字节，或用户中途点了「终止」。
+#[derive(Debug)]
 enum FetchOutcome {
     Done(u64),
     Cancelled,
@@ -3011,6 +3012,124 @@ mod tests {
         let records: Vec<super::DownloadRecord> = serde_json::from_str(&repaired).unwrap();
         assert_eq!(records.len(), 2);
         assert!(!dir.join("downloads.json.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_403_stream_is_reported_without_leaving_a_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-403-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio.m4a");
+        let (url, server) =
+            serve_once("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        match super::fetch_stream(&fetch_job(url, path.clone())) {
+            Err(super::FetchFailure::Status(403)) => {}
+            other => panic!("403 应当原样报回状态码，实际为 {other:?}"),
+        }
+        assert!(!path.exists(), "403 之后不能留下文件");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 下载 → 合流 → 记录的最小链路，全部用本地假服务与假 ffmpeg 跑完。
+    ///
+    /// 不碰网络、不依赖真实 ffmpeg：HTTP 由 `TcpListener` 回固定字节，
+    /// 合流交给一个「把最后一个参数当输出文件创建出来」的 `.cmd` 替身。
+    #[test]
+    fn a_fake_ffmpeg_merges_streams_and_the_record_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-fake-chain-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 假 ffmpeg：忽略所有参数，只把最后一个参数当成输出文件创建出来。
+        let ffmpeg = dir.join("fake-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            concat!(
+                "@echo off\r\n",
+                "setlocal enabledelayedexpansion\r\n",
+                "set \"LAST=\"\r\n",
+                "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
+                "if not \"!LAST!\"==\"\" copy /y NUL \"!LAST!\" >nul\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+        // 构建下载器只需要两个路径存在；取元数据在这次测试里用不到。
+        let ytdlp = dir.join("fake-yt-dlp.cmd");
+        std::fs::write(&ytdlp, "@echo off\r\nexit /b 0\r\n").unwrap();
+
+        // 两路流各起一个只服务一次的本地 HTTP server。
+        let video_bytes = "fake-video-bytes";
+        let audio_bytes = "fake-audio-bytes";
+        let (video_url, video_server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{video_bytes}",
+            video_bytes.len()
+        ));
+        let (audio_url, audio_server) = serve_once(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{audio_bytes}",
+            audio_bytes.len()
+        ));
+        let video_path = dir.join("video_stream.mp4");
+        let audio_path = dir.join("audio.m4a");
+        super::fetch_stream(&fetch_job(video_url, video_path.clone())).expect("视频流下载");
+        super::fetch_stream(&fetch_job(audio_url, audio_path.clone())).expect("音频流下载");
+        video_server.join().unwrap();
+        audio_server.join().unwrap();
+        assert_eq!(std::fs::read(&video_path).unwrap(), video_bytes.as_bytes());
+        assert_eq!(std::fs::read(&audio_path).unwrap(), audio_bytes.as_bytes());
+
+        // 合流用假 ffmpeg 跑真实的 crate 调用链，最后把记录写盘再读回。
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let output = dir.join("video.mp4");
+        runtime.block_on(async {
+            let downloader = yt_dlp::Downloader::builder(
+                yt_dlp::client::deps::Libraries::new(ytdlp.clone(), ffmpeg.clone()),
+                dir.clone(),
+            )
+            .build()
+            .await
+            .expect("构建下载器");
+            let merged = downloader
+                .combine_audio_and_video_to_path(&audio_path, &video_path, &output)
+                .await
+                .expect("假 ffmpeg 应当能合成");
+            assert_eq!(merged, output);
+            assert!(output.is_file(), "合流产物应当存在");
+        });
+
+        let mut record = super::DownloadRecord::new("https://example.com/fake");
+        record.title = "假服务集成测试".to_string();
+        record.folder = dir.clone();
+        record.video = Some(output.clone());
+        record.audio = Some(audio_path.clone());
+        record.prune_missing_files();
+        assert!(record.has_files());
+
+        let index = dir.join("downloads.json");
+        super::save_records(&index, std::slice::from_ref(&record));
+        let loaded = super::load_records(&index);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].video.as_deref(), Some(output.as_path()));
+        assert_eq!(loaded[0].audio.as_deref(), Some(audio_path.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

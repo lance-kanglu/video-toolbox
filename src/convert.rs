@@ -1083,6 +1083,40 @@ mod tests {
         }
     }
 
+    /// 用假 ffprobe (一个回固定 JSON 的 .cmd) 跑真实的进程调用与解析链路。
+    #[test]
+    #[cfg(windows)]
+    fn a_fake_ffprobe_feeds_probe_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-fake-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffprobe = dir.join("fake-ffprobe.cmd");
+        std::fs::write(
+            &ffprobe,
+            concat!(
+                "@echo off\r\n",
+                "echo {\"streams\":[{\"codec_type\":\"subtitle\",\"codec_name\":\"subrip\",\"tags\":{\"language\":\"zh\",\"title\":\"Test\"}}],\"format\":{\"duration\":\"12.5\",\"format_name\":\"matroska\"}}\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+        let source = dir.join("input.mkv");
+        std::fs::write(&source, b"not a real video").unwrap();
+
+        let info = super::probe_source(&ffprobe, &source).expect("假 ffprobe 应当成功");
+        assert_eq!(info.duration, Some(12.5));
+        assert_eq!(info.subtitles.len(), 1);
+        assert_eq!(info.subtitles[0].codec, "subrip");
+        assert!(info.subtitles[0].text);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn track(ordinal: usize) -> SubtitleTrack {
         SubtitleTrack {
             ordinal,
