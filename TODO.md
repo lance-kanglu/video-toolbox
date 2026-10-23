@@ -62,7 +62,7 @@
   - 做法：所有进入 `RunError::Failed` / `JobOutcome.error` 的字符串在 `execute` 出口统一过 `redact_urls`，`ai.rs` 两处补齐；把脱敏下沉到 `logger::write` 出口兜底，并把 CHANGELOG 的表述改成实际保障范围。
   - 验收：日志与状态栏 grep 不到 `?` 后的查询串、`Bearer ` 与 `sk-`；补一条单测钉住 `redact_urls` 的输入输出。
 
-- [ ] **P1-4 高于当前 schema 版本的配置会被降级改写，未知字段物理删除**
+- [x] **P1-4 高于当前 schema 版本的配置会被降级改写，未知字段物理删除**
   - 现状：`load` 只 warn「未知字段将被忽略」(src/config.rs:160-166)，但 `save()` 无条件写 `version: CONFIG_VERSION` (src/config.rs:208-210)，serde 解析时未知字段早已丢弃；`downloads.json` 同型：`RecordsFile::new` 固定写 `RECORDS_VERSION` (src/download.rs:2507-2509)。
   - 风险：用旧版本程序打开新版配置后改任意一项设置 (400ms 防抖自动落盘)，新版引入的设置项全部被抹掉、版本号被降级，告警文案还在误导用户「只是忽略」。
   - 做法：`version > 当前` 时改为只读或另存备份，拒绝覆盖原文件；文案改成「保存会删除未知字段」。

@@ -2517,18 +2517,15 @@ fn current_records_version() -> u32 {
 }
 
 impl RecordsFile {
-    fn new(records: Vec<DownloadRecord>) -> Self {
-        Self {
-            version: RECORDS_VERSION,
-            records,
-        }
+    fn with_version(version: u32, records: Vec<DownloadRecord>) -> Self {
+        Self { version, records }
     }
 
     /// 读入前的版本处理：更高版本只提示，低版本按当前版本补齐。
     fn prepare(mut self) -> Self {
         if self.version > RECORDS_VERSION {
             crate::logger::warn(format!(
-                "下载记录版本 {} 高于本程序支持的 {RECORDS_VERSION}，未知字段将被忽略",
+                "下载记录版本 {} 高于本程序支持的 {RECORDS_VERSION}；未知字段会被忽略，写回时这些字段会丢失",
                 self.version
             ));
         }
@@ -2629,15 +2626,31 @@ fn balanced_object_end(text: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// 读出现有记录文件的版本号；文件不存在或读不出来时返回 `None`。
+fn existing_records_version(path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok())
+}
+
 /// 写回下载记录：先写同目录的临时文件，再原子替换，避免写一半留下坏 JSON。
 pub fn save_records(path: &Path, records: &[DownloadRecord]) {
-    let text = match serde_json::to_string_pretty(&RecordsFile::new(records.to_vec())) {
-        Ok(text) => text,
-        Err(error) => {
-            crate::logger::error(format!("下载记录序列化失败：{error}"));
-            return;
-        }
-    };
+    // 更高版本的记录文件保留它原来的版本号：降级写回会让新版本程序认不出
+    // 自己写过什么，也会掩盖「未知字段已经丢了」这件事。
+    let version = existing_records_version(path)
+        .unwrap_or(RECORDS_VERSION)
+        .max(RECORDS_VERSION);
+    let text =
+        match serde_json::to_string_pretty(&RecordsFile::with_version(version, records.to_vec())) {
+            Ok(text) => text,
+            Err(error) => {
+                crate::logger::error(format!("下载记录序列化失败：{error}"));
+                return;
+            }
+        };
     if let Some(parent) = path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
     {
@@ -3390,6 +3403,42 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"version\": 1"));
         assert!(text.contains("\"records\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_records_version_is_not_downgraded_on_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-newer-records-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let mut record = super::DownloadRecord::new("https://example.com/future");
+        record.title = "新版本记录".to_string();
+        let text = format!(
+            r#"{{"version":99,"records":[{}],"future_field":true}}"#,
+            serde_json::to_string(&record).unwrap()
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let loaded = load_records(&path);
+        assert_eq!(loaded.len(), 1, "更高版本里的已知字段仍要读出来");
+        assert_eq!(loaded[0].title, "新版本记录");
+
+        // 写回时保留 99：降级成 1 会让新版本程序认不出这份文件。
+        save_records(&path, &loaded);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 99"), "版本号不能被降级：{text}");
+        assert!(
+            !text.contains("\"version\": 1,"),
+            "版本号不能被降级：{text}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

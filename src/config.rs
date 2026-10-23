@@ -124,6 +124,9 @@ pub struct Config {
     pub dir: PathBuf,
     /// 读取时发现的问题；main 初始化日志后逐条写进去，别在 init 之前静默丢掉。
     pub load_warnings: Vec<String>,
+    /// 只读：配置版本高于本程序，或原文件读不出来。此时拒绝 `save`，避免把新版本
+    /// 字段抹掉、把版本号降级，或用默认值覆盖用户还没修好的原件。
+    read_only: bool,
     pub ffmpeg: Option<String>,
     pub ffprobe: Option<String>,
     pub mediainfo: Option<String>,
@@ -151,20 +154,57 @@ impl Config {
             dir,
             ..Default::default()
         };
-        if let Ok(text) = std::fs::read_to_string(config.path()) {
-            // 整份反序列化失败时退到逐字段读取：某个字段类型不对不该让其它设置一起复位。
-            let file = match serde_json::from_str::<ConfigFile>(&text) {
-                Ok(file) => file,
-                Err(_) => ConfigFile::salvage(&text),
-            };
-            if file.version > CONFIG_VERSION {
+        let path = config.path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return config,
+            Err(error) => {
+                // 读不出来时不能拿默认值覆盖原件：先只读，等用户修好文件。
+                config.read_only = true;
                 config.load_warnings.push(format!(
-                    "配置版本 {} 高于本程序支持的 {CONFIG_VERSION}，未知字段将被忽略",
-                    file.version
+                    "读取配置 {} 失败：{error}；本次使用默认配置，且不会写回原文件",
+                    path.display()
                 ));
+                return config;
             }
-            config.apply(ConfigFile::prepare(file));
+        };
+
+        // 连 JSON 对象都不是 (被截断、写坏)：把原件改名留档再按默认值启动。
+        // 留档失败时保持只读，绝不覆盖用户唯一的一份原件。
+        if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+            match preserve_corrupt_config(&path) {
+                Some(backup) => config.load_warnings.push(format!(
+                    "配置文件损坏，已留档为 {}；本次使用默认配置",
+                    backup.display()
+                )),
+                None => {
+                    config.read_only = true;
+                    config.load_warnings.push(
+                        "配置文件损坏且留档失败；本次使用默认配置，且不会写回原文件".to_string(),
+                    );
+                }
+            }
+            return config;
         }
+
+        // 整份反序列化失败时退到逐字段读取：某个字段类型不对不该让其它设置一起复位。
+        let file = match serde_json::from_str::<ConfigFile>(&text) {
+            Ok(file) => file,
+            Err(error) => {
+                config.load_warnings.push(format!(
+                    "配置文件有字段无法解析 ({error})；坏字段已退回默认值，其余设置照常读取"
+                ));
+                ConfigFile::salvage(&text)
+            }
+        };
+        if file.version > CONFIG_VERSION {
+            config.read_only = true;
+            config.load_warnings.push(format!(
+                "配置版本 {} 高于本程序支持的 {CONFIG_VERSION}；为避免丢失新版本的字段，本次运行不会写回 config.json",
+                file.version
+            ));
+        }
+        config.apply(ConfigFile::prepare(file));
         config
     }
 
@@ -206,6 +246,11 @@ impl Config {
     ///
     /// 失败把原因交回调用方：配置写不进去时界面要提示一次，不能只进日志。
     pub fn save(&self) -> Result<(), String> {
+        if self.read_only {
+            return Err(
+                "配置为只读 (版本高于本程序或原文件无法读取)，未写回 config.json".to_string(),
+            );
+        }
         let file = ConfigFile {
             version: CONFIG_VERSION,
             ffmpeg: self.ffmpeg.clone(),
@@ -256,6 +301,7 @@ impl Default for Config {
         Self {
             dir: default_dir(),
             load_warnings: Vec::new(),
+            read_only: false,
             ffmpeg: None,
             ffprobe: None,
             mediainfo: None,
@@ -366,6 +412,32 @@ impl ConfigFile {
         }
         file
     }
+}
+
+/// 把损坏的配置改名留档；返回留档路径，改名失败时返回 `None`。
+///
+/// 与下载记录同一套做法：留档成功才允许后续按默认值写回新文件，失败就保持只读。
+fn preserve_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    for attempt in 0..100 {
+        let name = if attempt == 0 {
+            format!("config.json.bak-{stamp}")
+        } else {
+            format!("config.json.bak-{stamp}-{attempt}")
+        };
+        let backup = path.with_file_name(name);
+        if backup.exists() {
+            continue;
+        }
+        match std::fs::rename(path, &backup) {
+            Ok(()) => return Some(backup),
+            Err(error) => {
+                crate::logger::error(format!("配置留档到 {} 失败：{error}", backup.display()));
+                return None;
+            }
+        }
+    }
+    None
 }
 
 fn value_of(value: &serde_json::Value, key: &str) -> serde_json::Value {
@@ -552,6 +624,88 @@ mod tests {
             "读到更高版本时要留下提示：{:?}",
             config.load_warnings
         );
+
+        // 只读：改一项设置也写不回去，原文件与版本号都必须原样。
+        assert!(config.read_only, "更高版本的配置必须只读");
+        let mut config = config;
+        config.ai.model = "changed".to_string();
+        assert!(config.save().is_err(), "只读配置不能写回");
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(text.contains("\"version\": 99"), "版本号不能被降级：{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_truncated_config_is_backed_up_and_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-config-corrupt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            "{\"ffmpeg\": \"C:\\tools\\ffmpeg.exe\", \"whisper\": {",
+        )
+        .unwrap();
+
+        let mut config = Config::load_from(dir.clone());
+        assert!(
+            config
+                .load_warnings
+                .iter()
+                .any(|warning| warning.contains("损坏")),
+            "损坏时必须留下提示：{:?}",
+            config.load_warnings
+        );
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("config.json.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "坏文件应当留档一次：{backups:?}");
+        assert!(
+            !dir.join("config.json").exists(),
+            "损坏的原件不该继续占着原路径"
+        );
+
+        // 留档成功后才允许写回一份新的默认配置。
+        config.ai.model = "after-backup".to_string();
+        config.save().expect("留档后应当可以写回");
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(text.contains("after-backup"));
+        assert!(text.contains("\"version\": 1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_config_stays_read_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-config-unreadable-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // 用一个同名目录让 read_to_string 失败：不是「文件不存在」，不能静默重置。
+        std::fs::create_dir_all(dir.join("config.json")).unwrap();
+
+        let config = Config::load_from(dir.clone());
+        assert!(
+            config
+                .load_warnings
+                .iter()
+                .any(|warning| warning.contains("读取配置")),
+            "读不到配置时要留下提示：{:?}",
+            config.load_warnings
+        );
+        assert!(config.read_only, "读不到原件时必须保持只读");
+        assert!(config.save().is_err(), "读不到原件时不能拿默认值覆盖它");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
