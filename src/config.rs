@@ -122,6 +122,8 @@ impl AiConfig {
 
 pub struct Config {
     pub dir: PathBuf,
+    /// 读取时发现的问题；main 初始化日志后逐条写进去，别在 init 之前静默丢掉。
+    pub load_warnings: Vec<String>,
     pub ffmpeg: Option<String>,
     pub ffprobe: Option<String>,
     pub mediainfo: Option<String>,
@@ -141,6 +143,10 @@ impl Config {
     /// 读取配置；目录或文件缺失、内容损坏都退回默认值。
     pub fn load() -> Self {
         let dir = config_dir_from_args(std::env::args().skip(1)).unwrap_or_else(default_dir);
+        Self::load_from(dir)
+    }
+
+    fn load_from(dir: PathBuf) -> Self {
         let mut config = Self {
             dir,
             ..Default::default()
@@ -151,6 +157,12 @@ impl Config {
                 Ok(file) => file,
                 Err(_) => ConfigFile::salvage(&text),
             };
+            if file.version > CONFIG_VERSION {
+                config.load_warnings.push(format!(
+                    "配置版本 {} 高于本程序支持的 {CONFIG_VERSION}，未知字段将被忽略",
+                    file.version
+                ));
+            }
             config.apply(ConfigFile::prepare(file));
         }
         config
@@ -243,6 +255,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             dir: default_dir(),
+            load_warnings: Vec::new(),
             ffmpeg: None,
             ffprobe: None,
             mediainfo: None,
@@ -283,12 +296,6 @@ fn current_config_version() -> u32 {
 impl ConfigFile {
     /// 读入前的版本处理：更高版本只提示，低版本按当前版本补齐。
     fn prepare(mut file: Self) -> Self {
-        if file.version > CONFIG_VERSION {
-            crate::logger::warn(format!(
-                "配置版本 {} 高于本程序支持的 {CONFIG_VERSION}，未知字段将被忽略",
-                file.version
-            ));
-        }
         file.migrate();
         file
     }
@@ -518,6 +525,34 @@ mod tests {
         let file = ConfigFile::salvage(r#"{"ffprobe": "/tools/ffprobe"}"#);
         assert_eq!(file.version, 1);
         assert_eq!(file.ffprobe.as_deref(), Some("/tools/ffprobe"));
+    }
+
+    #[test]
+    fn a_newer_config_version_is_reported_after_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-config-version-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"version": 99, "ffmpeg": "/tools/ffmpeg"}"#,
+        )
+        .unwrap();
+        let config = Config::load_from(dir.clone());
+        assert_eq!(config.ffmpeg.as_deref(), Some("/tools/ffmpeg"));
+        assert!(
+            config
+                .load_warnings
+                .iter()
+                .any(|warning| warning.contains("99")),
+            "读到更高版本时要留下提示：{:?}",
+            config.load_warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

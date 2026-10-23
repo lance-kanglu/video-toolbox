@@ -34,6 +34,10 @@ fn main() {
     logger::init(&config.dir);
     // 窗口子系统没有控制台：panic 必须进日志，否则只剩一句「线程异常退出」。
     logger::install_panic_hook();
+    // 配置在 logger 初始化前就读完了，版本提示在这里补写。
+    for warning in &config.load_warnings {
+        logger::warn(warning);
+    }
     logger::info(format!(
         "启动 v{} · 配置目录 {}",
         env!("CARGO_PKG_VERSION"),
