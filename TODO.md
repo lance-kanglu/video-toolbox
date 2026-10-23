@@ -180,7 +180,7 @@
   - 风险：拼接、删除、转义这些最容易回归的边角改坏不会被发现。
   - 做法：用 `.cmd` 假 ffmpeg 补「退出码非零、输出垃圾、写 0 字节输出、被 kill」四类用例；`redownload` 照 `a_fake_ffmpeg_merges_streams…` 的路子补一套假服务用例。
 
-- [ ] **P2-18 注释错位与跨页耦合**
+- [x] **P2-18 注释错位与跨页耦合**
   - 现状：`logger.rs:6` 的「托盘是进程级的全局单例」疑为「落盘」笔误，`logger.rs:26-27` 描述的是 `init` 却挂在 `log_file` 上；`main.rs:103` 行尾注释挂在 `apply_mica` 行，实际描述的是下一行；`pages/convert.rs:1472` 的「改一行共享状态」错挂在 `output_ready` 上；`pages/settings.rs:540-541` 两行互相矛盾；设置页直接读写 `self.convert.output` 的文本与禁用态，靠字符串比较维持一致 (src/pages/settings.rs:629-643)。
   - 做法：注释移回对应函数；把「输出目录」的归属权收回外壳或转换页，暴露窄接口。
 

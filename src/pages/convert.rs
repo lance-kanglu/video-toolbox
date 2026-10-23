@@ -743,6 +743,26 @@ fn convert_echo_section(
         .into_any_element()
 }
 
+/// 「输出目录」的读写都留在转换页：设置页只问「要不要跟随默认值」，不直接改控件。
+impl ConvertPageState {
+    /// 输出框是否还跟着「默认转换目录」：空着或停在旧默认值，且没有任务占用。
+    pub(crate) fn output_follows_default(&self, previous_default: &str, cx: &App) -> bool {
+        if self.session.running() || self.source_mode {
+            return false;
+        }
+        let current = field_text(&self.output, cx).trim().to_string();
+        current.is_empty() || current == previous_default
+    }
+
+    /// 把输出框的文本换成新的默认目录。
+    pub(crate) fn set_output_dir_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let input = field_input(&self.output, cx);
+        input.update(cx, |state, cx| {
+            state.set_value(text.to_string(), window, cx)
+        });
+    }
+}
+
 /// 「滚动到底」：把整个右栏滚动容器的位置移到最底部。
 impl AppView {
     pub(crate) fn scroll_convert_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -1519,7 +1539,6 @@ impl AppView {
     }
 }
 
-/// 改一行共享状态。
 /// 目标文件已存在且非空：按「已存在，跳过」处理，避免覆盖用户的结果。
 fn output_ready(path: &Path) -> bool {
     path.metadata()

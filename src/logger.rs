@@ -3,7 +3,7 @@
 //! 只记排障要用的东西 —— 启动环境、每个工具解析到的路径、任务的阶段与失败原因 ——
 //! 不记逐帧进度。文件超过 2 MB 就轮转成 `video-toolbox.1.log`，只留一份旧档。
 //!
-//! 托盘是进程级的全局单例：`init` 由 `main` 在读完配置后调用一次；单元测试不初始化，
+//! 落盘是进程级的全局单例：`init` 由 `main` 在读完配置后调用一次；单元测试不初始化，
 //! 所有写日志的调用自动变成空操作。
 
 use crate::session::LockExt as _;
@@ -26,12 +26,14 @@ static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
 /// 日志目录单独存一份：panic hook 在锁被占用时要绕过 SINK 直接追加。
 static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// 打开 (必要时创建) 日志文件；目录不存在就补建。重复调用只生效第一次。
 /// 日志文件位置；界面「打开日志」与测试共用。
 pub fn log_file(config_dir: &Path) -> PathBuf {
     config_dir.join("logs").join(FILE_NAME)
 }
 
+/// 打开 (必要时创建) 日志文件；目录不存在就补建。重复调用只生效第一次。
+///
+/// 配置目录不可写时退到 `%TEMP%\video-toolbox-logs`，至少让 panic 现场留得下来。
 pub fn init(config_dir: &Path) {
     if SINK.get().is_some() {
         return;

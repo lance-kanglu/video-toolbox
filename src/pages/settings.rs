@@ -4,7 +4,7 @@
 //! 四节都是滚动容器的直接子元素，点导航项就按子元素下标滚到对应一节；
 //! 导航、右栏滚动容器与每一节的骨架都与下载页共用 `pages` 里的同一套构件。
 
-use crate::app::{AppView, ToolField, field_input, field_text, text_area, text_field};
+use crate::app::{AppView, ToolField, field_input, text_area, text_field};
 use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
@@ -537,7 +537,6 @@ impl AppView {
         self.set_status(format!("已打开配置目录 {}", dir.display()), cx);
     }
 
-    /// 三个下拉菜单的变化都落在共享状态实体上，这里把它回写成配置。
     /// 下拉菜单回调：按选项下标回写配置。
     pub(crate) fn set_whisper_index(
         &mut self,
@@ -626,17 +625,12 @@ impl AppView {
         let previous_default = self.config.convert_dir().display().to_string();
         self.config.convert_dir = stored;
         let new_default = self.config.convert_dir().display().to_string();
-        let current = field_text(&self.convert.output, cx).trim().to_string();
-        let follow = !self.convert.session.running()
-            && !self.convert.source_mode
-            && (current.is_empty() || current == previous_default);
-        if follow {
+        // 具体判断与写入都交给转换页：「输出目录」的归属权不在设置页。
+        if self.convert.output_follows_default(&previous_default, cx) {
+            let new_default = new_default.clone();
             cx.spawn(async move |this, cx| {
                 this.update_in(cx, |this, window, cx| {
-                    let input = field_input(&this.convert.output, cx);
-                    input.update(cx, |state, cx| {
-                        state.set_value(new_default.clone(), window, cx);
-                    });
+                    this.convert.set_output_dir_text(&new_default, window, cx);
                 })
                 .ok();
             })
@@ -667,14 +661,8 @@ impl AppView {
                     this.config.convert_dir = Some(text.clone());
                     let input = field_input(&this.settings.convert_dir, cx);
                     input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    if !this.convert.session.running() && !this.convert.source_mode {
-                        let current = field_text(&this.convert.output, cx).trim().to_string();
-                        if current.is_empty() || current == previous_default {
-                            let output = field_input(&this.convert.output, cx);
-                            output.update(cx, |state, cx| {
-                                state.set_value(text.clone(), window, cx);
-                            });
-                        }
+                    if this.convert.output_follows_default(&previous_default, cx) {
+                        this.convert.set_output_dir_text(&text, window, cx);
                     }
                     this.save_config_now(format!("转换保存目录已设为 {text}"), cx);
                 })

@@ -100,7 +100,8 @@ fn main() {
                 cx,
                 move |window, cx| {
                     // 挂材质要排在界面构造之前：界面里的主题同步会读 mica_active()。
-                    platform::apply_mica(window); // 记录本配置目录的窗口 PID，第二次启动按它精确激活这一份。
+                    platform::apply_mica(window);
+                    // 记录本配置目录的窗口 PID，第二次启动按它精确激活这一份。
                     platform::record_instance_window(window, &config.dir);
 
                     // 主题 + 系统主题色 + 根表面处理；返回内容区要用的不透明调色板。
