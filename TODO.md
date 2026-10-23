@@ -187,7 +187,7 @@
   - 做法：README 明示明文存储；可选 DPAPI；日志去掉 query 中的签名 / tracking 参数与 cookie 值。
   - 验收：日志 grep 不到 key、cookie 与签名参数。
 
-- [ ] **P2-8 日志轮转失败可见**
+- [x] **P2-8 日志轮转失败可见**
   - 现状：[logger.rs](src/logger.rs#L72) 的 `rename` 失败时静默继续写超大文件。
   - 做法：失败记一条 ERROR 并回退到截断或换名。
   - 验收：锁住日志文件时轮转失败有记录。

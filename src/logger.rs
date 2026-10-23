@@ -109,7 +109,7 @@ fn write(level: &str, message: &str) {
     let _ = sink.file.flush();
 }
 
-/// 超过上限就把当前文件改名成 `.1`，再开一个空的继续写。
+/// 超过上限就把当前文件改名成 `.1`；换名失败时退到时间戳名或截断，并留下记录。
 fn rotate_if_needed(sink: &mut Sink) {
     let path = sink.dir.join(FILE_NAME);
     let too_big = std::fs::metadata(&path)
@@ -118,10 +118,58 @@ fn rotate_if_needed(sink: &mut Sink) {
     if !too_big {
         return;
     }
-    if std::fs::rename(&path, sink.dir.join(ROTATED_NAME)).is_ok()
-        && let Ok(file) = open(&sink.dir)
-    {
-        sink.file = file;
+    rotate(sink);
+}
+
+/// 执行一次轮转。失败不能让日志无限增长，也不能静默失败。
+fn rotate(sink: &mut Sink) {
+    let path = sink.dir.join(FILE_NAME);
+    if std::fs::rename(&path, sink.dir.join(ROTATED_NAME)).is_ok() {
+        if let Ok(file) = open(&sink.dir) {
+            sink.file = file;
+        }
+        return;
+    }
+
+    // `.1` 可能正被别的进程占用：换一个带时间戳的名字再试。
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    let fallback = sink.dir.join(format!("video-toolbox.{stamp}.log"));
+    match std::fs::rename(&path, &fallback) {
+        Ok(()) => {
+            if let Ok(file) = open(&sink.dir) {
+                sink.file = file;
+            }
+            error(format!(
+                "日志轮转失败：{} 无法改名为 {}，已改用 {}",
+                path.display(),
+                ROTATED_NAME,
+                fallback.display()
+            ));
+        }
+        Err(rename_error) => {
+            // 两个名字都换不了：截断当前文件，至少保证体积不继续膨胀。
+            match OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(
+                        file,
+                        "{stamp} ERROR 日志轮转失败：{rename_error}；已截断当前文件"
+                    );
+                    sink.file = file;
+                }
+                Err(truncate_error) => {
+                    // 连截断都做不到：把错误写进当前句柄，继续用旧文件。
+                    let _ = writeln!(
+                        sink.file,
+                        "{stamp} ERROR 日志轮转失败：{rename_error}；截断也失败：{truncate_error}；继续写当前文件"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -141,5 +189,53 @@ mod tests {
         // 非字符串 payload 不能把进程再吓一跳，给一句可检索的占位。
         let other: Box<dyn Any + Send> = Box::new(42u32);
         assert!(panic_payload(&*other).contains("未知类型"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod rotate_tests {
+    use super::{Sink, open, rotate};
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    #[test]
+    fn a_locked_log_falls_back_and_records_the_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-log-rotate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video-toolbox.log");
+        std::fs::write(&path, b"old\n").unwrap();
+
+        // 不含 FILE_SHARE_DELETE 的句柄会让 rename 失败，正好模拟「日志被占用」。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
+        let mut sink = Sink {
+            dir: dir.clone(),
+            file: open(&dir).unwrap(),
+        };
+        rotate(&mut sink);
+        drop(lock);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("日志轮转失败"),
+            "轮转失败必须留下记录：{text}"
+        );
+
+        // 轮转失败后仍要能继续写，不能把日志通道弄丢。
+        sink.file.write_all(b"next line\n").unwrap();
+        sink.file.flush().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("next line"), "轮转后应能继续写：{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
