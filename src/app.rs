@@ -1188,7 +1188,13 @@ impl AppView {
             .text_color(palette.status_text)
             .border_t_1()
             .border_color(palette.border)
-            .child(div().flex_1().min_w(px(0.)).truncate().child(self.status.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(self.status.clone()),
+            )
             .child(
                 h_flex()
                     .flex_shrink_0()
