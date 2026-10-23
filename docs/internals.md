@@ -62,3 +62,23 @@
 下载占 2%~70%，转写 74%，总结 88%，完成 100%；常量在 `src/download.rs` 顶部。
 下载内部按字节线性插值，未知总量时 `JobState.indeterminate` 让进度条走不确定动画，
 不拿当前字节冒充总量。转写 / 总结不可量化，只给阶段锚点。
+
+## 依赖与工具链策略
+
+- `Cargo.lock` 进仓库，发布与 CI 都按锁定版本构建；日常不要跑 `cargo update`。
+- 普通依赖用语义化版本 (如 `gpui-kit = "0.7.3"`、`yt-dlp = "2.9.0"`)；`Cargo.lock`
+  负责锁定实际小版本。
+- `gpui-kit-skeuomorph` 按 git `rev` 锁定，因为它与本项目的组件用法一起演进，
+  上游还没有可依赖的稳定版本号；锁 rev 可以保证换机器、换时间构建出的界面一致。
+- 发布工具链由 `rust-toolchain.toml` 固定为 1.96.1；`Cargo.toml` 的 `rust-version`
+  是 MSRV (当前 1.95)，两者含义不同，验证方式见 README「具体步骤」。
+
+### 升级 `gpui-kit-skeuomorph` 的三步
+
+1. 在组件库仓库提交改动并 push，记下新的 commit hash。
+2. 把 `Cargo.toml` 里 `gpui-kit-skeuomorph` 的 `rev` 改成新 hash，再执行
+   `cargo build` 让 `Cargo.lock` 跟着更新。
+3. 跑 `utils/check.ps1` 与四页 GUI 冒烟；通过后提交 `Cargo.toml` 与 `Cargo.lock`。
+
+不要在没有改 `rev` 的情况下用 `cargo update` 追这个库：`rev` 是硬锁，
+`cargo update` 不会越过它，只会给人「已经升级」的错觉。

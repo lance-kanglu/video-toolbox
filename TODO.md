@@ -161,7 +161,7 @@
   - 做法：固定发布工具链，`rust-version` 作为 MSRV 单独说明两者关系。
   - 验收：新机器 `cargo build` 不因工具链漂移失败；MSRV 有验证方式。
 
-- [ ] **P2-3 git rev 依赖策略**
+- [x] **P2-3 git rev 依赖策略**
   - 现状：[Cargo.toml](Cargo.toml#L18) 锁 `gpui-kit-skeuomorph` 的 rev，无 tag、无 vendor。
   - 做法：上游打 tag 则改 tag；否则保留 rev + 在 AGENTS 写升级步骤；评估 `cargo vendor` 是否值得。
   - 验收：断网或上游改名时，构建失败原因可读。
