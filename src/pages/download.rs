@@ -1228,9 +1228,57 @@ impl AppView {
 }
 
 /// 从剪贴板文本里取出第一条 http(s) 链接；普通文本返回 `None`。
+/// 从剪贴板文本里找出第一条 http(s) 链接。
+///
+/// 抖音的分享文案形如「3.58 复制打开抖音，看看【…】 https://v.douyin.com/xxx/
+/// 复制此链接…」：链接可能独占一行，也可能夹在文案中间。按行扫描，取每条里第一条
+/// 链接，到空白或中文句读为止。
 fn clipboard_link(text: &str) -> Option<String> {
-    let text = text.lines().next()?.trim();
-    (text.starts_with("http://") || text.starts_with("https://")).then(|| text.to_string())
+    text.lines().find_map(http_link_in)
+}
+
+/// 一行里的第一条 http(s) 链接；没有就返回 `None`。
+fn http_link_in(line: &str) -> Option<String> {
+    let start = line
+        .find("http://")
+        .into_iter()
+        .chain(line.find("https://"))
+        .min()?;
+    let tail = &line[start..];
+    let end = tail
+        .find(|ch: char| ch.is_whitespace() || is_url_stop(ch))
+        .unwrap_or(tail.len());
+    let url = &tail[..end];
+    // 只有协议头不算链接。
+    (url.len() > "https://".len()).then(|| url.to_string())
+}
+
+/// 中文句读与括号：分享文案里紧跟在链接后面的这些字符不属于 URL。
+fn is_url_stop(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '；'
+            | '、'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '「'
+            | '」'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '…'
+            | '"'
+            | '<'
+            | '>'
+    )
 }
 
 /// 渲染总结前只丢掉 Markdown 的第一行，且仅当它是一级标题。
@@ -1366,6 +1414,28 @@ mod tests {
         );
         assert_eq!(clipboard_link("这是一段普通文本"), None);
         assert_eq!(clipboard_link(""), None);
+    }
+
+    #[test]
+    fn douyin_share_text_can_have_the_link_after_the_first_line() {
+        // 分享文案首行是「复制打开抖音…」，链接在第二行。
+        let text = "3.58 复制打开抖音，看看【作者A的作品】\nhttps://v.douyin.com/iRNBho6u/ 复制此链接，打开抖音搜索";
+        assert_eq!(
+            clipboard_link(text),
+            Some("https://v.douyin.com/iRNBho6u/".to_string())
+        );
+
+        // 链接与文案在同一行：取到中文标点为止。
+        assert_eq!(
+            clipboard_link("看看这个 https://www.bilibili.com/video/BV1x，很不错"),
+            Some("https://www.bilibili.com/video/BV1x".to_string())
+        );
+        assert_eq!(
+            clipboard_link("复制打开抖音 https://v.douyin.com/abc/ 直接观看"),
+            Some("https://v.douyin.com/abc/".to_string())
+        );
+        // 只有协议头不算链接。
+        assert_eq!(clipboard_link("https://"), None);
     }
 
     #[test]
