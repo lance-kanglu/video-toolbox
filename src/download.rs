@@ -610,7 +610,7 @@ async fn redownload(
         .map_err(|error| format!("初始化下载器失败：{}", describe(&error)))?;
 
     set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
-    let video = fetch_video(&ytdlp, &record.url, cookies, request.node.as_deref()).await?;
+    let video = fetch_video(&ytdlp, &record.url, cookies, request.node.as_deref(), state).await?;
     check(control)?;
 
     let folder = record.folder.clone();
@@ -820,7 +820,7 @@ async fn download_with(
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
     set_phase(state, Phase::Fetching, 1.5, "正在解析视频信息…");
-    let video = fetch_video(ytdlp, url, cookies, request.node.as_deref()).await?;
+    let video = fetch_video(ytdlp, url, cookies, request.node.as_deref(), state).await?;
     check(control)?;
 
     record.title = clean_title(&video.title, &video.id);
@@ -1859,18 +1859,33 @@ async fn fetch_video(
     url: &str,
     cookies: Option<&Path>,
     node: Option<&Path>,
+    state: &Arc<Mutex<JobState>>,
 ) -> Result<yt_dlp::model::Video, String> {
     match fetch_video_ytdlp(ytdlp, url, cookies, node).await {
         Ok(video) => Ok(video),
         Err(error) if is_douyin_url(url) => {
             crate::logger::warn(format!("yt-dlp 解析抖音失败，改用分享页兜底：{error}"));
+            // 先告诉用户这是上游提取器的已知故障，而不是自己的 cookies 过期。
+            set_phase(
+                state,
+                Phase::Fetching,
+                1.5,
+                "yt-dlp 抖音提取器已知故障，正在走分享页兜底…",
+            );
             match fetch_douyin_video(url, cookies).await {
                 Ok(video) => Ok(video),
-                Err(fallback) => Err(format!("{error}；抖音分享页兜底失败：{fallback}")),
+                Err(fallback) => Err(douyin_fallback_error(&error, &fallback)),
             }
         }
         Err(error) => Err(error),
     }
+}
+
+/// 兜底也失败时把两条原因一起给出，中文说明在前，原始英文错误放在最后。
+fn douyin_fallback_error(original: &str, fallback: &str) -> String {
+    format!(
+        "抖音解析失败：yt-dlp 抖音提取器已知故障；分享页兜底也失败：{fallback}（原始错误：{original}）"
+    )
 }
 
 /// 抖音分享页解析出来的一份视频信息。
@@ -2830,10 +2845,10 @@ mod tests {
     use super::{
         DownloadAction, DownloadQuality, FetchFailure, HttpDownloadError, HttpStream, JobControl,
         JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamLane, StreamProgress,
-        clean_title, cleanup_partial_download, cookie_header_from_text, douyin_id_from_url,
-        douyin_video, host_of, is_direct_url, js_runtime_args, load_records, parse_content_range,
-        parse_douyin_router_data, parse_retry_after, prefer_douyin_hd, sanitize_urls, save_records,
-        stream_lane, stream_referer,
+        clean_title, cleanup_partial_download, cookie_header_from_text, douyin_fallback_error,
+        douyin_id_from_url, douyin_video, host_of, is_direct_url, js_runtime_args, load_records,
+        parse_content_range, parse_douyin_router_data, parse_retry_after, prefer_douyin_hd,
+        sanitize_urls, save_records, stream_lane, stream_referer,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -3018,6 +3033,21 @@ mod tests {
             video.webpage_url.as_deref(),
             Some("https://www.douyin.com/video/7687984383789174035")
         );
+    }
+
+    #[test]
+    fn douyin_fallback_errors_lead_with_the_known_issue() {
+        let message = douyin_fallback_error(
+            "Fresh cookies (not necessarily logged in) are needed",
+            "cookies.txt 里没有可用于 iesdouyin.com 的 cookies",
+        );
+        assert!(
+            message.starts_with("抖音解析失败：yt-dlp 抖音提取器已知故障"),
+            "中文说明要排在最前面：{message}"
+        );
+        assert!(message.contains("分享页兜底也失败"));
+        assert!(message.contains("Fresh cookies"));
+        assert!(message.contains("iesdouyin.com"));
     }
 
     #[test]
