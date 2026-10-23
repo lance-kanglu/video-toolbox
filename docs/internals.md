@@ -43,8 +43,8 @@
 
 - 同一次任务内用 `.part` + `Range` 续传；服务端忽略 Range 回 200 时自动从头重写，
   416 时丢掉断点重试。任务结束或最终失败会清理 `.part`，不跨任务续传。
-- 退避按指数增长，429 优先使用 `Retry-After`（封顶 30 秒）。
-- 代理跟随 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` 环境变量（ureq 默认解析）。
+- 退避按指数增长，429 优先使用 `Retry-After` (封顶 30 秒)。
+- 代理跟随 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` 环境变量 (ureq 默认解析)。
 - 日志只保留主机、格式号与状态码；错误文案落盘前裁掉 URL 查询串，避免
   `upsig=` / `e=` 等签名参数进入日志。
 - 响应体按 `Content-Length` 校验实际字节数；gzip 解压与 chunked 没有可信长度时跳过。
