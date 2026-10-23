@@ -36,9 +36,10 @@ cargo +1.95 check --all-targets            # MSRV 验证
 - 不要给 release profile 加 `panic = "abort"`：下载与转换线程依赖 `catch_unwind`。
 - `gpui-kit-skeuomorph` 按 `rev` 锁死；升级走 [docs/internals.md](docs/internals.md) 的三步，不要只跑 `cargo update`。
 - 发布工具链由 `rust-toolchain.toml` 固定；`Cargo.toml` 的 `rust-version` 是 MSRV，两者不要混用。
-- 日志与状态栏不得写入 API Key、cookies 值或 URL 查询参数；新错误文案先过 `net::redact_urls`。
+- 日志与状态栏不得写入 API Key、cookies 值或 URL 查询参数；新错误文案先过 `net::redact_text`。
 - `config.json` / `downloads.json` 有 schema 版本；改字段时递增版本并在迁移点处理旧文件。
-- 下载队列是单任务产品设计，不要顺手改成并发；终止后界面立即释放会话，旧线程自行收尾。
+  配置版本高于当前时本次运行只读，记录文件写回时保留原版本号，都不要降级写回。
+- 下载队列是单任务产品设计，不要顺手改成并发；终止后会话保持到旧线程交回结果，别提前放行。
 - 配置编辑走 `schedule_config_save` 的 400 毫秒防抖，连续输入只在停手后由状态栏提示一次。
 
 ## 构建细节与图标
