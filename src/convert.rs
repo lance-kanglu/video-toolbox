@@ -11,10 +11,10 @@ use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::session::{ProgressSignal, SessionCore};
 
@@ -552,6 +552,12 @@ pub fn spawn_batch(
 ) {
     let total = jobs.len();
     crate::logger::info(format!("转换开始：{total} 个文件"));
+    // 上次运行被强杀时可能留下 `.part` 与临时字幕：开跑前先清掉，避免半成品
+    // 被当成成品，也避免 %TEMP% 无限积累。
+    clean_stale_subtitle_temps();
+    for job in &jobs {
+        let _ = std::fs::remove_file(part_path(&job.output));
+    }
     std::thread::spawn(move || {
         push_echo(&state, format!("开始批量转换，共 {total} 个文件"));
 
@@ -638,6 +644,53 @@ struct TempFile(PathBuf);
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 转换中的输出文件名：`<成品>.part`，编码成功后才改名成成品。
+fn part_path(output: &Path) -> PathBuf {
+    let mut part = output.as_os_str().to_os_string();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// ffmpeg 子进程守卫：`run_job` panic 或提前 return 时也把子进程收掉，
+/// 不让它继续在后台烧 CPU 写盘。正常路径已经 wait 过，`try_wait` 看到的是已退出。
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// 上次异常退出 (被杀 / 崩溃) 留下的临时字幕：只清理 24 小时前的。
+///
+/// 文件名里带 pid，但 pid 会被复用，没法凭它判断文件是不是还在用；用时间兜底，
+/// 既不会碰到另一个实例正在用的临时文件，也不会让它们无限积累。
+fn clean_stale_subtitle_temps() {
+    const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("video-toolbox-sub-") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age >= STALE_AFTER {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -737,6 +790,12 @@ fn run_job(
     if let Some(parent) = job.output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // 输出先写 `.part`，成功后再改名：崩溃 / 强杀留下的半成品永远不会以最终文件名
+    // 出现，也就不会被「已存在，跳过」当成已完成。
+    let output = job.output.clone();
+    let part = part_path(&output);
+    // 上一次异常退出可能留下同名 `.part`；重跑同一个任务前先清掉。
+    let _ = std::fs::remove_file(&part);
 
     set_row_and_bump(state, &job.row, |row| {
         row.status = ConvertStatus::Running;
@@ -792,7 +851,7 @@ fn run_job(
     let burn = burn
         .as_ref()
         .map(|(path, ordinal)| (path.as_path(), *ordinal));
-    let args = build_args(params, &job.source, &job.output, burn);
+    let args = build_args(params, &job.source, &part, burn);
     push_echo(state, format!("$ {}", command_line(ffmpeg, &args)));
     // 让临时文件活到 ffmpeg 跑完；提前 return 时也会由 Drop 清掉。
     let _temp_subtitle = temp_subtitle;
@@ -805,7 +864,7 @@ fn run_job(
         .stderr(Stdio::piped());
     hide_console(&mut command);
     let mut child = match command.spawn() {
-        Ok(child) => child,
+        Ok(child) => ChildGuard(child),
         Err(error) => {
             let message = format!("无法启动 FFmpeg ({error})");
             push_echo(state, format!("失败：{name} · {message}"));
@@ -824,12 +883,12 @@ fn run_job(
         .lock()
         .map(|state| state.signal.clone())
         .unwrap_or_default();
-    let progress_thread = child.stdout.take().map(|stream| {
+    let progress_thread = child.0.stdout.take().map(|stream| {
         let row = job.row.clone();
         let duration = job.duration;
         std::thread::spawn(move || read_progress(stream, row, duration, progress_signal))
     });
-    let log_thread = child.stderr.take().map(|stream| {
+    let log_thread = child.0.stderr.take().map(|stream| {
         let state = state.clone();
         let tail = tail.clone();
         let name = name.clone();
@@ -839,20 +898,20 @@ fn run_job(
     let mut wait_error = None;
     let cancelled = loop {
         if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
+            let _ = child.0.kill();
             break true;
         }
-        match child.try_wait() {
+        match child.0.try_wait() {
             Ok(Some(_)) => break false,
             Ok(None) => std::thread::sleep(CANCEL_POLL),
             Err(error) => {
                 wait_error = Some(format!("等待 FFmpeg 失败 ({error})"));
-                let _ = child.kill();
+                let _ = child.0.kill();
                 break false;
             }
         }
     };
-    let status = child.wait().ok();
+    let status = child.0.wait().ok();
     if let Some(handle) = progress_thread {
         let _ = handle.join();
     }
@@ -861,8 +920,8 @@ fn run_job(
     }
 
     if cancelled {
-        // 中止时 ffmpeg 已经写了一半的 MP4 不能留：下次「开始」会把它当成已完成而跳过。
-        let _ = std::fs::remove_file(&job.output);
+        // 中止时 ffmpeg 已经写了一半的 `.part` 不能留，否则会一直躺在输出目录里。
+        let _ = std::fs::remove_file(&part);
         set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Cancelled;
             row.speed.clear();
@@ -875,7 +934,7 @@ fn run_job(
     }
 
     if let Some(message) = wait_error {
-        let _ = std::fs::remove_file(&job.output);
+        let _ = std::fs::remove_file(&part);
         crate::logger::error(format!("转换失败：{name} · {message}"));
         set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Failed;
@@ -887,10 +946,24 @@ fn run_job(
     }
 
     let code = status.and_then(|status| status.code()).unwrap_or(-1);
-    let output_size = std::fs::metadata(&job.output)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    if code == 0 && output_size > 0 {
+    let part_size = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+    if code == 0 && part_size > 0 {
+        // 编码完整跑完才改名：中途崩溃时输出目录里只会剩 `.part`。
+        if let Err(error) = std::fs::rename(&part, &output) {
+            let message = format!(
+                "编码完成但无法替换 {}：{error}；结果保留在 {}",
+                output.display(),
+                part.display()
+            );
+            crate::logger::error(format!("转换失败：{name} · {message}"));
+            set_row_and_bump(state, &job.row, |row| {
+                row.status = ConvertStatus::Failed;
+                row.error = message.clone();
+                row.revision += 1;
+            });
+            push_echo(state, format!("失败：{name} · {message}"));
+            return ConvertStatus::Failed;
+        }
         set_row_and_bump(state, &job.row, |row| {
             row.status = ConvertStatus::Done;
             row.progress = 100.;
@@ -898,17 +971,16 @@ fn run_job(
             row.remaining.clear();
             row.revision += 1;
         });
-        let output = job
-            .output
+        let output_name = output
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| job.output.display().to_string());
-        push_echo(state, format!("完成：{name} → {output}"));
-        crate::logger::info(format!("转换完成：{name} → {output}"));
+            .unwrap_or_else(|| output.display().to_string());
+        push_echo(state, format!("完成：{name} → {output_name}"));
+        crate::logger::info(format!("转换完成：{name} → {output_name}"));
         ConvertStatus::Done
     } else {
         // 失败留下的半成品同样删掉，便于用户改完参数后直接重试。
-        let _ = std::fs::remove_file(&job.output);
+        let _ = std::fs::remove_file(&part);
         let detail = {
             let guard = tail.lock().ok();
             let lines = guard
@@ -1260,6 +1332,112 @@ mod tests {
         let second = session.start();
         assert!(matches!(session.poll(first, true), BatchPoll::Ignore));
         assert!(matches!(session.poll(second, false), BatchPoll::Continue));
+    }
+
+    #[test]
+    fn output_parts_are_suffixed_and_never_overwrite_the_final_name() {
+        assert_eq!(
+            super::part_path(Path::new(r"D:\out\a_结果.mp4")),
+            Path::new(r"D:\out\a_结果.mp4.part")
+        );
+    }
+
+    /// 成功的任务只留最终文件名，`.part` 改名后不残留。
+    #[test]
+    #[cfg(windows)]
+    fn a_job_writes_to_part_and_renames_on_success() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-part-success-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 假 ffmpeg：把最后一个参数 (输出路径) 当成文件写出一个字节。
+        let ffmpeg = dir.join("fake-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            concat!(
+                "@echo off\r\n",
+                "setlocal enabledelayedexpansion\r\n",
+                "set \"LAST=\"\r\n",
+                "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
+                "if not \"!LAST!\"==\"\" echo x > \"!LAST!\"\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+        let output = dir.join("out_结果.mp4");
+        let row = Arc::new(Mutex::new(RowState::default()));
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = super::ConvertJob {
+            row: row.clone(),
+            source: dir.join("source.mkv"),
+            output: output.clone(),
+            duration: Some(10.),
+            subtitle: None,
+        };
+
+        let status = super::run_job(&ffmpeg, &params(), job, &state, &cancel);
+        assert_eq!(
+            status,
+            ConvertStatus::Done,
+            "错误：{}",
+            row.lock().unwrap().error
+        );
+        assert!(output.is_file(), "成功后才有最终文件");
+        assert!(output.metadata().unwrap().len() > 0);
+        assert!(!super::part_path(&output).exists(), "改名后不能留下 .part");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失败的任务既不能留下最终文件，也不能留下 `.part`。
+    #[test]
+    #[cfg(windows)]
+    fn a_failed_job_leaves_neither_output_nor_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "video-toolbox-part-failure-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 写了一半就退出 1：模拟编码失败留下的半成品。
+        let ffmpeg = dir.join("broken-ffmpeg.cmd");
+        std::fs::write(
+            &ffmpeg,
+            concat!(
+                "@echo off\r\n",
+                "setlocal enabledelayedexpansion\r\n",
+                "set \"LAST=\"\r\n",
+                "for %%A in (%*) do set \"LAST=%%~A\"\r\n",
+                "if not \"!LAST!\"==\"\" echo half > \"!LAST!\"\r\n",
+                "exit /b 1\r\n",
+            ),
+        )
+        .unwrap();
+        let output = dir.join("out_结果.mp4");
+        let row = Arc::new(Mutex::new(RowState::default()));
+        let state = Arc::new(Mutex::new(super::BatchState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = super::ConvertJob {
+            row: row.clone(),
+            source: dir.join("source.mkv"),
+            output: output.clone(),
+            duration: Some(10.),
+            subtitle: None,
+        };
+
+        let status = super::run_job(&ffmpeg, &params(), job, &state, &cancel);
+        assert_eq!(status, ConvertStatus::Failed);
+        assert!(!output.exists(), "失败不能留下最终文件");
+        assert!(!super::part_path(&output).exists(), "失败后不能留下 .part");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

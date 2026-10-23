@@ -34,7 +34,7 @@
   - 做法：复用 `probe::run` 的「限时 + kill + wait」封装执行提取，并在等待循环里轮询 cancel；超时口径写进文档与单测。
   - 验收：假 ffmpeg 挂起时 120 秒内返回错误并 kill；提取期间点中止能在秒级返回。
 
-- [ ] **P0-4 半成品被当成「已完成」永久跳过，退出后还留孤儿 ffmpeg**
+- [x] **P0-4 半成品被当成「已完成」永久跳过，退出后还留孤儿 ffmpeg**
   - 现状：跳过判定只看「存在且非空」：`output_ready` 是 `metadata().len() > 0` (src/pages/convert.rs:1474)；输出直接写最终文件名，`Child` 持有在 `run_job` 栈上，std 的 `Child` Drop 不会终止子进程，退出时 detach 的批量线程与 `TempFile` 守卫都不会跑 (src/convert.rs:553、634-640)。
   - 风险：关窗 / 崩溃 / 强杀后：① ffmpeg 继续在后台烧 CPU 写盘；② 重启再跑同一任务时两个 ffmpeg 写同一输出；③ `video-toolbox-sub-*.srt` 残留 %TEMP%；④ 留下的非空半成品 MP4 (moov 都没写) 被「已存在，跳过」永久当成完成，用户误信成功后删源文件即真丢数据。
   - 做法：输出先写 `*.part`，成功后改名；跳过判定只认改名后的文件；给 `Child` 加 kill-on-drop 守卫并在应用退出路径收尾。
