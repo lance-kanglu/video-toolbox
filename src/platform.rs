@@ -11,7 +11,7 @@
 use gpui_kit::*;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 /// 材质真的被 DWM 收下了 (而不是系统够不够格)。
 static MICA_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -125,7 +125,7 @@ pub fn claim_single_instance(config_dir: &Path) -> bool {
         if std::io::Error::last_os_error().raw_os_error() == Some(183) {
             unsafe { ffi::CloseHandle(handle) };
             crate::logger::info("已有实例在运行，激活它的窗口");
-            activate_existing_window();
+            activate_existing_window(config_dir);
             return false;
         }
         let _ = INSTANCE_MUTEX.set(handle);
@@ -138,11 +138,72 @@ pub fn claim_single_instance(config_dir: &Path) -> bool {
     }
 }
 
-/// 找标题相同的已有窗口，还原并提到前台；找不到只记日志。
+/// 第一个实例开窗后把 PID 写进配置目录，供第二实例精确找到**自己这一份**窗口。
+///
+/// 只按标题找会串台：不同 `--config-dir` 允许多开，但标题都一样。PID 文件与
+/// 互斥体同属一个配置目录，第二实例只会激活同目录的那一份。
+pub fn record_instance_window(window: &Window, config_dir: &Path) {
+    #[cfg(windows)]
+    {
+        if hwnd_of(window).is_none() {
+            crate::logger::warn("无法取得窗口句柄，跳过单实例 PID 记录");
+            return;
+        }
+        let _ = std::fs::create_dir_all(config_dir);
+        let path = config_dir.join("instance.pid");
+        match std::fs::write(&path, std::process::id().to_string()) {
+            Ok(()) => crate::logger::info(format!("单实例 PID 已写入 {}", path.display())),
+            Err(error) => crate::logger::warn(format!("写单实例 PID 失败：{error}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, config_dir);
+    }
+}
+
 #[cfg(windows)]
-fn activate_existing_window() {
-    let title = wide(&window_title());
-    let hwnd = unsafe { ffi::FindWindowW(std::ptr::null(), title.as_ptr()) };
+static TARGET_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static FOUND_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(windows)]
+extern "system" fn find_window_by_pid(hwnd: isize, _: isize) -> i32 {
+    let mut pid = 0u32;
+    unsafe { ffi::GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == TARGET_PID.load(Ordering::Relaxed) && unsafe { ffi::IsWindowVisible(hwnd) } != 0 {
+        FOUND_HWND.store(hwnd, Ordering::Relaxed);
+        return 0;
+    }
+    1
+}
+
+/// 激活同配置目录的已有窗口：优先按 PID 文件精确找，找不到再退回标题。
+#[cfg(windows)]
+fn activate_existing_window(config_dir: &Path) {
+    let pid_file = config_dir.join("instance.pid");
+    let pid = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    let hwnd = if let Some(pid) = pid {
+        TARGET_PID.store(pid, Ordering::Relaxed);
+        FOUND_HWND.store(0, Ordering::Relaxed);
+        unsafe { ffi::EnumWindows(find_window_by_pid, 0) };
+        FOUND_HWND.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    // PID 文件存在但找不到窗口：可能正在启动或刚退出，不要退回标题去激活
+    // 另一个配置目录的实例。
+    let hwnd = if hwnd != 0 {
+        hwnd
+    } else if pid.is_some() {
+        crate::logger::warn("同配置目录的实例窗口尚未就绪");
+        return;
+    } else {
+        let title = wide(&window_title());
+        unsafe { ffi::FindWindowW(std::ptr::null(), title.as_ptr()) }
+    };
     if hwnd == 0 {
         crate::logger::warn("已有实例，但还没找到它的窗口");
         return;
@@ -459,6 +520,10 @@ mod ffi {
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        pub fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, lparam: isize)
+        -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        pub fn IsWindowVisible(hwnd: isize) -> i32;
         pub fn IsIconic(hwnd: isize) -> i32;
         pub fn ShowWindow(hwnd: isize, command: i32) -> i32;
         pub fn BringWindowToTop(hwnd: isize) -> i32;
