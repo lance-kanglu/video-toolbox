@@ -156,7 +156,7 @@
   - 做法：`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`，`opt-level` 在 3 与 s 之间实测体积 / 帧率后二选一；**不要 `panic = "abort"`**，`catch_unwind` 依赖 unwind。
   - 验收：记录改前 / 改后的产物体积与启动时间，写进 AGENTS 或 README。
 
-- [ ] **P2-2 rust-toolchain.toml**
+- [x] **P2-2 rust-toolchain.toml**
   - 现状：`rust-version = "1.88"` 只在 Cargo.toml 与 README；实际编译用的是 1.96.1。
   - 做法：固定发布工具链，`rust-version` 作为 MSRV 单独说明两者关系。
   - 验收：新机器 `cargo build` 不因工具链漂移失败；MSRV 有验证方式。

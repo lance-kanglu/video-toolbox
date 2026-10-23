@@ -10,7 +10,7 @@
 
 | 程序 | 版本 | 说明 |
 | --- | :-: | --- |
-| Rust | ≥1.88 | 使用 `edition 2024`；代码里的 let chains 需要 1.88 |
+| Rust | MSRV ≥1.95 | 当前依赖树 (gpui-pre) 需要 1.95；`rust-toolchain.toml` 另外把发布工具链固定为 1.96.1 |
 | gpui-kit | 0.7.3 | 唯一直接 GUI 依赖，带出 gpui / gpui-base / gpui-component / assets |
 | gpui-kit-skeuomorph | 0.2.1 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
 | FFmpeg | ≥4.4 | 提供 `ffprobe` 与 `ffmpeg`；下载合流、转换压制与字幕烧录都用它 (AV1 预设需要带 `libsvtav1` 的构建) |
@@ -36,6 +36,8 @@ cargo run
 ```
 
 组件库按 `rev` 锁定在 `Cargo.toml`；改库时先提交库，再把这里的 `rev` 更新到新提交。
+
+`rust-toolchain.toml` 把发布工具链固定为 1.96.1，`Cargo.toml` 的 `rust-version = "1.95"` 是 MSRV (最低支持版本)。验证 MSRV 时先 `rustup toolchain install 1.95`，再执行 `cargo +1.95 check --all-targets` (实测通过)；新机器直接 `cargo build` 会按 `rust-toolchain.toml` 装好固定版本，不会跟着 stable 漂移。
 
 首次编译要构建 wgpu 全家桶与整套下载依赖，耗时较长且没有输出，不是卡死；之后只改自身代码是秒级。
 

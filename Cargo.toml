@@ -2,8 +2,9 @@
 name = "video-toolbox"
 version = "1.5.3"
 edition = "2024"
-# 代码里用了 let chains (edition 2024 下 1.88 才稳定)，低于它的工具链编译不过。
-rust-version = "1.88"
+# MSRV：当前依赖树 (gpui-pre) 需要 1.95；代码本身的 let chains 在 1.88 已稳定。
+# 发布工具链由 rust-toolchain.toml 固定为 1.96.1，两者含义不同。
+rust-version = "1.95"
 description = "视频工具箱：拖入视频即可分析、转换，填链接即可下载、转写与总结"
 # yt-dlp crate 是 GPL-3.0-only，链接进本程序后按 GPL 分发。
 license = "GPL-3.0-only"
