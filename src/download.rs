@@ -1926,7 +1926,7 @@ async fn fetch_video(
 /// 兜底也失败时把两条原因一起给出，中文说明在前，原始英文错误放在最后。
 fn douyin_fallback_error(original: &str, fallback: &str) -> String {
     format!(
-        "抖音解析失败：yt-dlp 抖音提取器已知故障；分享页兜底也失败：{fallback}（原始错误：{original}）"
+        "抖音解析失败：yt-dlp 抖音提取器已知故障；分享页兜底也失败：{fallback} (原始错误：{original})"
     )
 }
 
