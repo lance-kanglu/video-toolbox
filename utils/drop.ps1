@@ -25,10 +25,11 @@ if (-not (Test-Path -LiteralPath $DistDir)) {
     exit 1
 }
 
-# 项目名从编译产物反推：exe 名就是安装目录名与桌面文件夹名。dist 里只该有一个 exe
+# 项目名从编译产物反推：exe 名就是安装目录名与桌面文件夹名。dist 里只该有一个程序 exe
 # —— 多个的话项目名取谁都不对，与其猜一个不如直接停下让人清干净 (build.ps1 每次都
-# 重建 dist，正常不会出现)。
-$ExeFiles = @(Get-ChildItem -LiteralPath $DistDir -Filter '*.exe' -File)
+# 重建 dist，正常不会出现)。NSIS 生成的 *-Setup.exe 不算程序本体。
+$ExeFiles = @(Get-ChildItem -LiteralPath $DistDir -Filter '*.exe' -File |
+    Where-Object { $_.Name -notlike '*-Setup.exe' })
 if ($ExeFiles.Count -eq 0) {
     Write-Host "dist 里没有 exe，请先运行 utils\build.ps1 ：$DistDir"
     exit 1
@@ -86,8 +87,10 @@ if (-not $TargetDir.StartsWith($DesktopDir, [StringComparison]::OrdinalIgnoreCas
 }
 
 # 上一轮失败可能把 Setup 产物留在 dist 里：压进新包会让「三件产物」守卫拿旧产物
-# 蒙混过关，旧的 Setup.7z 还会被 7za 当成待更新的归档接着改。打包前先清掉。
-Get-ChildItem -LiteralPath $DistDir -Filter 'Setup.*' -File -ErrorAction SilentlyContinue |
+# 蒙混过关，旧的 Setup.7z 还会被 7za 当成待更新的归档接着改。NSIS 的安装包同理，
+# 它比程序 exe 大，混进压缩包还会把安装包套进安装包。打包前都清掉。
+Get-ChildItem -LiteralPath $DistDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'Setup.*' -or $_.Name -like '*-Setup.exe' } |
     Remove-Item -Force
 
 Push-Location -LiteralPath $DistDir
