@@ -1,4 +1,4 @@
-﻿# 编译脚本：cargo build --release，把可执行文件归拢到 dist\，最后自检 PE 头。
+﻿# 编译脚本：cargo build --release，把可执行文件与 LICENSE 归拢到 dist\，最后自检 PE 头。
 #
 # 用法 (在项目根目录)：
 #   pwsh -NoProfile -File .\utils\build.ps1
@@ -64,6 +64,14 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 if (Test-Path -LiteralPath 'dist') { Remove-Item -LiteralPath 'dist' -Recurse -Force }
 $null = New-Item -ItemType Directory -Path 'dist'
 Copy-Item -LiteralPath $Exe -Destination (Join-Path 'dist' "$ExeName.exe")
+
+# 许可文件跟着进 dist：NSIS 安装包要把它装进程序目录，GPL 分发离不开它。
+# 缺了就直接失败，别产出一个不完整的发布目录。
+if (-not (Test-Path -LiteralPath 'LICENSE')) {
+    Write-Host "仓库根目录缺少 LICENSE，无法生成发布产物：$(Join-Path $ProjectRoot 'LICENSE')"
+    exit 1
+}
+Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path 'dist' 'LICENSE')
 
 # PE 头自检：GUI 子系统与图标资源，这两样都属于「丢了也不报错」的东西 ——
 # Subsystem 是 3 (控制台) 时双击会多弹一个黑窗口，icon.ico 没被 rc.exe 编进去时
