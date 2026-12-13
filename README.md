@@ -5,9 +5,14 @@
 > 当前版本：**v1.7** (版本号以 `Cargo.toml` 为准)
 >
 > 内部设计、下载双轨决策与踩坑档案见 [docs/internals.md](docs/internals.md)。
-
-
+>
 > 构建、测试、打包、截图核对等维护者指令见 [AGENTS.md](AGENTS.md)；完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+![](./docs/scrshot_01.webp)
+
+![](./docs/scrshot_02.webp)
+
+![](./docs/scrshot_03.webp)
 
 ## 部署流程
 
