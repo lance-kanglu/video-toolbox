@@ -36,7 +36,20 @@ cargo build
 cargo run
 ```
 
-工具链固定、MSRV 验证、图标与无控制台说明、打包与安装步骤见 [AGENTS.md](AGENTS.md)。
+工具链固定、MSRV 验证、图标与无控制台说明见 [AGENTS.md](AGENTS.md)。
+
+### 安装包
+
+要分发给别人时生成标准 NSIS 安装包：
+
+```powershell
+pwsh -NoProfile -File .\utils\build.ps1
+pwsh -NoProfile -File .\nsis\build.ps1
+```
+
+产物是 `dist\video-toolbox-<版本>-Setup.exe`。双击按向导安装，默认装到 `%LocalAppData%\Programs\video-toolbox\`，开始菜单快捷方式必建，桌面快捷方式可选；卸载在「设置 → 应用 → 已安装的应用」里，会询问是否删除 `%APPDATA%\video-toolbox\` 里的配置与数据。静默安装用 `Setup.exe /S /D=<目录>`，`/D` 必须是最后一个参数且路径不加引号。
+
+> **注意：** 生成安装包需要 [NSIS](https://nsis.sourceforge.io/) 3；只有重做 `nsis\icons\` 时才需要 Python 与 Pillow。更多脚本细节见 [AGENTS.md](AGENTS.md)。
 
 ## 使用说明
 

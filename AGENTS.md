@@ -64,7 +64,33 @@ pwsh -NoProfile -File .\utils\check.ps1
 
 ## 打包与安装
 
-日常开发只要 `cargo run`；要分发或本机安装时用 `utils/` 下的三个打包脚本与 `check.ps1`。产物是「压缩包 + 安装器脚本」共三件 (安装器本身是 `Setup.ps1` 本体加 `Setup.cmd` 启动层)：安装器把程序装到 `%LocalAppData%\Programs\video-toolbox\`，并按询问创建桌面快捷方式「视频工具箱」。
+日常开发只要 `cargo run`。要分发或本机安装时有两条路线，两者都装到 `%LocalAppData%\Programs\video-toolbox\`，并按询问创建桌面快捷方式「视频工具箱」：
+
+- **NSIS 安装包**：`utils\build.ps1` 出 `dist\`，再跑 `nsis\build.ps1` 出单个 `Setup.exe`，控制面板有卸载项，支持 `/S` 静默安装；
+- **压缩包 + 安装脚本**：`utils\drop.ps1` 把 `dist\` 压成 `Setup.7z`，调 `Gen-InstallScript3` 生成 `Setup.ps1` + `Setup.cmd`。
+
+### NSIS 安装包
+
+| 文件 | 作用 |
+| --- | --- |
+| `nsis\build.ps1` | 校验 `dist\` 与版本号、生成许可页 RTF、按需重做图标，调 `makensis` |
+| `nsis\installer.nsi` | 安装 / 卸载脚本本体，显示名、安装目录与注册表键都在顶部参数块 |
+| `nsis\make-icons.py` | 从 `icon.ico` 合成安装包与卸载程序图标 |
+| `nsis\icons\*.ico` | 合成好的两枚图标，已提交，日常构建不重新生成 |
+
+```powershell
+# 在项目根目录：编译 → 生成安装包
+pwsh -NoProfile -File .\utils\build.ps1
+pwsh -NoProfile -File .\nsis\build.ps1
+```
+
+产物是 `dist\video-toolbox-<版本>-Setup.exe`，脚本末尾打印大小与 SHA256。`utils\build.ps1` 会把 `LICENSE` 一起放进 `dist\`，缺它时安装包脚本直接失败。
+
+需要 NSIS 3 (`makensis.exe`)；`build.ps1` 依次在 `Path`、注册表 `HKLM\SOFTWARE\NSIS` / `WOW6432Node` 与常见安装路径里找。只有改了 `icon.ico` 或想重画徽标时才需要 Python 与 Pillow (`python nsis\make-icons.py`)，`nsis\.build\` 是构建中间产物，已在 `.gitignore` 里。
+
+安装脚本的几条约定：覆盖安装先读注册表 `InstallLocation` 静默卸载旧版 (旧程序还在运行则中止并保留旧卸载程序)；卸载时先删 exe 探测占用，再询问是否删除 `%APPDATA%\video-toolbox\`，默认保留；安装目录只 `RMDir` 空目录，不用 `RMDir /r`。静默安装用 `Setup.exe /S /D=<目录>`，`/D` 必须是最后一个参数且路径不加引号。
+
+### 压缩包安装脚本
 
 | 脚本 | 作用 | 产物 |
 | --- | --- | --- |
@@ -159,4 +185,3 @@ VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" cargo test 
 ```
 
 > **注意：** 下载类用例会真的联网并调用 yt-dlp / ffmpeg；首次运行时可能先把 yt-dlp 与 ffmpeg 下载到配置目录的 `bin\` 下。转换用例要求素材里至少有一条 SRT / ASS 文本字幕，否则会直接断言「测试素材没有内封软字幕」。
-
