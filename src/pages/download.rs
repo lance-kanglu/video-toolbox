@@ -814,15 +814,26 @@ fn summary_preview(
         .when(!empty, |this| {
             // 有内容时才挂右键菜单：空态没有可重置的东西。
             let view = cx.entity().downgrade();
+            let markdown_for_copy = markdown.clone();
             this.child(
                 div()
                     .id("summary-preview")
                     .w_full()
                     .context_menu(move |menu, _, _| {
                         // 菜单每次重绘都重建，闭包要能反复调用，所以在这里再克隆一次。
-                        let view = view.clone();
-                        menu.item(PopupMenuItem::new("重置预览").on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| this.reset_summary_preview(cx))
+                        let view_for_copy = view.clone();
+                        let view_for_reset = view.clone();
+                        let markdown_for_copy = markdown_for_copy.clone();
+                        menu.item(PopupMenuItem::new("复制全部").on_click(move |_, _, cx| {
+                            view_for_copy
+                                .update(cx, |this, cx| {
+                                    this.copy_summary_preview(&markdown_for_copy, cx)
+                                })
+                                .ok();
+                        }))
+                        .item(PopupMenuItem::new("重置预览").on_click(move |_, _, cx| {
+                            view_for_reset
+                                .update(cx, |this, cx| this.reset_summary_preview(cx))
                                 .ok();
                         }))
                     })
@@ -833,6 +844,15 @@ fn summary_preview(
 }
 
 impl AppView {
+    /// 「复制全部」：把当前预览的 Markdown 源代码原样写进剪贴板。
+    pub(crate) fn copy_summary_preview(&mut self, markdown: &str, cx: &mut Context<Self>) {
+        if markdown.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_string()));
+        self.set_status("已复制总结预览", cx);
+    }
+
     /// 「重置预览」：把预览区恢复成空态，磁盘上的 `summary.md` 不动。
     pub(crate) fn reset_summary_preview(&mut self, cx: &mut Context<Self>) {
         if self.download.summary.is_empty() {
