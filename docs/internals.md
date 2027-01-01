@@ -152,12 +152,14 @@
 ## 依赖与工具链策略
 
 - `Cargo.lock` 进仓库，发布与 CI 都按锁定版本构建；日常不要跑 `cargo update`。
-- 普通依赖用语义化版本 (如 `gpui-kit = "0.7.3"`、`yt-dlp = "2.9.0"`)；`Cargo.lock`
+- 普通依赖用语义化版本 (如 `gpui-kit = "1.2.0"`、`yt-dlp = "2.9.0"`)；`Cargo.lock`
   负责锁定实际小版本。
 - `gpui-kit-skeuomorph` 按 git `rev` 锁定，因为它与本项目的组件用法一起演进，
   上游还没有可依赖的稳定版本号；锁 rev 可以保证换机器、换时间构建出的界面一致。
-- 当前工具链由 `rust-toolchain.toml` 固定为 1.96.1；项目不维护最低支持版本 (MSRV)，
+- 当前工具链由 `rust-toolchain.toml` 固定为 1.101.0；项目不维护最低支持版本 (MSRV)，
   `Cargo.toml` 不声明 `rust-version`，README 的 Rust 版本以当前工具链为准。
+- `gpui-kit` 1.2.0 的默认后端是官方 `gpui 0.3.0`，不再依赖 `gpui-pre`；
+  透明背景圆角描边的黑点已随上游描边合成修复消失。
 
 ### 升级 `gpui-kit-skeuomorph` 的三步
 

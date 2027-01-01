@@ -12,10 +12,10 @@ repository = "https://github.com/lance-kanglu/video-toolbox"
 # 下载记录的时间戳。
 chrono = "0.4"
 # 唯一直接依赖的 GUI 层，带出 gpui / gpui-base / gpui-component / assets。
-gpui-kit = "0.7.3"
+gpui-kit = "1.2.0"
 # 拟物样式与组件库：锁定远端仓库的最新提交，改库时先提交库再更新 rev；
 # 三步升级流程见 docs/internals.md。
-gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "cd1cf3c73142ed42c3d151b7185d7689d0557e75" }
+gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "dece557621fdc060bb2c94b6ebe244f34e812cd3" }
 # 只用到窗口句柄枚举 (DWM 标题栏与材质)。
 raw-window-handle = "0.6"
 # 配置文件、下载记录与 ffprobe / mediainfo 的 JSON 输出。

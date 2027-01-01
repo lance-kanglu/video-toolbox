@@ -1,5 +1,5 @@
 # 当前使用的 Rust 工具链固定在这里；README 的 Rust 版本与此同步，不维护 MSRV。
 [toolchain]
-channel = "1.96.1"
+channel = "1.101.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
