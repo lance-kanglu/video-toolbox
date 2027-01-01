@@ -115,7 +115,7 @@ pub(crate) fn info_page(
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     // 外层可滚动：窗口压到最小 600 × 400 时，固定内容加上表格最小高度会超出可视区，
-    // 这时整页滚动；正常尺寸下内层 min_h_full 撑满，表格照旧吃掉剩余高度。
+    // 这时整页滚动；正常尺寸下内层 h_full 提供确定高度，表格的 flex_1 才能吃到剩余空间。
     div()
         .id("info-page")
         .size_full()
@@ -124,6 +124,7 @@ pub(crate) fn info_page(
         .child(
             v_flex()
                 .w_full()
+                .h_full()
                 .min_h_full()
                 .px(px(16.))
                 .py(px(14.))
