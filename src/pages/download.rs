@@ -634,7 +634,13 @@ fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixel
     // 任务收尾期间 (`session.active()` 还占着) 也不能再起一个：终止后旧线程可能仍在
     // 转写 / 总结，两个任务会共用同一个 Whisper 服务与下载目录。进度条与阶段文案
     // 一起留到结果抵达，由 `finish_job` 统一收掉。
-    let start = state.start.show(state.session.active().is_none());
+    // 检测在线字幕与等待选择期间同样压住「开始」：确认后直接起任务的场景由
+    // `session.active()` 继续压住，处理结束才恢复；取消或选完不起任务就立即放行。
+    let start = state.start.show(
+        state.session.active().is_none()
+            && !state.subtitle_detecting
+            && !state.subtitle_dialog_open,
+    );
     let terminate = state.terminate.show(state.progress_visible);
     section(
         "下载视频",
