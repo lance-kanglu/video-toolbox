@@ -22,7 +22,7 @@
 | --- | :-: | --- |
 | Rust | MSRV ≥1.95 | 当前依赖树 (gpui-pre) 需要 1.95；`rust-toolchain.toml` 另外把发布工具链固定为 1.96.1 |
 | gpui-kit | 0.7.3 | 唯一直接 GUI 依赖，带出 gpui / gpui-base / gpui-component / assets |
-| gpui-kit-skeuomorph | 0.2.7 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
+| gpui-kit-skeuomorph | 0.2.8 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
 | FFmpeg | ≥4.4 | 提供 `ffprobe` 与 `ffmpeg`；下载合流、转换压制与字幕烧录都用它 (AV1 预设需要带 `libsvtav1` 的构建) |
 | MediaInfo | ≥24.01 | 兜底分析工具；也可在设置界面手动指定 |
 | Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
@@ -195,7 +195,8 @@ cargo run -- --config-dir D:\temp\video-toolbox
 
 - 顶栏分段控件换新样式：中性圆角轨道 + 选中项渐变描边，浅色 / 深色同步生效；
 - 分段控件交互收紧：未选中项悬停不变色，选中项不显示手形光标、不响应左键按下，右键仍可聚焦整组；
-- `gpui-kit-skeuomorph` 同步到 v0.2.7；161 条单测通过。
+- 分段控件未选中部分边线加深，底色与边线按 70% / 60% 不透明度透出宿主背景；
+- `gpui-kit-skeuomorph` 同步到 v0.2.8；161 条单测通过。
 
 ### v1.7
 

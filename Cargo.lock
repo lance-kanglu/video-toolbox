@@ -2402,8 +2402,8 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit-skeuomorph"
-version = "0.2.7"
-source = "git+https://github.com/lance-kanglu/gpui-kit-skeuomorph.git?rev=ac2b19b082a0aac4457404b7219cfb56527b7f21#ac2b19b082a0aac4457404b7219cfb56527b7f21"
+version = "0.2.8"
+source = "git+https://github.com/lance-kanglu/gpui-kit-skeuomorph.git?rev=f960f0e3773099355c67bcb7bcac948769e67fc6#f960f0e3773099355c67bcb7bcac948769e67fc6"
 dependencies = [
  "gpui-kit",
 ]
