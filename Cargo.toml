@@ -1,6 +1,6 @@
 [package]
 name = "video-toolbox"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2024"
 # 工具链由 rust-toolchain.toml 固定；项目不维护 MSRV，不声明 rust-version。
 description = "视频工具箱：拖入视频即可分析、转换，填链接即可下载、转写与总结"
@@ -15,7 +15,7 @@ chrono = "0.4"
 gpui-kit = "1.2.0"
 # 拟物样式与组件库：锁定远端仓库的最新提交，改库时先提交库再更新 rev；
 # 三步升级流程见 docs/internals.md。
-gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "dece557621fdc060bb2c94b6ebe244f34e812cd3" }
+gpui-kit-skeuomorph = { git = "https://github.com/lance-kanglu/gpui-kit-skeuomorph.git", rev = "09e41cb281854b80f0563ea6303e24f01f008935" }
 # 只用到窗口句柄枚举 (DWM 标题栏与材质)。
 raw-window-handle = "0.6"
 # 配置文件、下载记录与 ffprobe / mediainfo 的 JSON 输出。

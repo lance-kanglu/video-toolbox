@@ -1166,7 +1166,7 @@ impl AppView {
                                     .text_sm()
                                     .text_color(palette.muted)
                                     .truncate()
-                                    .child(SharedString::from(format!("视频：{title}"))),
+                                    .child(SharedString::from(title)),
                             )
                             .child(select)
                             .child(h_flex().gap_2().justify_end().child(cancel).child(confirm)),

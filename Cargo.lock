@@ -2789,8 +2789,8 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit-skeuomorph"
-version = "0.3.0"
-source = "git+https://github.com/lance-kanglu/gpui-kit-skeuomorph.git?rev=dece557621fdc060bb2c94b6ebe244f34e812cd3#dece557621fdc060bb2c94b6ebe244f34e812cd3"
+version = "0.3.1"
+source = "git+https://github.com/lance-kanglu/gpui-kit-skeuomorph.git?rev=09e41cb281854b80f0563ea6303e24f01f008935#09e41cb281854b80f0563ea6303e24f01f008935"
 dependencies = [
  "gpui-kit",
 ]
@@ -7850,7 +7850,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-toolbox"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "chrono",
  "gpui-kit",
