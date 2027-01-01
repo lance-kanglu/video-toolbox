@@ -7,7 +7,8 @@ use crate::app::{AppView, cleanable_text_field, field_input, field_text, text_fi
 use crate::config::Config;
 use crate::download::{
     self, DownloadAction, DownloadQuality, DownloadRecord, JobControl, JobOutcome, JobRequest,
-    JobSession, JobState, JobTask, Phase, PollAction,
+    JobSession, JobState, JobTask, Phase, PollAction, SubtitleChoice, SubtitleDetectRequest,
+    SubtitleDetection, SubtitleMode,
 };
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, ButtonPair, Nav, SectionScroll, Undo, UndoStack,
@@ -19,7 +20,9 @@ use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, ThemeMode, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSelect, ThemeProgress};
@@ -359,6 +362,13 @@ impl TableDelegate for DownloadsTable {
     }
 }
 
+#[derive(Clone)]
+struct SelectedSubtitle {
+    url: String,
+    cookies: String,
+    choice: SubtitleChoice,
+}
+
 /// 下载页自己的控件、任务状态与滚动位置。
 pub(crate) struct DownloadPageState {
     pub(crate) url: Entity<DoubleBorderInput>,
@@ -367,6 +377,10 @@ pub(crate) struct DownloadPageState {
     pub(crate) paste: Entity<GradientButton>,
     pub(crate) action: Entity<GradientSelect>,
     pub(crate) quality: Entity<GradientSelect>,
+    pub(crate) subtitle_mode: Entity<GradientSelect>,
+    subtitle_select: Entity<GradientSelect>,
+    subtitle_cancel: Entity<GradientButton>,
+    subtitle_confirm: Entity<GradientButton>,
     pub(crate) start: ButtonPair,
     pub(crate) reset: Entity<GradientButton>,
     pub(crate) terminate: ButtonPair,
@@ -382,6 +396,12 @@ pub(crate) struct DownloadPageState {
     pub(crate) task: &'static str,
     pub(crate) detail: SharedString,
     pub(crate) summary: SharedString,
+    subtitle_detecting: bool,
+    subtitle_detect_generation: u64,
+    subtitle_detected_title: String,
+    subtitle_detected_choices: Vec<SubtitleChoice>,
+    subtitle_detected_key: Option<(String, String)>,
+    selected_subtitle: Option<SelectedSubtitle>,
 }
 
 impl DownloadPageState {
@@ -397,6 +417,48 @@ impl DownloadPageState {
                 .selected(DownloadAction::DEFAULT_INDEX)
         });
         let quality = cx.new(|_| GradientSelect::new(width, DownloadQuality::LABELS).selected(0));
+        let subtitle_mode = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientSelect::new(width, SubtitleMode::LABELS)
+                    .selected(SubtitleMode::DEFAULT_INDEX)
+                    .on_select(move |index, _, cx| {
+                        view.update(cx, |this, cx| this.subtitle_mode_selected(index, cx))
+                            .ok();
+                    })
+            })
+        };
+        let subtitle_select = cx.new(|_| {
+            GradientSelect::new(px(360.), Vec::<String>::new()).placeholder("请选择在线字幕")
+        });
+        let subtitle_cancel = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .label("取消")
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.cancel_subtitle_choice(cx))
+                            .ok();
+                        window.close_dialog(cx);
+                    })
+            })
+        };
+        let subtitle_confirm = {
+            let view = view.clone();
+            cx.new(|_| {
+                GradientButton::new()
+                    .primary()
+                    .label("确定")
+                    .on_click(move |_, window, cx| {
+                        let confirmed = view
+                            .update(cx, |this, cx| this.confirm_subtitle_choice(cx))
+                            .unwrap_or(false);
+                        if confirmed {
+                            window.close_dialog(cx);
+                        }
+                    })
+            })
+        };
         let url = cleanable_text_field(cx, window, "", "例如 https://www.bilibili.com/video/BV...");
         let cookies = text_field(cx, window, "", "可留空", false);
         let cookies_browse = {
@@ -499,6 +561,10 @@ impl DownloadPageState {
             paste,
             action,
             quality,
+            subtitle_mode,
+            subtitle_select,
+            subtitle_cancel,
+            subtitle_confirm,
             start,
             reset,
             terminate,
@@ -514,6 +580,12 @@ impl DownloadPageState {
             task: "",
             detail: SharedString::default(),
             summary: SharedString::default(),
+            subtitle_detecting: false,
+            subtitle_detect_generation: 0,
+            subtitle_detected_title: String::new(),
+            subtitle_detected_choices: Vec::new(),
+            subtitle_detected_key: None,
+            selected_subtitle: None,
         }
     }
 }
@@ -530,7 +602,7 @@ pub(crate) fn download_page(
     let busy = state.session.active().is_some();
     // 三个控件等分一行：两道 8px 间隙由等分算法扣掉。
     let column_width = equal_column_width(window, !collapsed, 3, 8.);
-    for select in [&state.action, &state.quality] {
+    for select in [&state.action, &state.quality, &state.subtitle_mode] {
         select.update(cx, |select, cx| {
             select.set_width(column_width, cx);
             select.set_disabled(busy, cx);
@@ -565,7 +637,9 @@ fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixel
     // 任务收尾期间 (`session.active()` 还占着) 也不能再起一个：终止后旧线程可能仍在
     // 转写 / 总结，两个任务会共用同一个 Whisper 服务与下载目录。进度条与阶段文案
     // 一起留到结果抵达，由 `finish_job` 统一收掉。
-    let start = state.start.show(state.session.active().is_none());
+    let start = state
+        .start
+        .show(state.session.active().is_none() && !state.subtitle_detecting);
     let terminate = state.terminate.show(state.progress_visible);
     section(
         "下载视频",
@@ -609,11 +683,21 @@ fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixel
             .child(field_column("执行操作", palette, state.action.clone())),
     )
     .child(
-        h_flex().w_full().items_end().mt(px(BLOCK_GAP)).child(
-            div()
-                .w(column_width)
-                .child(field_column("画质", palette, state.quality.clone())),
-        ),
+        h_flex()
+            .w_full()
+            .items_end()
+            .gap(px(8.))
+            .mt(px(BLOCK_GAP))
+            .child(div().w(column_width).child(field_column(
+                "画质",
+                palette,
+                state.quality.clone(),
+            )))
+            .child(div().w(column_width).child(field_column(
+                "若存在字幕",
+                palette,
+                state.subtitle_mode.clone(),
+            ))),
     )
     .child(
         h_flex()
@@ -789,26 +873,12 @@ impl AppView {
             return;
         }
 
-        let url = field_text(&self.download.url, cx).trim().to_string();
-        if url.is_empty() {
-            self.set_status("请先填写视频链接", cx);
-            return;
-        }
-        if !crate::net::is_http_url(&url) {
-            self.set_status("视频链接必须以 http:// 或 https:// 开头", cx);
-            return;
-        }
-
-        let cookies_text = field_text(&self.download.cookies, cx).trim().to_string();
-        let cookies = if cookies_text.is_empty() {
-            None
-        } else {
-            let path = PathBuf::from(&cookies_text);
-            if !path.is_file() {
-                self.set_status(format!("cookies.txt 不存在：{cookies_text}"), cx);
+        let (url, cookies_text, cookies) = match self.download_target(cx) {
+            Ok(target) => target,
+            Err(message) => {
+                self.set_status(message, cx);
                 return;
             }
-            Some(path)
         };
 
         let action = DownloadAction::from_index(
@@ -821,6 +891,32 @@ impl AppView {
         let quality = DownloadQuality::from_index(
             self.download.quality.read(cx).selected_index().unwrap_or(0),
         );
+        let subtitle_mode = self.current_subtitle_mode(cx);
+        let subtitle = if subtitle_mode.wants_subtitle() {
+            match self
+                .download
+                .selected_subtitle
+                .as_ref()
+                .filter(|selected| selected.url == url && selected.cookies == cookies_text)
+            {
+                Some(selected) => Some(selected.choice.clone()),
+                None => {
+                    if self.download.subtitle_detecting {
+                        self.set_status("正在检测在线字幕，请稍候…", cx);
+                    } else {
+                        self.start_subtitle_detection(
+                            url.clone(),
+                            cookies_text.clone(),
+                            cookies.clone(),
+                            cx,
+                        );
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         self.start_job(
             JobTask::Download {
@@ -828,10 +924,214 @@ impl AppView {
                 cookies,
                 action,
                 quality,
+                subtitle_mode,
+                subtitle,
             },
             "下载",
             cx,
         );
+    }
+
+    /// 读取并校验当前表单里的链接与 cookies，供开始下载和字幕检测共用。
+    fn download_target(&self, cx: &App) -> Result<(String, String, Option<PathBuf>), String> {
+        let url = field_text(&self.download.url, cx).trim().to_string();
+        if url.is_empty() {
+            return Err("请先填写视频链接".to_string());
+        }
+        if !crate::net::is_http_url(&url) {
+            return Err("视频链接必须以 http:// 或 https:// 开头".to_string());
+        }
+        let cookies_text = field_text(&self.download.cookies, cx).trim().to_string();
+        let cookies = if cookies_text.is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(&cookies_text);
+            if !path.is_file() {
+                return Err(format!("cookies.txt 不存在：{cookies_text}"));
+            }
+            Some(path)
+        };
+        Ok((url, cookies_text, cookies))
+    }
+
+    fn current_subtitle_mode(&self, cx: &App) -> SubtitleMode {
+        SubtitleMode::from_index(
+            self.download
+                .subtitle_mode
+                .read(cx)
+                .selected_index()
+                .unwrap_or(SubtitleMode::DEFAULT_INDEX),
+        )
+    }
+
+    fn clear_subtitle_detection(&mut self) {
+        self.download.subtitle_detect_generation =
+            self.download.subtitle_detect_generation.wrapping_add(1);
+        self.download.subtitle_detecting = false;
+        self.download.subtitle_detected_title.clear();
+        self.download.subtitle_detected_choices.clear();
+        self.download.subtitle_detected_key = None;
+        self.download.selected_subtitle = None;
+    }
+
+    fn reset_subtitle_mode(&mut self, cx: &mut Context<Self>) {
+        self.download.subtitle_mode.update(cx, |select, cx| {
+            select.set_selected(SubtitleMode::DEFAULT_INDEX, cx);
+        });
+        self.clear_subtitle_detection();
+    }
+
+    fn subtitle_mode_selected(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mode = SubtitleMode::from_index(index);
+        self.clear_subtitle_detection();
+        if !mode.wants_subtitle() {
+            self.set_status("已忽略在线字幕", cx);
+            return;
+        }
+        let (url, cookies_text, cookies) = match self.download_target(cx) {
+            Ok(target) => target,
+            Err(message) => {
+                self.reset_subtitle_mode(cx);
+                self.set_status(message, cx);
+                return;
+            }
+        };
+        self.start_subtitle_detection(url, cookies_text, cookies, cx);
+    }
+
+    fn start_subtitle_detection(
+        &mut self,
+        url: String,
+        cookies_text: String,
+        cookies: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = SubtitleDetectRequest {
+            url: url.clone(),
+            cookies,
+            bin_dir: self.config.bin_dir(),
+            ytdlp: self.settings.ytdlp.resolved.clone(),
+            node: self.settings.node.resolved.clone(),
+            preferred_language: self.config.whisper.language.clone(),
+        };
+        self.download.subtitle_detect_generation =
+            self.download.subtitle_detect_generation.wrapping_add(1);
+        let generation = self.download.subtitle_detect_generation;
+        self.download.subtitle_detecting = true;
+        self.download.subtitle_detected_title.clear();
+        self.download.subtitle_detected_choices.clear();
+        self.download.subtitle_detected_key = Some((url, cookies_text));
+        self.download.selected_subtitle = None;
+        self.set_status("正在检测在线字幕…", cx);
+        let receiver = download::spawn_subtitle_detection(request);
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("字幕检测任务被中断".to_string()));
+            this.update_in(cx, |this, window, cx| {
+                this.finish_subtitle_detection(generation, result, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_subtitle_detection(
+        &mut self,
+        generation: u64,
+        result: Result<SubtitleDetection, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.download.subtitle_detect_generation {
+            return;
+        }
+        self.download.subtitle_detecting = false;
+        match result {
+            Ok(detection) if !detection.choices.is_empty() => {
+                self.download.subtitle_detected_title = detection.title;
+                self.download.subtitle_detected_choices = detection.choices;
+                let labels: Vec<String> = self
+                    .download
+                    .subtitle_detected_choices
+                    .iter()
+                    .map(SubtitleChoice::label)
+                    .collect();
+                self.download.subtitle_select.update(cx, |select, cx| {
+                    select.set_options(labels, cx);
+                    select.set_selected(0, cx);
+                });
+                self.open_subtitle_dialog(window, cx);
+                self.set_status("请选择要使用的在线字幕", cx);
+            }
+            Ok(_) => {
+                self.reset_subtitle_mode(cx);
+                self.set_status("该视频没有可用的在线字幕", cx);
+            }
+            Err(error) => {
+                self.reset_subtitle_mode(cx);
+                self.set_status(
+                    format!("检测在线字幕失败：{}", crate::net::redact_text(&error)),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn open_subtitle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.download.subtitle_detected_title.clone();
+        let select = self.download.subtitle_select.clone();
+        let cancel = self.download.subtitle_cancel.clone();
+        let confirm = self.download.subtitle_confirm.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            dialog
+                .title("选择在线字幕")
+                .w(px(440.))
+                .overlay_closable(false)
+                .keyboard(false)
+                .close_button(false)
+                .child(
+                    v_flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(SharedString::from(format!("视频：{title}"))),
+                        )
+                        .child(div().text_sm().child("请选择要使用的在线字幕："))
+                        .child(select.clone()),
+                )
+                .footer(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(cancel.clone())
+                        .child(confirm.clone()),
+                )
+        });
+    }
+
+    fn cancel_subtitle_choice(&mut self, cx: &mut Context<Self>) {
+        self.reset_subtitle_mode(cx);
+        self.set_status("已取消选择在线字幕", cx);
+    }
+
+    fn confirm_subtitle_choice(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.download.subtitle_select.read(cx).selected_index() else {
+            return false;
+        };
+        let Some(choice) = self.download.subtitle_detected_choices.get(index).cloned() else {
+            return false;
+        };
+        let Some((url, cookies)) = self.download.subtitle_detected_key.clone() else {
+            return false;
+        };
+        self.download.selected_subtitle = Some(SelectedSubtitle {
+            url,
+            cookies,
+            choice: choice.clone(),
+        });
+        self.set_status(format!("已选择在线字幕：{}", choice.label()), cx);
+        true
     }
 
     /// 起一个任务并开始轮询；`task` 决定这次要做哪几步。
@@ -843,7 +1143,15 @@ impl AppView {
 
         // 需要转写时才有必要要求 Whisper；只总结已有转写时不需要。
         let needs_whisper = match &task {
-            JobTask::Download { action, .. } => action.wants_transcript(),
+            JobTask::Download {
+                action,
+                subtitle_mode,
+                subtitle,
+                ..
+            } => {
+                action.wants_transcript()
+                    && !(subtitle_mode.uses_for_transcript() && subtitle.is_some())
+            }
             JobTask::Retranscribe { .. } => true,
             JobTask::Resummarize { record } => !exists(&record.transcript),
             // 补下视频 / 音频只走下载与合流，不碰 Whisper。
@@ -1055,6 +1363,7 @@ impl AppView {
         self.download
             .quality
             .update(cx, |select, cx| select.set_selected(0, cx));
+        self.reset_subtitle_mode(cx);
         self.set_status("已重置下载表单", cx);
     }
 

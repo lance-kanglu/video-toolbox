@@ -32,6 +32,9 @@ use yt_dlp::{DownloadPriority, DownloadStatus, Downloader};
 const METADATA_TIMEOUT: Duration = Duration::from_secs(600);
 /// 从合流文件抽音频的预算。
 const EXTRACT_AUDIO_TIMEOUT: Duration = Duration::from_secs(600);
+/// 在线字幕下载的预算与响应体上限。
+const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
+const SUBTITLE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// 首次下载 yt-dlp / ffmpeg 的预算：源站卡住时不能让任务永远停在「正在下载…」。
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// 转写预算的默认值与上限；实际预算按视频时长放宽 (2 倍时长)。
@@ -104,6 +107,83 @@ impl DownloadAction {
     pub fn wants_summary(self) -> bool {
         matches!(self, Self::AudioWithSummary | Self::VideoWithSummary)
     }
+}
+
+/// 在线字幕策略，顺序与界面下拉菜单一致。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SubtitleMode {
+    #[default]
+    Ignore,
+    DownloadOnly,
+    UseForTranscript,
+}
+
+impl SubtitleMode {
+    pub const LABELS: [&'static str; 3] = ["忽略", "仅下载字幕", "下载字幕并代替转写"];
+    pub const DEFAULT_INDEX: usize = 0;
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::DownloadOnly,
+            2 => Self::UseForTranscript,
+            _ => Self::Ignore,
+        }
+    }
+
+    pub fn wants_subtitle(self) -> bool {
+        !matches!(self, Self::Ignore)
+    }
+
+    pub fn uses_for_transcript(self) -> bool {
+        matches!(self, Self::UseForTranscript)
+    }
+}
+
+/// 一条可用的在线字幕。B 站直接把字幕正文放在元数据里，其他站点通常给 URL。
+#[derive(Clone, Debug)]
+pub struct SubtitleChoice {
+    pub language: String,
+    pub extension: String,
+    pub name: Option<String>,
+    pub automatic: bool,
+    pub data: Option<String>,
+    pub url: Option<String>,
+}
+
+impl SubtitleChoice {
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.extension.to_ascii_uppercase()];
+        parts.push(if self.automatic {
+            "自动字幕".to_string()
+        } else {
+            "人工字幕".to_string()
+        });
+        let detail = parts.join(", ");
+        match self.name.as_deref().filter(|name| !name.is_empty()) {
+            Some(name) if name != self.language => {
+                format!("{} - {} ({detail})", self.language, name)
+            }
+            _ => format!("{} ({detail})", self.language),
+        }
+    }
+}
+
+/// 前置检测的结果：视频标题与可供选择的字幕。
+#[derive(Clone, Debug)]
+pub struct SubtitleDetection {
+    pub title: String,
+    pub choices: Vec<SubtitleChoice>,
+}
+
+/// 前置检测的请求；检测只跑 yt-dlp，不创建下载任务。
+#[derive(Clone)]
+pub struct SubtitleDetectRequest {
+    pub url: String,
+    pub cookies: Option<PathBuf>,
+    pub bin_dir: PathBuf,
+    pub ytdlp: Option<PathBuf>,
+    pub node: Option<PathBuf>,
+    pub preferred_language: String,
 }
 
 /// 下载画质：只影响视频流，音频仍取最佳。
@@ -252,6 +332,8 @@ pub enum JobTask {
         cookies: Option<PathBuf>,
         action: DownloadAction,
         quality: DownloadQuality,
+        subtitle_mode: SubtitleMode,
+        subtitle: Option<SubtitleChoice>,
     },
     /// 只重跑转写，适用于转写文件缺失的记录。
     Retranscribe { record: DownloadRecord },
@@ -574,6 +656,8 @@ async fn run(
             cookies,
             action,
             quality,
+            subtitle_mode,
+            subtitle,
         } => {
             run_download(
                 request,
@@ -581,6 +665,8 @@ async fn run(
                 cookies.as_deref(),
                 *action,
                 *quality,
+                *subtitle_mode,
+                subtitle.as_ref(),
                 state,
                 control,
                 record,
@@ -918,6 +1004,8 @@ async fn run_download(
     cookies: Option<&Path>,
     action: DownloadAction,
     quality: DownloadQuality,
+    subtitle_mode: SubtitleMode,
+    subtitle: Option<&SubtitleChoice>,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
@@ -955,6 +1043,8 @@ async fn run_download(
         cookies,
         action,
         quality,
+        subtitle_mode,
+        subtitle,
         &downloader,
         &ytdlp,
         &ffmpeg,
@@ -978,6 +1068,8 @@ async fn download_with(
     cookies: Option<&Path>,
     action: DownloadAction,
     quality: DownloadQuality,
+    subtitle_mode: SubtitleMode,
+    subtitle: Option<&SubtitleChoice>,
     downloader: &Downloader,
     ytdlp: &Path,
     ffmpeg: &Path,
@@ -1131,18 +1223,37 @@ async fn download_with(
     }
     check(control)?;
 
+    let subtitle_text = if subtitle_mode.wants_subtitle() {
+        match subtitle {
+            Some(choice) => prepare_subtitle(&folder, choice, state, control).await?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    check(control)?;
+
     let mut transcript = None;
     if action.wants_transcript() {
-        let audio =
-            audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
-        let text = transcribe(
-            request,
-            &audio,
-            state,
-            control,
-            transcription_budget(video.duration),
-        )
-        .await?;
+        let text = if subtitle_mode.uses_for_transcript()
+            && subtitle_text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            crate::logger::info("使用在线字幕代替 Whisper 转写");
+            subtitle_text.clone().unwrap_or_default()
+        } else {
+            let audio =
+                audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
+            transcribe(
+                request,
+                &audio,
+                state,
+                control,
+                transcription_budget(video.duration),
+            )
+            .await?
+        };
         write_transcript(&folder, record, &text).await?;
         transcript = Some(text);
     }
@@ -1292,6 +1403,172 @@ async fn write_text_atomic(path: &Path, text: &str) -> Result<(), RunError> {
         )));
     }
     Ok(())
+}
+
+/// 把一个已选中的在线字幕落到下载目录里，并返回可供总结使用的纯文本。
+///
+/// 返回 `None` 表示字幕内容为空或解析不出文本；调用方会按未选中字幕处理，
+/// 「下载字幕并代替转写」在这种情况下回退到 Whisper。
+async fn prepare_subtitle(
+    folder: &Path,
+    choice: &SubtitleChoice,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+) -> Result<Option<String>, RunError> {
+    check(control)?;
+    set_phase(
+        state,
+        Phase::Downloading,
+        PROGRESS_DOWNLOAD_END,
+        format!("正在获取在线字幕 {}…", choice.label()),
+    );
+    let raw = subtitle_content(choice, control).await?;
+    if raw.trim().is_empty() {
+        crate::logger::warn(format!("在线字幕内容为空：{}", choice.label()));
+        return Ok(None);
+    }
+    let path = folder.join(subtitle_file_name(choice));
+    write_text_atomic(&path, &raw).await?;
+    crate::logger::info(format!(
+        "在线字幕已保存：{} · 文件 {}",
+        choice.label(),
+        path.display()
+    ));
+    let text = subtitle_to_text(&raw, &choice.extension);
+    if text.trim().is_empty() {
+        crate::logger::warn(format!("在线字幕解析后没有文本：{}", choice.label()));
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+async fn subtitle_content(
+    choice: &SubtitleChoice,
+    control: &Arc<JobControl>,
+) -> Result<String, RunError> {
+    if let Some(data) = &choice.data {
+        return Ok(data.clone());
+    }
+    let url = choice.url.clone().ok_or_else(|| {
+        RunError::Failed(format!("字幕 {} 没有可用内容或下载地址", choice.label()))
+    })?;
+    crate::logger::info(format!(
+        "下载在线字幕：{} · 主机 {}",
+        choice.label(),
+        host_of(&url)
+    ));
+    let result = tokio::task::spawn_blocking(move || fetch_subtitle_url(&url))
+        .await
+        .map_err(|error| RunError::Failed(format!("字幕下载任务异常：{error}")))?;
+    check(control)?;
+    result.map_err(RunError::Failed)
+}
+
+fn fetch_subtitle_url(url: &str) -> Result<String, String> {
+    let mut response = ureq::get(url)
+        .header("User-Agent", "Mozilla/5.0")
+        .config()
+        .proxy(ureq::Proxy::try_from_env())
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(SUBTITLE_TIMEOUT))
+        .build()
+        .call()
+        .map_err(|error| format!("字幕下载失败：{error}"))?;
+    crate::net::read_limited_body(response.body_mut().as_reader(), SUBTITLE_MAX_BYTES)
+        .map_err(|error| format!("字幕下载失败：{error}"))
+}
+
+fn subtitle_file_name(choice: &SubtitleChoice) -> String {
+    let language: String = choice
+        .language
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let language = if language.is_empty() {
+        "und".to_string()
+    } else {
+        language
+    };
+    let extension = if choice.extension.eq_ignore_ascii_case("vtt") {
+        "vtt"
+    } else {
+        "srt"
+    };
+    format!("subtitle.{language}.{extension}")
+}
+
+/// 把 SRT / VTT 字幕转成适合交给总结模型的纯文本。
+fn subtitle_to_text(content: &str, extension: &str) -> String {
+    let is_vtt = extension
+        .trim_start_matches('.')
+        .eq_ignore_ascii_case("vtt");
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    let mut header = is_vtt;
+    let mut in_block = false;
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            header = false;
+            in_block = false;
+            continue;
+        }
+        if header {
+            continue;
+        }
+        if is_vtt
+            && (line.starts_with("NOTE") || line.starts_with("STYLE") || line.starts_with("REGION"))
+        {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            continue;
+        }
+        if line.contains("-->") {
+            continue;
+        }
+        if line.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let text = strip_subtitle_markup(line);
+        if !text.is_empty() {
+            out.push(text);
+        }
+    }
+    out.join("\n")
+}
+
+fn strip_subtitle_markup(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            for next in chars.by_ref() {
+                if next == '>' {
+                    break;
+                }
+            }
+            out.push(' ');
+        } else if ch == '{' {
+            for next in chars.by_ref() {
+                if next == '}' {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 把下载过程中的字节进度汇总成 2% ~ 70% 之间的总进度。
@@ -2158,20 +2435,18 @@ fn douyin_fallback_error(original: &str, fallback: &str) -> String {
     )
 }
 
-/// 自己跑一次 `yt-dlp --dump-single-json` 取元数据，再反序列化成 crate 的 [`Video`]。
+/// 自己跑一次 `yt-dlp --dump-single-json`，返回原始 JSON。
 ///
-/// 不走 `Downloader::fetch_video_infos` 是因为它的反序列化对 B 站不友好：B 站返回的
-/// `duration` 是浮点数 (如 `212.393`)，而模型的字段是 `i64`，整份 JSON 会解析失败。
-/// 这里先把这些整数字段收敛成整数，再交给同一个模型。
-async fn fetch_video_ytdlp(
+/// 入口已经挡过一道；补下用的是记录里存的旧链接，这里再核一次。
+async fn run_ytdlp_json(
     ytdlp: &Path,
     url: &str,
     cookies: Option<&Path>,
     node: Option<&Path>,
-) -> Result<yt_dlp::model::Video, String> {
+    extra_args: &[&str],
+) -> Result<serde_json::Value, String> {
     use std::process::Stdio;
 
-    // 入口已经挡过一道；补下用的是记录里存的旧链接，这里再核一次。
     if !crate::net::is_http_url(url) {
         return Err(format!(
             "不是有效的视频链接：{}",
@@ -2186,6 +2461,7 @@ async fn fetch_video_ytdlp(
         "--no-playlist",
         "--dump-single-json",
     ]);
+    command.args(extra_args);
     if let Some(cookies) = cookies {
         command.arg(format!("--cookies={}", cookies.display()));
     }
@@ -2220,8 +2496,185 @@ async fn fetch_video_ytdlp(
         });
     }
 
-    let mut value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("yt-dlp 输出不是合法 JSON：{error}"))?;
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("yt-dlp 输出不是合法 JSON：{error}"))
+}
+
+/// 检测在线字幕：让 yt-dlp 把字幕元数据一起吐出来，解析成可选列表。
+pub fn spawn_subtitle_detection(
+    request: SubtitleDetectRequest,
+) -> tokio::sync::oneshot::Receiver<Result<SubtitleDetection, String>> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build();
+        let result = match runtime {
+            Ok(runtime) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(detect_subtitles(request))
+            }))
+            .unwrap_or_else(|payload| {
+                Err(format!(
+                    "字幕检测线程异常退出：{}",
+                    crate::logger::panic_payload(&*payload)
+                ))
+            }),
+            Err(error) => Err(format!("无法创建字幕检测运行时：{error}")),
+        };
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+async fn detect_subtitles(request: SubtitleDetectRequest) -> Result<SubtitleDetection, String> {
+    let state = Arc::new(Mutex::new(JobState::default()));
+    let control = Arc::new(JobControl::new());
+    let ytdlp = ensure_ytdlp(request.ytdlp, &request.bin_dir, &state, &control)
+        .await
+        .map_err(|error| match error {
+            RunError::Failed(message) => message,
+            RunError::Cancelled => "字幕检测已取消".to_string(),
+        })?;
+    let value = run_ytdlp_json(
+        &ytdlp,
+        &request.url,
+        request.cookies.as_deref(),
+        request.node.as_deref(),
+        &["--skip-download", "--write-subs", "--sub-langs", "all"],
+    )
+    .await?;
+    let title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("video");
+    Ok(SubtitleDetection {
+        title: clean_title(title, id),
+        choices: parse_subtitle_choices(&value, &request.preferred_language),
+    })
+}
+
+fn parse_subtitle_choices(value: &serde_json::Value, preferred: &str) -> Vec<SubtitleChoice> {
+    let mut choices = Vec::new();
+    collect_subtitle_entries(value.get("subtitles"), false, &mut choices);
+    collect_subtitle_entries(value.get("automatic_captions"), true, &mut choices);
+    choices.sort_by(|a, b| {
+        subtitle_sort_score(b, preferred)
+            .cmp(&subtitle_sort_score(a, preferred))
+            .then_with(|| a.language.cmp(&b.language))
+    });
+    let mut seen = Vec::new();
+    choices.retain(|choice| {
+        let key = (choice.language.to_ascii_lowercase(), choice.automatic);
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    choices
+}
+
+fn collect_subtitle_entries(
+    map: Option<&serde_json::Value>,
+    automatic: bool,
+    out: &mut Vec<SubtitleChoice>,
+) {
+    let Some(map) = map.and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    for (language, items) in map {
+        let Some(items) = items.as_array() else {
+            continue;
+        };
+        for item in items {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let extension = object
+                .get("ext")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(extension.as_str(), "srt" | "vtt") {
+                continue;
+            }
+            let data = object
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let url = object
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if data.is_none() && url.is_none() {
+                continue;
+            }
+            out.push(SubtitleChoice {
+                language: language.clone(),
+                extension,
+                name: object
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                automatic,
+                data,
+                url,
+            });
+        }
+    }
+}
+
+fn subtitle_sort_score(choice: &SubtitleChoice, preferred: &str) -> (u8, u8, u8) {
+    let manual = if choice.automatic { 0 } else { 1 };
+    let language = choice.language.to_ascii_lowercase();
+    let preferred = preferred.trim().to_ascii_lowercase();
+    let language_score = if preferred.is_empty() || preferred == "auto" {
+        if matches!(language.as_str(), "zh-hans" | "zh-cn") {
+            5
+        } else if language == "zh" {
+            4
+        } else if language.starts_with("zh-") {
+            3
+        } else if language.ends_with("-zh") {
+            2
+        } else if language.starts_with("en") {
+            1
+        } else {
+            0
+        }
+    } else if language == preferred {
+        5
+    } else if language.starts_with(&format!("{preferred}-")) {
+        4
+    } else if language.ends_with(&format!("-{preferred}")) {
+        3
+    } else if language.starts_with(&preferred) {
+        2
+    } else {
+        0
+    };
+    let format = if choice.extension == "srt" { 2 } else { 1 };
+    (manual, language_score, format)
+}
+
+/// 自己跑一次 `yt-dlp --dump-single-json` 取元数据，再反序列化成 crate 的 [`Video`]。
+///
+/// 不走 `Downloader::fetch_video_infos` 是因为它的反序列化对 B 站不友好：B 站返回的
+/// `duration` 是浮点数 (如 `212.393`)，而模型的字段是 `i64`，整份 JSON 会解析失败。
+/// 这里先把这些整数字段收敛成整数，再交给同一个模型。
+async fn fetch_video_ytdlp(
+    ytdlp: &Path,
+    url: &str,
+    cookies: Option<&Path>,
+    node: Option<&Path>,
+) -> Result<yt_dlp::model::Video, String> {
+    let mut value = run_ytdlp_json(ytdlp, url, cookies, node, &[]).await?;
     normalize_integers(&mut value);
     fill_video_defaults(&mut value);
     fill_thumbnail_defaults(&mut value);
@@ -2337,12 +2790,12 @@ fn normalize_integers(value: &mut serde_json::Value) {
 }
 
 /// yt-dlp 与 ffmpeg 都放在配置目录的 `bin` 下；缺哪个由 crate 自己下载。
-async fn ensure_binaries(
-    request: &JobRequest,
+async fn ensure_ytdlp(
+    ytdlp: Option<PathBuf>,
+    bin_dir: &Path,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
-) -> Result<(PathBuf, PathBuf), RunError> {
-    let bin_dir = &request.bin_dir;
+) -> Result<PathBuf, RunError> {
     tokio::fs::create_dir_all(bin_dir)
         .await
         .map_err(|error| format!("无法创建工具目录 {}：{error}", bin_dir.display()))?;
@@ -2350,7 +2803,7 @@ async fn ensure_binaries(
 
     // 解析顺序：设置里已找到的 (环境变量 / PATH / 手动指定 / 托管目录) → 托管目录 →
     // 自动下载。下载走的是后台线程，界面照常轮询进度。
-    let ytdlp = match request.ytdlp.clone().filter(|path| path.is_file()) {
+    let ytdlp = match ytdlp.filter(|path| path.is_file()) {
         Some(path) => path,
         None => match resolve_ytdlp(bin_dir) {
             Some(path) => path,
@@ -2362,7 +2815,7 @@ async fn ensure_binaries(
                     "首次使用，正在下载 yt-dlp…",
                 );
                 let install = install_tool(
-                    LibraryInstaller::new(bin_dir.clone()).install_youtube(None),
+                    LibraryInstaller::new(bin_dir.to_path_buf()).install_youtube(None),
                     control,
                     INSTALL_TIMEOUT,
                 )
@@ -2373,6 +2826,18 @@ async fn ensure_binaries(
             }
         },
     };
+    // 版本只记一次：日志里能看出这次跑的是哪个 yt-dlp，升级策略见 README。
+    log_ytdlp_version(&ytdlp).await;
+    Ok(ytdlp)
+}
+
+async fn ensure_binaries(
+    request: &JobRequest,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+) -> Result<(PathBuf, PathBuf), RunError> {
+    let bin_dir = &request.bin_dir;
+    let ytdlp = ensure_ytdlp(request.ytdlp.clone(), bin_dir, state, control).await?;
 
     let ffmpeg = match request.ffmpeg.clone().filter(|path| path.is_file()) {
         Some(path) => path,
@@ -2397,9 +2862,6 @@ async fn ensure_binaries(
             }
         },
     };
-
-    // 版本只记一次：日志里能看出这次跑的是哪个 yt-dlp，升级策略见 README。
-    log_ytdlp_version(&ytdlp).await;
 
     Ok((ytdlp, ffmpeg))
 }
@@ -3001,10 +3463,11 @@ mod tests {
     use super::{
         DownloadAction, DownloadQuality, FetchFailure, HttpDownloadError, HttpStream, JobControl,
         JobOutcome, JobSession, JobState, PollAction, RetryPolicy, StreamLane, StreamProgress,
-        clean_title, cleanup_partial_download, douyin_fallback_error, download_progress,
-        is_direct_url, js_runtime_args, load_records, parse_content_range, parse_retry_after,
-        redact_urls, report_download_progress, save_records, stream_lane, stream_referer,
-        unique_folder,
+        SubtitleChoice, SubtitleDetectRequest, SubtitleMode, clean_title, cleanup_partial_download,
+        douyin_fallback_error, download_progress, is_direct_url, js_runtime_args, load_records,
+        parse_content_range, parse_retry_after, parse_subtitle_choices, redact_urls,
+        report_download_progress, save_records, stream_lane, stream_referer, subtitle_file_name,
+        subtitle_to_text, unique_folder,
     };
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
@@ -3308,6 +3771,8 @@ mod tests {
             cookies: None,
             action: DownloadAction::AudioOnly,
             quality: DownloadQuality::Best,
+            subtitle_mode: super::SubtitleMode::Ignore,
+            subtitle: None,
         };
         let label = super::describe_task(&task);
         assert!(
@@ -3393,6 +3858,64 @@ mod tests {
         assert!(video_only.wants_video());
         assert!(!video_only.wants_audio());
         assert!(!video_only.wants_summary());
+    }
+
+    #[test]
+    fn subtitle_modes_match_the_dropdown() {
+        assert_eq!(SubtitleMode::DEFAULT_INDEX, 0);
+        assert_eq!(SubtitleMode::from_index(0), SubtitleMode::Ignore);
+        assert_eq!(SubtitleMode::from_index(1), SubtitleMode::DownloadOnly);
+        assert_eq!(SubtitleMode::from_index(2), SubtitleMode::UseForTranscript);
+        assert!(!SubtitleMode::Ignore.wants_subtitle());
+        assert!(SubtitleMode::DownloadOnly.wants_subtitle());
+        assert!(!SubtitleMode::DownloadOnly.uses_for_transcript());
+        assert!(SubtitleMode::UseForTranscript.uses_for_transcript());
+    }
+
+    #[test]
+    fn subtitle_choices_skip_danmaku_and_prefer_chinese_srt() {
+        let value = serde_json::json!({
+            "subtitles": {
+                "danmaku": [{"ext": "xml", "url": "https://example.com/danmaku.xml"}],
+                "ai-zh": [{"ext": "srt", "data": "ai"}],
+                "zh-Hans": [{"ext": "srt", "data": "manual"}],
+                "en": [{"ext": "vtt", "url": "https://example.com/en.vtt"}]
+            },
+            "automatic_captions": {
+                "zh-Hans": [{"ext": "vtt", "url": "https://example.com/auto.vtt"}]
+            }
+        });
+        let choices = parse_subtitle_choices(&value, "auto");
+        assert!(choices.iter().all(|choice| choice.extension != "xml"));
+        assert_eq!(choices[0].language, "zh-Hans");
+        assert!(!choices[0].automatic);
+        assert_eq!(choices[0].data.as_deref(), Some("manual"));
+        assert!(choices.iter().any(|choice| choice.language == "ai-zh"));
+
+        let english = parse_subtitle_choices(&value, "en");
+        assert_eq!(english[0].language, "en");
+        assert_eq!(english[0].extension, "vtt");
+    }
+
+    #[test]
+    fn subtitle_text_is_extracted_from_srt_and_vtt() {
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\n你好 <i>世界</i>\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n第二句\r\n";
+        assert_eq!(subtitle_to_text(srt, "srt"), "你好 世界\n第二句");
+
+        let vtt =
+            "WEBVTT\n\nNOTE skip this\n\n1\n00:00:01.000 --> 00:00:02.000\nHello <c>world</c>\n";
+        assert_eq!(subtitle_to_text(vtt, "vtt"), "Hello world");
+        assert_eq!(
+            subtitle_file_name(&SubtitleChoice {
+                language: "zh/CN".to_string(),
+                extension: "SRT".to_string(),
+                name: None,
+                automatic: false,
+                data: None,
+                url: Some("https://example.com/sub.srt".to_string()),
+            }),
+            "subtitle.zh_CN.srt"
+        );
     }
 
     #[test]
@@ -4512,6 +5035,8 @@ exit /b 1
                 cookies: None,
                 action: DownloadAction::VideoOnly,
                 quality: DownloadQuality::Best,
+                subtitle_mode: super::SubtitleMode::Ignore,
+                subtitle: None,
             },
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
@@ -4768,6 +5293,37 @@ exit /b 1
         }
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(read) = stream.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let header = String::from_utf8_lossy(&buffer[..head_end]);
+            let lower = header.to_ascii_lowercase();
+            if let Some(length) = header.lines().find_map(|line| {
+                line.split_once(':').and_then(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+            }) && buffer.len() >= head_end + 4 + length
+            {
+                break;
+            }
+            if lower.contains("transfer-encoding: chunked")
+                && buffer.windows(5).any(|window| window == b"0\r\n\r\n")
+            {
+                break;
+            }
+        }
+    }
+
     /// 真联网的端到端检查：自己装 yt-dlp/ffmpeg，抓一个视频的音频，最后落一条记录。
     ///
     /// 默认忽略；要跑就把地址放进 `VIDEO_TOOLBOX_TEST_URL`，再执行
@@ -4802,6 +5358,8 @@ exit /b 1
                 cookies,
                 action,
                 quality: super::DownloadQuality::Best,
+                subtitle_mode: super::SubtitleMode::Ignore,
+                subtitle: None,
             },
         );
         let outcome = run_job(request);
@@ -4814,6 +5372,96 @@ exit /b 1
             let audio = record.audio.expect("音频路径");
             assert!(audio.is_file(), "音频不存在：{}", audio.display());
         }
+    }
+
+    /// 真联网检查：检测在线字幕 → 选中中文字幕 → 下载音频并用字幕代替 Whisper。
+    #[test]
+    #[ignore = "需要联网，且要设置 VIDEO_TOOLBOX_TEST_URL"]
+    fn a_real_download_uses_the_selected_online_subtitle() {
+        let url = std::env::var("VIDEO_TOOLBOX_TEST_URL").expect("设置 VIDEO_TOOLBOX_TEST_URL");
+        let cookies = std::env::var("VIDEO_TOOLBOX_TEST_COOKIES")
+            .ok()
+            .map(std::path::PathBuf::from);
+        let dir = std::env::temp_dir().join("video-toolbox-e2e-online-subtitle");
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::logger::init(&dir);
+
+        let receiver = super::spawn_subtitle_detection(SubtitleDetectRequest {
+            url: url.clone(),
+            cookies: cookies.clone(),
+            bin_dir: dir.join("bin"),
+            ytdlp: crate::tools::detect(crate::tools::Tool::Ytdlp),
+            node: crate::tools::detect(crate::tools::Tool::Node),
+            preferred_language: "auto".to_string(),
+        });
+        let detection = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(receiver)
+            .unwrap()
+            .expect("检测在线字幕");
+        let choice = detection
+            .choices
+            .iter()
+            .find(|choice| choice.language.starts_with("zh"))
+            .cloned()
+            .expect("应检测到中文字幕");
+        assert!(choice.data.is_some() || choice.url.is_some());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            let body = "{\"choices\":[{\"message\":{\"content\":\"## 总结\\n\\n测试总结\"}}]}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let mut request = e2e_request(
+            &dir,
+            super::JobTask::Download {
+                url,
+                cookies,
+                action: super::DownloadAction::AudioWithSummary,
+                quality: super::DownloadQuality::Best,
+                subtitle_mode: super::SubtitleMode::UseForTranscript,
+                subtitle: Some(choice),
+            },
+        );
+        request.ai = crate::config::AiConfig {
+            base_url: format!("http://{address}"),
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        };
+        request.whisper_exe = std::path::PathBuf::from("whisper-must-not-run.exe");
+        let outcome = run_job(request);
+        server.join().unwrap();
+        assert!(outcome.error.is_none(), "错误：{:?}", outcome.error);
+        let record = outcome.record.expect("下载记录");
+        let folder = record.folder.clone();
+        let audio = record.audio.expect("音频路径");
+        assert!(audio.is_file());
+        let transcript = record.transcript.expect("转写路径");
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        assert!(
+            text.contains("会计") || text.contains("字幕"),
+            "字幕转写应包含中文文本：{text:.80}"
+        );
+        let summary = record.summary.expect("总结路径");
+        assert!(summary.is_file());
+        assert!(
+            std::fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("subtitle.")),
+            "原始字幕文件应保存在下载目录"
+        );
     }
 
     /// 真联网检查「重新下载音频」：只补音频，写回记录原来的目录，id 不变。

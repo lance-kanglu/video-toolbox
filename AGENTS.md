@@ -6,7 +6,7 @@
 
 ```bash
 cargo run              # 编译并运行
-cargo test             # 单元 / 假服务测试；5 条真实 E2E 默认 ignored
+cargo test             # 单元 / 假服务测试；6 条真实 E2E 默认 ignored
 pwsh -NoProfile -File .\utils\check.ps1   # fmt + clippy + test + 版本一致性
 ```
 
@@ -144,7 +144,7 @@ Mica 材质画在窗口背后，`PrintWindow` 抓不到；要核材质得用屏�
 VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" \
 VIDEO_TOOLBOX_TEST_COOKIES="D:/temp/cookies.txt" \
 VIDEO_TOOLBOX_TEST_ACTION=audio \
-cargo test -- --ignored --test-threads=1 a_real_download
+cargo test -- --ignored --test-threads=1 a_real_download_produces_a_record
 ```
 
 `VIDEO_TOOLBOX_TEST_ACTION` 可取 `audio` (默认) / `video` / `summary`；`summary` 会真的拉起 Whisper-Server 转写，但没有 API Key 时会在总结这一步停下，正好用来核对转写产物。
@@ -157,13 +157,14 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored --test-t
 
 ## 端到端测试 (默认忽略)
 
-仓库里共有 5 条真环境用例，全部带 `#[ignore]`，默认的 `cargo test` 不会执行。它们会写固定的临时目录，还共用日志单例，**建议加 `--test-threads=1` 逐条跑**，避免并行时互相抢目录与日志。
+仓库里共有 6 条真环境用例，全部带 `#[ignore]`，默认的 `cargo test` 不会执行。它们会写固定的临时目录，还共用日志单例，**建议加 `--test-threads=1` 逐条跑**，避免并行时互相抢目录与日志。
 
 | 用例 (过滤词) | 环境变量 | 产物核对点 |
 | --- | --- | --- |
 | `analyze_a_real_media_file` | `VIDEO_TOOLBOX_TEST_MEDIA` | 只读素材；加 `--nocapture` 打印归一化后的 `MediaEntry` |
 | `convert_a_real_video_with_the_last_subtitle` | `VIDEO_TOOLBOX_TEST_MEDIA` (素材需带内封文本字幕) | `%TEMP%\video-toolbox-convert-test\` 下的 `..._结果.mp4` 非空；回显含 `-vf` 与 `完成：` |
 | `a_real_download_produces_a_record` | `VIDEO_TOOLBOX_TEST_URL`，可选 `VIDEO_TOOLBOX_TEST_COOKIES` 与 `VIDEO_TOOLBOX_TEST_ACTION` | `%TEMP%\video-toolbox-e2e\downloads\<标题>\` 下的视频 / 音频；日志在 `%TEMP%\video-toolbox-e2e\logs\video-toolbox.log` |
+| `a_real_download_uses_the_selected_online_subtitle` | `VIDEO_TOOLBOX_TEST_URL`，需要 `VIDEO_TOOLBOX_TEST_COOKIES` | 检测并选中文在线字幕，用字幕替代 Whisper；`%TEMP%\video-toolbox-e2e-online-subtitle\downloads\<标题>\` 下存在音频、`subtitle.*`、`transcript.txt` 与 `summary.md` |
 | `a_real_redownload_writes_the_audio_back` | `VIDEO_TOOLBOX_TEST_URL`，可选 cookies | `%TEMP%\video-toolbox-e2e-redownload\record\audio.*` 存在，记录 id 不变 |
 | `a_real_redownload_writes_the_video_back` | `VIDEO_TOOLBOX_TEST_URL`，可选 cookies | `%TEMP%\video-toolbox-e2e-redownload-video\record\video.mp4` 存在，记录 id 不变 |
 
@@ -176,7 +177,7 @@ VIDEO_TOOLBOX_TEST_MEDIA="D:/videos/sample.mkv" cargo test -- --ignored --test-t
 VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" \
 VIDEO_TOOLBOX_TEST_COOKIES="D:/temp/cookies.txt" \
 VIDEO_TOOLBOX_TEST_ACTION=audio \
-cargo test -- --ignored --test-threads=1 a_real_download
+cargo test -- --ignored --test-threads=1 a_real_download_produces_a_record
 
 # 补下视频 / 音频：换同一个 URL 再跑两条
 VIDEO_TOOLBOX_TEST_URL="https://www.youtube.com/watch?v=R4004JF6Nlw" cargo test -- --ignored --test-threads=1 a_real_redownload_writes_the_audio_back
