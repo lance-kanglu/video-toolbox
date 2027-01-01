@@ -1,6 +1,6 @@
 [package]
 name = "video-toolbox"
-version = "1.9.1"
+version = "1.10.0"
 edition = "2024"
 # 工具链由 rust-toolchain.toml 固定；项目不维护 MSRV，不声明 rust-version。
 description = "视频工具箱：拖入视频即可分析、转换，填链接即可下载、转写与总结"
