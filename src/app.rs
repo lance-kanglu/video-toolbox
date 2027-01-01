@@ -1366,7 +1366,7 @@ impl Render for AppView {
                 cx,
             ),
         };
-        let overlay = self.subtitle_dialog_overlay(cx);
+        let overlay = self.subtitle_dialog_overlay(window, cx);
 
         div()
             .relative()

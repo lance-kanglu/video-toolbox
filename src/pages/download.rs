@@ -40,6 +40,16 @@ const NAV: Nav = Nav::new(
 const SUMMARY_MIN_HEIGHT: f32 = 200.;
 /// 下载管理表格的固定高度。
 const TABLE_HEIGHT: f32 = 480.;
+/// 在线字幕选择弹窗卡片的宽度。
+const SUBTITLE_DIALOG_WIDTH: f32 = 440.;
+/// 弹窗里视频名最多展示的行数。
+const SUBTITLE_TITLE_MAX_LINES: usize = 3;
+/// 弹窗视频名的字号，与渲染处的 `.text_sm()` 一致 (0.875rem)。
+const SUBTITLE_TITLE_FONT_SIZE_REMS: f32 = 0.875;
+/// 视频名的换行测量宽度：卡片 440px 减去两侧 20px 内边距与两条 1px 描边，再留
+/// 2px 余量。测量按字符宽度累加、不含字距，量出来只会偏宽，宁可提前折行，
+/// 也不能给出实际渲染装不下的三行。
+const SUBTITLE_TITLE_WRAP_WIDTH: f32 = SUBTITLE_DIALOG_WIDTH - 44.;
 /// 记录写盘的串行化与版本号：后台任务只让最后一次请求真正落盘。
 static RECORD_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static RECORD_SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -1124,12 +1134,30 @@ impl AppView {
     }
 
     /// 在线字幕选择弹窗：铺在整页之上的自绘模态，卡片底色用不透明面板色。
-    pub(crate) fn subtitle_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn subtitle_dialog_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.download.subtitle_dialog_open {
             return div().into_any_element();
         }
         let palette = self.palette;
-        let title = self.download.subtitle_detected_title.clone();
+        // 视频名按弹窗内容宽度测量：三行装不下就在中间放省略号，开头与结尾都可见。
+        let title_font_size = rems(SUBTITLE_TITLE_FONT_SIZE_REMS).to_pixels(window.rem_size());
+        let title = middle_truncate(
+            &self.download.subtitle_detected_title,
+            SUBTITLE_TITLE_MAX_LINES,
+            &mut |text| {
+                wrapped_line_count(
+                    window,
+                    cx,
+                    text,
+                    title_font_size,
+                    px(SUBTITLE_TITLE_WRAP_WIDTH),
+                )
+            },
+        );
         let select = self.download.subtitle_select.clone();
         let cancel = self.download.subtitle_cancel.clone();
         let confirm = self.download.subtitle_confirm.clone();
@@ -1147,7 +1175,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(440.))
+                    .w(px(SUBTITLE_DIALOG_WIDTH))
                     .rounded(palette.radius)
                     .bg(palette.panel)
                     .border_1()
@@ -1171,7 +1199,10 @@ impl AppView {
                                 div()
                                     .text_sm()
                                     .text_color(palette.muted)
-                                    .truncate()
+                                    // 三行装不下时字符串里已经带中间省略号；这里的行数
+                                    // 钳制与末端省略号只兜底测量偏乐观的情形。
+                                    .line_clamp(SUBTITLE_TITLE_MAX_LINES)
+                                    .text_ellipsis()
                                     .child(SharedString::from(title)),
                             )
                             .child(select)
@@ -1681,9 +1712,158 @@ fn summary_text_view(markdown: String, cx: &mut Context<AppView>) -> AnyElement 
         .into_any_element()
 }
 
+/// 超出 `max_lines` 行的文本在中间放省略号：保留开头与结尾，中段换成「…」。
+///
+/// `lines_of` 返回一段文本按目标宽度换行后的行数，由调用方注入真实字体测量，
+/// 单测里换成假测量。`max_lines` 按 2 起算：预算再小就排不下「开头 + 省略号 +
+/// 结尾」三段内容了。
+fn middle_truncate(
+    text: &str,
+    max_lines: usize,
+    lines_of: &mut dyn FnMut(&str) -> usize,
+) -> String {
+    if text.is_empty() || lines_of(text) <= max_lines {
+        return text.to_string();
+    }
+    let max_lines = max_lines.max(2);
+    // 拆分点都落在字符边界上，避免把多字节字符切坏。
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+
+    // 第一步：找塞进 max_lines - 1 行的最大前缀 (末尾接省略号)。空前缀必然放得下，
+    // 全文加省略号必然放不下，二分两端的锚点不用再量。
+    let mut fits_with_affix = |end: usize| {
+        let mut candidate = text[..end].trim_end().to_string();
+        candidate.push('…');
+        lines_of(&candidate) < max_lines
+    };
+    let (mut front_lo, mut front_hi) = (0, bounds.len() - 1);
+    while front_hi - front_lo > 1 {
+        let mid = (front_lo + front_hi) / 2;
+        if fits_with_affix(bounds[mid]) {
+            front_lo = mid;
+        } else {
+            front_hi = mid;
+        }
+    }
+    let head = text[..bounds[front_lo]].trim_end();
+    let prefix = format!("{head}…");
+
+    // 第二步：找能装进 max_lines 行的最大后缀；起点压在头部之后，拼出来的内容
+    // 不会与开头重复。后缀越长行数越多，从「放得下」的那一侧往回二分。
+    let mut fits_with_tail = |start: usize| {
+        let mut candidate = prefix.clone();
+        candidate.push_str(text[start..].trim_start());
+        lines_of(&candidate) <= max_lines
+    };
+    let (mut back_lo, mut back_hi) = (front_lo, bounds.len() - 1);
+    while back_hi - back_lo > 1 {
+        let mid = (back_lo + back_hi) / 2;
+        if fits_with_tail(bounds[mid]) {
+            back_hi = mid;
+        } else {
+            back_lo = mid;
+        }
+    }
+    let tail = text[bounds[back_hi]..].trim_start();
+    format!("{prefix}{tail}")
+}
+
+/// 按弹窗同款字体测量一段文本在给定宽度下换行后的行数。
+fn wrapped_line_count(
+    window: &Window,
+    cx: &App,
+    text: &str,
+    font_size: Pixels,
+    wrap_width: Pixels,
+) -> usize {
+    let font = window.text_style().font();
+    let mut wrapper = cx.text_system().line_wrapper(font, font_size);
+    // 折行点是下一行的起点，行数即折点数加一。
+    wrapper
+        .wrap_line(
+            &[LineFragment::text(text)],
+            wrap_width,
+            IndentAdjustment::NoIndent,
+        )
+        .count()
+        + 1
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DownloadRecord, RecordFix, clipboard_link, record_fixes, summary_body};
+    use super::{
+        DownloadRecord, RecordFix, clipboard_link, middle_truncate, record_fixes, summary_body,
+    };
+
+    /// 测量行数的假实现：全角字符占两个半角位，空格与全角字符之后可以断行，
+    /// 宽度超了就在最近的断点折行，与真实排版的口径一致。
+    fn fake_line_count(text: &str, line_width: f64) -> usize {
+        let width_of = |ch: char| if (ch as u32) >= 0x2E80 { 2.0 } else { 1.0 };
+        let mut lines = 1usize;
+        let mut used = 0.;
+        let mut break_at = None;
+        for ch in text.chars() {
+            let width = width_of(ch);
+            if used + width > line_width && used > 0. {
+                used = match break_at {
+                    Some(at) => used - at + width,
+                    None => width,
+                };
+                lines += 1;
+                break_at = None;
+            } else {
+                used += width;
+            }
+            if ch == ' ' || (ch as u32) >= 0x2E80 {
+                break_at = Some(used);
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn middle_truncate_keeps_text_that_fits() {
+        let mut count = |text: &str| fake_line_count(text, 6.);
+        // 两行就装得下三行的预算，原样返回；空标题同样原样。
+        assert_eq!(
+            middle_truncate("一二三四五六", 3, &mut count),
+            "一二三四五六"
+        );
+        assert_eq!(middle_truncate("", 3, &mut count), "");
+    }
+
+    #[test]
+    fn middle_truncate_puts_the_ellipsis_in_the_middle() {
+        // 四行的标题压到三行：开头五个字、结尾两个字，中段换成省略号。
+        let mut count = |text: &str| fake_line_count(text, 6.);
+        let truncated = middle_truncate("一二三四五六七八九十", 3, &mut count);
+        assert_eq!(truncated, "一二三四五…九十");
+        assert_eq!(count(&truncated), 3, "结果要装进三行");
+        assert_eq!(truncated.matches('…').count(), 1, "省略号只有一个");
+    }
+
+    #[test]
+    fn middle_truncate_keeps_both_ends_visible() {
+        let mut count = |text: &str| fake_line_count(text, 6.);
+        let text = "一段特别长的视频标题压到三行以内开头与结尾都要能看到";
+        let truncated = middle_truncate(text, 3, &mut count);
+        assert!(truncated.starts_with('一'), "开头要保留：{truncated}");
+        assert!(truncated.ends_with('到'), "结尾要保留：{truncated}");
+        assert!(count(&truncated) <= 3, "结果要装进三行：{truncated}");
+    }
+
+    #[test]
+    fn middle_truncate_does_not_leave_spaces_around_the_ellipsis() {
+        let mut count = |text: &str| fake_line_count(text, 6.);
+        let truncated = middle_truncate("abcd efgh ijkl mnop qrst", 2, &mut count);
+        assert!(!truncated.contains(" …"), "省略号前不留空格：{truncated}");
+        assert!(!truncated.contains("… "), "省略号后不留空格：{truncated}");
+        assert_eq!(count(&truncated), 2, "结果要装进两行：{truncated}");
+    }
 
     fn download_record(id: u64, title: &str) -> DownloadRecord {
         DownloadRecord {
