@@ -1366,23 +1366,31 @@ impl Render for AppView {
                 cx,
             ),
         };
+        let overlay = self.subtitle_dialog_overlay(cx);
 
-        v_flex()
+        div()
+            .relative()
             .size_full()
-            // 挂着材质时根表面留透明，顶栏与状态栏透出材质；内容区自己铺不透明底。
-            .when(!crate::platform::mica_active(), |this| {
-                this.bg(palette.panel)
-            })
-            .child(self.top_bar())
             .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
+                v_flex()
                     .w_full()
-                    .bg(palette.body)
-                    .child(content),
+                    .size_full()
+                    // 挂着材质时根表面留透明，顶栏与状态栏透出材质；内容区自己铺不透明底。
+                    .when(!crate::platform::mica_active(), |this| {
+                        this.bg(palette.panel)
+                    })
+                    .child(self.top_bar())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .bg(palette.body)
+                            .child(content),
+                    )
+                    .child(self.status_bar(cx)),
             )
-            .child(self.status_bar(cx))
+            .child(overlay)
     }
 }
 

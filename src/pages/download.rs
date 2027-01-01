@@ -20,9 +20,7 @@ use crate::theme::Palette;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, ThemeMode, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit_skeuomorph::{DoubleBorderInput, GradientButton, GradientSelect, ThemeProgress};
@@ -402,6 +400,8 @@ pub(crate) struct DownloadPageState {
     subtitle_detected_choices: Vec<SubtitleChoice>,
     subtitle_detected_key: Option<(String, String)>,
     selected_subtitle: Option<SelectedSubtitle>,
+    subtitle_dialog_open: bool,
+    start_after_subtitle_choice: bool,
 }
 
 impl DownloadPageState {
@@ -429,17 +429,16 @@ impl DownloadPageState {
             })
         };
         let subtitle_select = cx.new(|_| {
-            GradientSelect::new(px(360.), Vec::<String>::new()).placeholder("请选择在线字幕")
+            GradientSelect::new(px(400.), Vec::<String>::new()).placeholder("请选择在线字幕")
         });
         let subtitle_cancel = {
             let view = view.clone();
             cx.new(|_| {
                 GradientButton::new()
                     .label("取消")
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.cancel_subtitle_choice(cx))
                             .ok();
-                        window.close_dialog(cx);
                     })
             })
         };
@@ -449,13 +448,9 @@ impl DownloadPageState {
                 GradientButton::new()
                     .primary()
                     .label("确定")
-                    .on_click(move |_, window, cx| {
-                        let confirmed = view
-                            .update(cx, |this, cx| this.confirm_subtitle_choice(cx))
-                            .unwrap_or(false);
-                        if confirmed {
-                            window.close_dialog(cx);
-                        }
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.confirm_subtitle_choice(cx))
+                            .ok();
                     })
             })
         };
@@ -586,6 +581,8 @@ impl DownloadPageState {
             subtitle_detected_choices: Vec::new(),
             subtitle_detected_key: None,
             selected_subtitle: None,
+            subtitle_dialog_open: false,
+            start_after_subtitle_choice: false,
         }
     }
 }
@@ -637,9 +634,7 @@ fn form_section(state: &DownloadPageState, palette: Palette, column_width: Pixel
     // 任务收尾期间 (`session.active()` 还占着) 也不能再起一个：终止后旧线程可能仍在
     // 转写 / 总结，两个任务会共用同一个 Whisper 服务与下载目录。进度条与阶段文案
     // 一起留到结果抵达，由 `finish_job` 统一收掉。
-    let start = state
-        .start
-        .show(state.session.active().is_none() && !state.subtitle_detecting);
+    let start = state.start.show(state.session.active().is_none());
     let terminate = state.terminate.show(state.progress_visible);
     section(
         "下载视频",
@@ -869,6 +864,10 @@ impl AppView {
 
     /// 按当前表单起一次下载。
     pub(crate) fn start_download(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.start_download_now(cx);
+    }
+
+    fn start_download_now(&mut self, cx: &mut Context<Self>) {
         if !self.idle_for_new_job(cx) {
             return;
         }
@@ -901,6 +900,7 @@ impl AppView {
             {
                 Some(selected) => Some(selected.choice.clone()),
                 None => {
+                    self.download.start_after_subtitle_choice = true;
                     if self.download.subtitle_detecting {
                         self.set_status("正在检测在线字幕，请稍候…", cx);
                     } else {
@@ -917,6 +917,7 @@ impl AppView {
         } else {
             None
         };
+        self.download.start_after_subtitle_choice = false;
 
         self.start_job(
             JobTask::Download {
@@ -972,6 +973,8 @@ impl AppView {
         self.download.subtitle_detected_choices.clear();
         self.download.subtitle_detected_key = None;
         self.download.selected_subtitle = None;
+        self.download.subtitle_dialog_open = false;
+        self.download.start_after_subtitle_choice = false;
     }
 
     fn reset_subtitle_mode(&mut self, cx: &mut Context<Self>) {
@@ -991,10 +994,14 @@ impl AppView {
         let (url, cookies_text, cookies) = match self.download_target(cx) {
             Ok(target) => target,
             Err(message) => {
-                // 不能在这里回写 subtitle_mode：当前正处在它的 on_select 回调里，
-                // 再次 update 会触发 GPUI 的重入借用 panic。保留用户选中的模式，
-                // 等填好链接后点「开始」时会自动补做检测。
+                // 不能在这里同步回写 subtitle_mode：当前正处在它的 on_select 回调里，
+                // 再次 update 会触发 GPUI 的重入借用 panic。推迟到下一轮再跳回「忽略」。
                 self.set_status(message, cx);
+                cx.spawn(async move |this, cx| {
+                    this.update(cx, |this, cx| this.reset_subtitle_mode(cx))
+                        .ok();
+                })
+                .detach();
                 return;
             }
         };
@@ -1024,14 +1031,15 @@ impl AppView {
         self.download.subtitle_detected_choices.clear();
         self.download.subtitle_detected_key = Some((url, cookies_text));
         self.download.selected_subtitle = None;
+        self.download.subtitle_dialog_open = false;
         self.set_status("正在检测在线字幕…", cx);
         let receiver = download::spawn_subtitle_detection(request);
         cx.spawn(async move |this, cx| {
             let result = receiver
                 .await
                 .unwrap_or_else(|_| Err("字幕检测任务被中断".to_string()));
-            this.update_in(cx, |this, window, cx| {
-                this.finish_subtitle_detection(generation, result, window, cx);
+            this.update_in(cx, |this, _window, cx| {
+                this.finish_subtitle_detection(generation, result, cx);
             })
             .ok();
         })
@@ -1042,7 +1050,6 @@ impl AppView {
         &mut self,
         generation: u64,
         result: Result<SubtitleDetection, String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if generation != self.download.subtitle_detect_generation {
@@ -1063,7 +1070,7 @@ impl AppView {
                     select.set_options(labels, cx);
                     select.set_selected(0, cx);
                 });
-                self.open_subtitle_dialog(window, cx);
+                self.download.subtitle_dialog_open = true;
                 self.set_status("请选择要使用的在线字幕", cx);
             }
             Ok(_) => {
@@ -1078,38 +1085,6 @@ impl AppView {
                 );
             }
         }
-    }
-
-    fn open_subtitle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.download.subtitle_detected_title.clone();
-        let select = self.download.subtitle_select.clone();
-        let cancel = self.download.subtitle_cancel.clone();
-        let confirm = self.download.subtitle_confirm.clone();
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            dialog
-                .title("选择在线字幕")
-                .w(px(440.))
-                .overlay_closable(false)
-                .keyboard(false)
-                .close_button(false)
-                .child(
-                    v_flex()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(SharedString::from(format!("视频：{title}"))),
-                        )
-                        .child(div().text_sm().child("请选择要使用的在线字幕："))
-                        .child(select.clone()),
-                )
-                .footer(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(cancel.clone())
-                        .child(confirm.clone()),
-                )
-        });
     }
 
     fn cancel_subtitle_choice(&mut self, cx: &mut Context<Self>) {
@@ -1132,8 +1107,72 @@ impl AppView {
             cookies,
             choice: choice.clone(),
         });
+        self.download.subtitle_dialog_open = false;
+        let should_start = self.download.start_after_subtitle_choice;
+        self.download.start_after_subtitle_choice = false;
         self.set_status(format!("已选择在线字幕：{}", choice.label()), cx);
+        if should_start {
+            self.start_download_now(cx);
+        }
         true
+    }
+
+    /// 在线字幕选择弹窗：铺在整页之上的自绘模态，卡片底色用不透明面板色。
+    pub(crate) fn subtitle_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.download.subtitle_dialog_open {
+            return div().into_any_element();
+        }
+        let palette = self.palette;
+        let title = self.download.subtitle_detected_title.clone();
+        let select = self.download.subtitle_select.clone();
+        let cancel = self.download.subtitle_cancel.clone();
+        let confirm = self.download.subtitle_confirm.clone();
+        div()
+            .id("subtitle-dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.35))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.cancel_subtitle_choice(cx)),
+            )
+            .child(
+                div()
+                    .w(px(440.))
+                    .rounded(palette.radius)
+                    .bg(palette.panel)
+                    .border_1()
+                    .border_color(palette.border)
+                    .p_5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text)
+                                    .child("选择在线字幕"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.muted)
+                                    .truncate()
+                                    .child(SharedString::from(format!("视频：{title}"))),
+                            )
+                            .child(select)
+                            .child(h_flex().gap_2().justify_end().child(cancel).child(confirm)),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 起一个任务并开始轮询；`task` 决定这次要做哪几步。
