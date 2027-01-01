@@ -8,7 +8,6 @@
 cargo run              # 编译并运行
 cargo test             # 单元 / 假服务测试；5 条真实 E2E 默认 ignored
 pwsh -NoProfile -File .\utils\check.ps1   # fmt + clippy + test + 版本一致性
-cargo +1.95 check --all-targets            # MSRV 验证
 ```
 
 ## 代码结构
@@ -35,7 +34,7 @@ cargo +1.95 check --all-targets            # MSRV 验证
 
 - 不要给 release profile 加 `panic = "abort"`：下载与转换线程依赖 `catch_unwind`。
 - `gpui-kit-skeuomorph` 按 `rev` 锁死；升级走 [docs/internals.md](docs/internals.md) 的三步，不要只跑 `cargo update`。
-- 发布工具链由 `rust-toolchain.toml` 固定；`Cargo.toml` 的 `rust-version` 是 MSRV，两者不要混用。
+- 当前 Rust 工具链由 `rust-toolchain.toml` 固定，README 里的 Rust 版本与之同步；不维护 MSRV，`Cargo.toml` 不声明 `rust-version`，也不要再加 MSRV 检查。
 - 日志与状态栏不得写入 API Key、cookies 值或 URL 查询参数；新错误文案先过 `net::redact_text`。
 - `config.json` / `downloads.json` 有 schema 版本；改字段时递增版本并在迁移点处理旧文件。
   配置版本高于当前时本次运行只读，记录文件写回时保留原版本号，都不要降级写回。

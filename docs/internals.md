@@ -156,8 +156,8 @@
   负责锁定实际小版本。
 - `gpui-kit-skeuomorph` 按 git `rev` 锁定，因为它与本项目的组件用法一起演进，
   上游还没有可依赖的稳定版本号；锁 rev 可以保证换机器、换时间构建出的界面一致。
-- 发布工具链由 `rust-toolchain.toml` 固定为 1.96.1；`Cargo.toml` 的 `rust-version`
-  是 MSRV (当前 1.95)，两者含义不同，验证方式见 README「具体步骤」。
+- 当前工具链由 `rust-toolchain.toml` 固定为 1.96.1；项目不维护最低支持版本 (MSRV)，
+  `Cargo.toml` 不声明 `rust-version`，README 的 Rust 版本以当前工具链为准。
 
 ### 升级 `gpui-kit-skeuomorph` 的三步
 
