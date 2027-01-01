@@ -991,7 +991,9 @@ impl AppView {
         let (url, cookies_text, cookies) = match self.download_target(cx) {
             Ok(target) => target,
             Err(message) => {
-                self.reset_subtitle_mode(cx);
+                // 不能在这里回写 subtitle_mode：当前正处在它的 on_select 回调里，
+                // 再次 update 会触发 GPUI 的重入借用 panic。保留用户选中的模式，
+                // 等填好链接后点「开始」时会自动补做检测。
                 self.set_status(message, cx);
                 return;
             }
