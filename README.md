@@ -22,7 +22,7 @@
 | --- | :-: | --- |
 | Rust | 1.96.1 | 当前编译与发布使用的工具链，由 `rust-toolchain.toml` 固定 |
 | gpui-kit | 0.7.3 | 唯一直接 GUI 依赖，带出 gpui / gpui-base / gpui-component / assets |
-| gpui-kit-skeuomorph | 0.2.8 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
+| gpui-kit-skeuomorph | 0.2.9 | 拟物样式与逐实例组件库，`Cargo.toml` 按 rev 锁定远端最新提交 |
 | FFmpeg | ≥4.4 | 提供 `ffprobe` 与 `ffmpeg`；下载合流、转换压制与字幕烧录都用它 (AV1 预设需要带 `libsvtav1` 的构建) |
 | MediaInfo | ≥24.01 | 兜底分析工具；也可在设置界面手动指定 |
 | Whisper-Server | ≥1.1 | 本地语音转文字服务；转写与总结时由程序按需拉起 |
@@ -195,8 +195,8 @@ cargo run -- --config-dir D:\temp\video-toolbox
 
 - 顶栏分段控件换新样式：中性圆角轨道 + 选中项渐变描边，浅色 / 深色同步生效；
 - 分段控件交互收紧：未选中项悬停不变色，选中项不显示手形光标、不响应左键按下，右键仍可聚焦整组；
-- 分段控件未选中部分边线加深，底色与边线按 70% / 60% 不透明度透出宿主背景；
-- `gpui-kit-skeuomorph` 同步到 v0.2.8，Rust 版本改为当前工具链 1.96.1；161 条单测通过。
+- 分段控件未选中部分底色保持 70% 不透明度，边线恢复不透明 (浅色 `#e4e4e4`、深色 `#363636`)；
+- `gpui-kit-skeuomorph` 同步到 v0.2.9，Rust 版本为当前工具链 1.96.1；161 条单测通过。
 
 ### v1.7
 
