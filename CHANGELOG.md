@@ -11,6 +11,7 @@
 - 依赖与渲染器：`gpui-kit` 0.7.3 → 1.2.0，默认后端切到官方 `gpui 0.3.0`；适配 `WindowBounds::centered` 的 `display_id` 参数与异步 `open_window`；上游圆角描边合成修复带入，分段控件圆角黑点消失；
 - 组件库从 v0.2.3 同步到 v0.3 (`dece557`)：项目原有的字符串分段写法继续可用，业务代码无需改动；`Cargo.toml` 按 rev 锁定到 v0.3，README 依赖表同步为 0.3；161 条单测通过，四页浅色 / 深色截图逐页核对。
 - 工具链要求：移除 MSRV 声明与验证，`Cargo.toml` 不再设置 `rust-version`；Rust 工具链随官方 `gpui 0.3.0` 升到 `1.101.0`，README 同步；AGENTS.md 与内部文档同步更新。
+- 总结预览：只丢弃 Markdown 首个一级标题，模型输出的第一个二级标题不再被吞掉。
 
 ### v1.7
 
