@@ -13,6 +13,7 @@
 
 use crate::config::WhisperConfig;
 use crate::session::LockExt as _;
+use crate::transcript::Segment;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -41,6 +42,13 @@ pub struct WhisperService {
     server: Mutex<Option<ServerHandle>>,
 }
 
+/// 一次转写的结果：纯文本给 `transcript.txt`，带时点的分段给视觉校验。
+#[derive(Clone, Debug, Default)]
+pub struct Transcription {
+    pub text: String,
+    pub segments: Vec<Segment>,
+}
+
 impl Default for WhisperService {
     fn default() -> Self {
         Self::new()
@@ -54,7 +62,7 @@ impl WhisperService {
         }
     }
 
-    /// 把一条本地音频转成纯文本。`note` 用来把「正在启动服务」这类进度写进界面。
+    /// 把一条本地音频转成纯文本与带时点的分段。`note` 用来把「正在启动服务」这类进度写进界面。
     pub fn transcribe(
         &self,
         exe: &Path,
@@ -63,7 +71,7 @@ impl WhisperService {
         note: &dyn Fn(&str),
         cancelled: &dyn Fn() -> bool,
         budget: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<Transcription, String> {
         self.ensure_server(exe, config, note, cancelled)?;
         if cancelled() {
             return Err("已终止当前任务".to_string());
@@ -101,16 +109,47 @@ impl WhisperService {
 
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| format!("转写结果不是合法 JSON：{error}"))?;
-        let transcript = value
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "转写结果里没有 text 字段".to_string())?
-            .trim()
-            .to_string();
+        let segments: Vec<Segment> = value
+            .get("segments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let text = item.get("text").and_then(Value::as_str)?.trim().to_string();
+                        if text.is_empty() {
+                            return None;
+                        }
+                        let start = item.get("start").and_then(Value::as_f64)?;
+                        let end = item.get("end").and_then(Value::as_f64).unwrap_or(start);
+                        Some(Segment { start, end, text })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let text_field = value.get("text").and_then(Value::as_str);
+        if text_field.is_none() && segments.is_empty() {
+            return Err("转写结果里没有 text 字段".to_string());
+        }
+        let from_text = text_field.map(str::trim).unwrap_or("").to_string();
+        let transcript = if from_text.is_empty() {
+            segments
+                .iter()
+                .map(|segment| segment.text.trim())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            from_text
+        };
+        let transcript = transcript.trim().to_string();
         if transcript.is_empty() {
             return Err("转写结果是空的 (音频里可能没有人声)".to_string());
         }
-        Ok(transcript)
+        Ok(Transcription {
+            text: transcript,
+            segments,
+        })
     }
 
     /// 立即放弃当前服务：本进程启动的服务器会被杀掉，正在等待的 HTTP 请求

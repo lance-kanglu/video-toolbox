@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_DIR_ARG: &str = "--config-dir";
 const FILE_NAME: &str = "config.json";
 /// 当前配置 schema 版本；改字段时递增，并在 [`ConfigFile::migrate`] 里逐级迁移。
-const CONFIG_VERSION: u32 = 1;
+const CONFIG_VERSION: u32 = 2;
 
 /// Whisper 的转写参数：模型、语言、设备与本地服务端口。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,17 +83,42 @@ pub struct AiConfig {
     pub temperature: f32,
     /// 系统提示词，界面上可改。
     pub prompt: String,
+    /// 总结时是否按转写时点抽帧做视觉校验。
+    pub visual_check: bool,
 }
 
 /// 默认提示词：让模型输出便于直接渲染的 Markdown 课堂笔记。
 pub const DEFAULT_SUMMARY_PROMPT: &str = "你是一名优秀的名校大学生，你极为擅长在听课时抓住重点，\
 以简明扼要的笔记反映听课的内容，让没听过课的人，甚至是别的专业的人都能一眼看懂。\
 请阅读用户给出的视频课程转写文字，输出一份结构清晰的 Markdown 课堂笔记。要求：\
+只依据转写文字，不编造原文没有的信息；保留专有名词与数字；\
+使用从二级开始的标题与多层级的有序列表组织内容，有序列表恰当设置层级，\
+不要为了多层级而多层级，不要重复标题的内容；\
+只有顶级的有序列表项目以句号结尾，其余以分号结尾；\
+若一个有序列表子项目是一个顶级项目递归后的最后一个子项目，则其还是以句号结尾；\
+当有序列表的一个项目有下级时，其必须以冒号结尾；\
+使用中文双引号时，使用方角引号「」，使用中文单引号时，也使用方角引号『』；\
+使用圆括号时，使用半角括号 ()，并且在半角左括号左边添加空格，在半角右括号右边添加空格，\
+除非半角左括号左边是句首或左边有其他全角标点符号，\
+以及除非半角右括号右边是句尾或右边有其他标点符号；\
+英文、阿拉伯数字与中文汉字之间要空格；不要输出 Markdown 代码块包裹整篇总结。";
+
+/// 历史上两个公开过的默认提示词：配置从旧版本升到 v2 时，只有仍等于这两个
+/// 默认值之一的提示词会被替换成新默认值，用户自己改过的提示词保持不动。
+const LEGACY_DEFAULT_PROMPTS: [&str; 2] = [
+    "你是一名专业的内容总结助手。请阅读用户给出的视频转写文字，\
+输出一份结构清晰的 Markdown 总结：先用一句话概括主题，再按内容分点列出关键信息，最后给出结论。\
+要求：只依据转写文字，不编造原文没有的信息；保留专有名词与数字；使用二级标题与无序列表组织内容；\
+不要输出 Markdown 代码块包裹整篇总结。",
+    "你是一名优秀的名校大学生，你极为擅长在听课时抓住重点，\
+以简明扼要的笔记反映听课的内容，让没听过课的人，甚至是别的专业的人都能一眼看懂。\
+请阅读用户给出的视频课程转写文字，输出一份结构清晰的 Markdown 课堂笔记。要求：\
 只依据转写文字，不编造原文没有的信息；保留专有名词与数字；使用二级标题与有序列表组织内容；\
 使用中文双引号时，使用方角引号「」，使用中文单引号时，也使用方角引号『』；\
 使用圆括号时，使用半角括号 ()，并且在半角左括号前添加空格，在半角右括号后添加空格，\
 除非左边是句首或左边有其他全角标点符号，以及除非右边是句尾或右边有其他标点符号；\
-英文、阿拉伯数字与中文汉字之间要空格；不要输出 Markdown 代码块包裹整篇总结。";
+英文、阿拉伯数字与中文汉字之间要空格；不要输出 Markdown 代码块包裹整篇总结。",
+];
 
 impl Default for AiConfig {
     fn default() -> Self {
@@ -104,6 +129,7 @@ impl Default for AiConfig {
             model: "deepseek-chat".to_string(),
             temperature: 0.3,
             prompt: DEFAULT_SUMMARY_PROMPT.to_string(),
+            visual_check: false,
         }
     }
 }
@@ -397,6 +423,17 @@ impl ConfigFile {
         if self.version == 0 {
             self.version = 1;
         }
+        // v1 → v2：新增 AI 视觉校验开关 (缺省关闭)，并把仍然是旧默认值的提示词换成新默认值。
+        if self.version <= CONFIG_VERSION
+            && LEGACY_DEFAULT_PROMPTS
+                .iter()
+                .any(|legacy| self.ai.prompt.trim() == *legacy)
+        {
+            self.ai.prompt = DEFAULT_SUMMARY_PROMPT.to_string();
+        }
+        if self.version < 2 {
+            self.version = 2;
+        }
         self.version = self.version.max(CONFIG_VERSION);
     }
 
@@ -619,10 +656,12 @@ mod tests {
     #[test]
     fn missing_fields_fall_back_to_defaults() {
         let config: ConfigFile = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.version, 1, "老文件没有 version，按 v1 读");
+        assert_eq!(config.version, 2, "老文件没有 version，按当前版本读");
         assert!(config.ffprobe.is_none());
         assert_eq!(config.whisper.model, WhisperConfig::default().model);
         assert_eq!(config.whisper.port, 8000);
+        assert!(!config.ai.visual_check, "视觉校验默认关闭");
+        assert_eq!(config.ai.prompt, super::DEFAULT_SUMMARY_PROMPT);
     }
 
     #[test]
@@ -647,10 +686,32 @@ mod tests {
     }
 
     #[test]
-    fn old_config_without_version_salvages_as_v1() {
+    fn old_config_without_version_salvages_as_current() {
         let file = ConfigFile::salvage(r#"{"ffprobe": "/tools/ffprobe"}"#);
-        assert_eq!(file.version, 1);
+        assert_eq!(file.version, 2);
         assert_eq!(file.ffprobe.as_deref(), Some("/tools/ffprobe"));
+    }
+
+    #[test]
+    fn legacy_default_prompt_is_upgraded_but_custom_prompt_is_kept() {
+        let legacy = super::LEGACY_DEFAULT_PROMPTS[1];
+        let config: ConfigFile = serde_json::from_str(&format!(
+            r#"{{"version":1,"ai":{{"prompt":{}}}}}"#,
+            serde_json::to_string(legacy).unwrap()
+        ))
+        .unwrap();
+        let migrated = ConfigFile::prepare(config);
+        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.ai.prompt, super::DEFAULT_SUMMARY_PROMPT);
+        assert!(!migrated.ai.visual_check);
+
+        let custom: ConfigFile = serde_json::from_str(
+            r#"{"version":1,"ai":{"prompt":"我自己的提示词","visual_check":true}}"#,
+        )
+        .unwrap();
+        let migrated = ConfigFile::prepare(custom);
+        assert_eq!(migrated.ai.prompt, "我自己的提示词");
+        assert!(migrated.ai.visual_check);
     }
 
     #[test]
@@ -779,7 +840,7 @@ mod tests {
         config.save().expect("留档后应当可以写回");
         let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
         assert!(text.contains("after-backup"));
-        assert!(text.contains("\"version\": 1"));
+        assert!(text.contains("\"version\": 2"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -863,7 +924,7 @@ mod tests {
 
         let text = std::fs::read_to_string(config.path()).unwrap();
         assert!(text.contains("test-model"));
-        assert!(text.contains("\"version\": 1"), "新配置要带 schema 版本");
+        assert!(text.contains("\"version\": 2"), "新配置要带 schema 版本");
         assert!(!dir.join("config.json.tmp").exists(), "临时文件不能残留");
 
         // 第二次写盘要在已有文件上原子替换，Windows 上同样不能失败。

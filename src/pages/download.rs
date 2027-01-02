@@ -1251,7 +1251,10 @@ impl AppView {
                     && !(subtitle_mode.uses_for_transcript() && subtitle.is_some())
             }
             JobTask::Retranscribe { .. } => true,
-            JobTask::Resummarize { record } => !exists(&record.transcript),
+            JobTask::Resummarize { record } => {
+                !exists(&record.transcript)
+                    || (self.config.ai.visual_check && !download::has_timeline(record))
+            }
             // 补下视频 / 音频只走下载与合流，不碰 Whisper。
             JobTask::RedownloadVideo { .. } | JobTask::RedownloadAudio { .. } => false,
         };
@@ -1273,6 +1276,7 @@ impl AppView {
             downloads_dir: self.config.downloads_dir(),
             bin_dir: self.config.bin_dir(),
             ffmpeg: self.settings.ffmpeg.resolved.clone(),
+            ffprobe: self.settings.ffprobe.resolved.clone(),
             ytdlp: self.settings.ytdlp.resolved.clone(),
             node: self.settings.node.resolved.clone(),
             whisper_exe,

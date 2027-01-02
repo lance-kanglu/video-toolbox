@@ -15,7 +15,9 @@ use crate::tools::Tool;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ThemeMode, h_flex, v_flex};
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{DoubleBorderField, DoubleBorderInput, GradientButton, GradientSelect};
+use gpui_kit_skeuomorph::{
+    ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientSelect,
+};
 use std::path::Path;
 
 /// 导航条目与右栏四节一一对应，文案是同一套说法。
@@ -43,6 +45,7 @@ pub(crate) struct SettingsPageState {
     pub(crate) ai_base_url: Entity<DoubleBorderInput>,
     pub(crate) ai_key: Entity<DoubleBorderInput>,
     pub(crate) ai_model: Entity<DoubleBorderInput>,
+    pub(crate) ai_visual_check: Entity<ChoiceCheckbox>,
     pub(crate) ai_prompt: Entity<DoubleBorderInput>,
     pub(crate) convert_dir: Entity<DoubleBorderInput>,
     pub(crate) convert_dir_browse: Entity<GradientButton>,
@@ -188,6 +191,18 @@ impl SettingsPageState {
         );
         let ai_key = text_field(cx, window, &config.ai.api_key, "填写 API Key", true);
         let ai_model = text_field(cx, window, &config.ai.model, "例如 deepseek-chat", false);
+        let ai_visual_check = {
+            let view = view.clone();
+            cx.new(|cx| {
+                ChoiceCheckbox::new(cx)
+                    .label("启用视觉校验")
+                    .checked(config.ai.visual_check)
+                    .on_change(move |checked, cx| {
+                        view.update(cx, |this, cx| this.toggle_ai_visual_check(checked, cx))
+                            .ok();
+                    })
+            })
+        };
         let ai_prompt = text_area(cx, window, &config.ai.prompt, "总结用的系统提示词");
         let convert_dir = text_field(
             cx,
@@ -305,6 +320,7 @@ impl SettingsPageState {
             ai_base_url,
             ai_key,
             ai_model,
+            ai_visual_check,
             ai_prompt,
             convert_dir,
             convert_dir_browse,
@@ -443,7 +459,7 @@ impl SettingsPageState {
     fn ai_section(&self, palette: Palette) -> AnyElement {
         section(
             "AI 模型",
-            "总结会调用 OpenAI 兼容的 chat/completions 接口，地址里不要漏掉服务商要求的路径前缀 (如 /v1)",
+            "总结会调用 OpenAI 兼容的 chat/completions 接口，地址里不要漏掉服务商要求的路径前缀 (如 /v1)；「启用视觉校验」会按转写时点抽帧查看画面，需要当前模型支持图片输入",
             palette,
         )
         .child(
@@ -456,7 +472,16 @@ impl SettingsPageState {
                 .mt(px(BLOCK_GAP))
                 .gap(px(12.))
                 .child(field_column("API Key", palette, self.ai_key.clone()))
-                .child(field_column("模型", palette, self.ai_model.clone())),
+                .child(field_column("模型", palette, self.ai_model.clone()))
+                .child(field_column(
+                    "视觉校验",
+                    palette,
+                    div()
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
+                        .child(self.ai_visual_check.clone()),
+                )),
         )
         .child(
             div()
@@ -591,6 +616,18 @@ impl AppView {
         }
         *slot = value;
         self.schedule_config_save("AI 设置已保存", cx);
+    }
+
+    pub(crate) fn toggle_ai_visual_check(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.config.ai.visual_check == checked {
+            return;
+        }
+        self.config.ai.visual_check = checked;
+        let message = match checked {
+            true => "已启用视觉校验",
+            false => "已关闭视觉校验",
+        };
+        self.save_config_now(message, cx);
     }
 
     pub(crate) fn on_downloads_dir_edited(&mut self, text: String, cx: &mut Context<Self>) {

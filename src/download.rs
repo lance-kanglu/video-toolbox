@@ -12,7 +12,8 @@ use crate::config::{AiConfig, WhisperConfig};
 use crate::net::{host_matches, host_of, redact_text, redact_urls};
 use crate::session::{LockExt, ProgressSignal, SessionCore};
 use crate::tools;
-use crate::whisper::WhisperService;
+use crate::transcript::{self, Segment, TIMED_TRANSCRIPT_FILE};
+use crate::whisper::{Transcription, WhisperService};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -359,6 +360,7 @@ pub struct JobRequest {
     pub bin_dir: PathBuf,
     /// 设置里解析出来的 FFmpeg / yt-dlp；两个都为 `None` 时才去下载。
     pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
     pub ytdlp: Option<PathBuf>,
     /// 设置里解析出来的 Node.js；有就通过 `--js-runtimes` 交给 yt-dlp。
     pub node: Option<PathBuf>,
@@ -677,28 +679,62 @@ async fn run(
             ensure_record_folder(record, &request.downloads_dir)?;
             let audio = audio_of(record)?;
             let folder = record.folder.clone();
-            let text =
+            let transcription =
                 transcribe(request, &audio, state, control, DEFAULT_TRANSCRIBE_BUDGET).await?;
-            write_transcript(&folder, record, &text).await?;
+            write_transcript(&folder, record, &transcription).await?;
             Ok(None)
         }
         JobTask::Resummarize { .. } => {
             ensure_record_folder(record, &request.downloads_dir)?;
             let folder = record.folder.clone();
-            let text = match record.transcript.as_ref().filter(|path| path.is_file()) {
-                Some(path) => tokio::fs::read_to_string(path)
-                    .await
-                    .map_err(|error| RunError::Failed(format!("读取转写结果失败：{error}")))?,
+            let mut transcription = match record.transcript.as_ref().filter(|path| path.is_file()) {
+                Some(path) => {
+                    let text = tokio::fs::read_to_string(path)
+                        .await
+                        .map_err(|error| RunError::Failed(format!("读取转写结果失败：{error}")))?;
+                    let segments = load_timeline(&folder).await.unwrap_or_default();
+                    Transcription { text, segments }
+                }
                 None => {
                     let audio = audio_of(record)?;
-                    let text =
+                    let transcription =
                         transcribe(request, &audio, state, control, DEFAULT_TRANSCRIBE_BUDGET)
                             .await?;
-                    write_transcript(&folder, record, &text).await?;
-                    text
+                    write_transcript(&folder, record, &transcription).await?;
+                    transcription
                 }
             };
-            let content = summarize(request, &text, state, control).await?;
+            if request.ai.visual_check {
+                // 视觉校验必须有视频；老记录缺视频时先按记录里的链接补下。
+                ensure_visual_video(request, state, control, record).await?;
+                if transcription.segments.is_empty() {
+                    // 升级前只写了 transcript.txt：借已有音频补一份带时点的转写。
+                    let audio = record.audio.as_ref().filter(|path| path.is_file()).cloned();
+                    if let Some(audio) = audio.filter(|_| request.whisper_exe.is_file()) {
+                        let fresh =
+                            transcribe(request, &audio, state, control, DEFAULT_TRANSCRIBE_BUDGET)
+                                .await?;
+                        write_transcript(&folder, record, &fresh).await?;
+                        transcription = fresh;
+                    }
+                }
+                if transcription.segments.is_empty() {
+                    return Err(RunError::Failed(
+                        "没有可用的转写时点信息，无法进行视觉校验；请先重新转写，或在设置里关闭「启用视觉校验」".to_string(),
+                    ));
+                }
+            }
+            let content = summarize(
+                request,
+                SummaryInput {
+                    transcript: &transcription.text,
+                    segments: &transcription.segments,
+                    video: record.video.as_deref(),
+                },
+                state,
+                control,
+            )
+            .await?;
             write_summary(&folder, record, &content).await?;
             Ok(Some(content))
         }
@@ -713,6 +749,20 @@ async fn run(
             Ok(None)
         }
     }
+}
+
+/// 视觉校验必须要有视频：老记录缺视频时按记录里的链接补下，写回原目录。
+async fn ensure_visual_video(
+    request: &JobRequest,
+    state: &Arc<Mutex<JobState>>,
+    control: &Arc<JobControl>,
+    record: &mut DownloadRecord,
+) -> Result<(), RunError> {
+    if record.video.as_ref().is_some_and(|path| path.is_file()) {
+        return Ok(());
+    }
+    crate::logger::info("视觉校验需要视频，正在按记录补下视频…");
+    redownload(request, RedownloadKind::Video, state, control, record).await
 }
 
 /// 下载中的临时文件：离开作用域就删，成功改名后自然成为空操作。
@@ -1010,6 +1060,13 @@ async fn run_download(
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
+    // 视觉校验要抽帧：默认的「下载音频并总结」没有视频，启用后按「完整下载并总结」处理。
+    let action = if request.ai.visual_check && action == DownloadAction::AudioWithSummary {
+        crate::logger::info("视觉校验已启用：下载音频并总结时额外下载并保留视频");
+        DownloadAction::VideoWithSummary
+    } else {
+        action
+    };
     // 记下这次用的 cookies：以后补下视频 / 音频时不必再问用户。
     record.cookies = cookies.map(|path| path.display().to_string());
     set_phase(
@@ -1223,7 +1280,7 @@ async fn download_with(
     }
     check(control)?;
 
-    let subtitle_text = if subtitle_mode.wants_subtitle() {
+    let subtitle = if subtitle_mode.wants_subtitle() {
         match subtitle {
             Some(choice) => prepare_subtitle(&folder, choice, state, control).await?,
             None => None,
@@ -1233,35 +1290,66 @@ async fn download_with(
     };
     check(control)?;
 
-    let mut transcript = None;
+    let mut transcript: Option<Transcription> = None;
     if action.wants_transcript() {
-        let text = if subtitle_mode.uses_for_transcript()
-            && subtitle_text
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-        {
-            crate::logger::info("使用在线字幕代替 Whisper 转写");
-            subtitle_text.clone().unwrap_or_default()
-        } else {
-            let audio =
-                audio_path.ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
-            transcribe(
-                request,
-                &audio,
-                state,
-                control,
-                transcription_budget(video.duration),
-            )
-            .await?
+        let transcription = match (subtitle_mode.uses_for_transcript(), subtitle) {
+            (true, Some(prepared)) if !prepared.text.trim().is_empty() => {
+                crate::logger::info("使用在线字幕代替 Whisper 转写");
+                Transcription {
+                    text: prepared.text,
+                    segments: prepared.segments,
+                }
+            }
+            _ => {
+                let audio = audio_path
+                    .ok_or_else(|| RunError::Failed("没有音频文件可供转写".to_string()))?;
+                transcribe(
+                    request,
+                    &audio,
+                    state,
+                    control,
+                    transcription_budget(video.duration),
+                )
+                .await?
+            }
         };
-        write_transcript(&folder, record, &text).await?;
-        transcript = Some(text);
+        write_transcript(&folder, record, &transcription).await?;
+        transcript = Some(transcription);
     }
 
     let summary = if action.wants_summary() {
-        let text =
+        let transcription =
             transcript.ok_or_else(|| RunError::Failed("没有转写文字可供总结".to_string()))?;
-        let content = summarize(request, &text, state, control).await?;
+        if request.ai.visual_check && transcription.segments.is_empty() {
+            return Err(RunError::Failed(
+                "转写结果没有时点信息，无法进行视觉校验；请关闭「启用视觉校验」后重试".to_string(),
+            ));
+        }
+        let video_path = if request.ai.visual_check {
+            Some(
+                record
+                    .video
+                    .as_ref()
+                    .filter(|path| path.is_file())
+                    .cloned()
+                    .ok_or_else(|| {
+                        RunError::Failed("视觉校验需要视频文件，但本次没有下载到视频".to_string())
+                    })?,
+            )
+        } else {
+            None
+        };
+        let content = summarize(
+            request,
+            SummaryInput {
+                transcript: &transcription.text,
+                segments: &transcription.segments,
+                video: video_path.as_deref(),
+            },
+            state,
+            control,
+        )
+        .await?;
         write_summary(&folder, record, &content).await?;
         Some(content)
     } else {
@@ -1280,7 +1368,7 @@ fn check(control: &JobControl) -> Result<(), RunError> {
     }
 }
 
-/// 转写一步：起 Whisper 服务并等它出文本。
+/// 转写一步：起 Whisper 服务并等它出文本与带时点的分段。
 ///
 /// 服务启动阶段会响应取消；HTTP POST 一旦发出去就只能在 `TRANSCRIBE_TIMEOUT`
 /// 或服务返回后收尾，回来后由调用方检查一次取消。
@@ -1290,7 +1378,7 @@ async fn transcribe(
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
     budget: Duration,
-) -> Result<String, RunError> {
+) -> Result<Transcription, RunError> {
     check(control)?;
     set_phase(
         state,
@@ -1326,9 +1414,9 @@ async fn transcribe(
     .map_err(|error| RunError::Failed(format!("转写任务异常：{error}")))?;
 
     match result {
-        Ok(text) => {
+        Ok(transcription) => {
             check(control)?;
-            Ok(text)
+            Ok(transcription)
         }
         // Whisper 启动阶段被终止：按取消收尾，不要记成一次失败。
         Err(_) if control.is_cancelled() => Err(RunError::Cancelled),
@@ -1336,10 +1424,17 @@ async fn transcribe(
     }
 }
 
+/// 一次总结需要的输入：纯文本、时点分段与 (视觉校验时的) 视频文件。
+struct SummaryInput<'a> {
+    transcript: &'a str,
+    segments: &'a [Segment],
+    video: Option<&'a Path>,
+}
+
 /// 总结一步：同样不可中断，回来后检查取消，避免把已终止任务的结果落盘。
 async fn summarize(
     request: &JobRequest,
-    transcript: &str,
+    input: SummaryInput<'_>,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
 ) -> Result<String, RunError> {
@@ -1352,10 +1447,38 @@ async fn summarize(
     );
 
     let config = request.ai.clone();
-    let transcript = transcript.to_string();
-    let content = tokio::task::spawn_blocking(move || ai::summarize(&config, &transcript))
-        .await
-        .map_err(|error| RunError::Failed(format!("总结任务异常：{error}")))??;
+    let transcript = input.transcript.to_string();
+    let segments = input.segments.to_vec();
+    let video = input.video.map(Path::to_path_buf);
+    let ffmpeg = request.ffmpeg.clone().filter(|path| path.is_file());
+    let ffprobe = request.ffprobe.clone().filter(|path| path.is_file());
+    let state_for_note = state.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        if config.visual_check {
+            let video =
+                video.ok_or_else(|| "视觉校验需要视频文件，但找不到该记录的视频".to_string())?;
+            let ffmpeg = ffmpeg.ok_or_else(|| "未找到 ffmpeg，无法进行视觉校验".to_string())?;
+            ai::summarize_with_visual(
+                &config,
+                &segments,
+                &video,
+                &ffmpeg,
+                ffprobe.as_deref(),
+                &|detail| {
+                    set_phase(
+                        &state_for_note,
+                        Phase::Summarizing,
+                        PROGRESS_SUMMARIZE,
+                        detail,
+                    );
+                },
+            )
+        } else {
+            ai::summarize(&config, &transcript)
+        }
+    })
+    .await
+    .map_err(|error| RunError::Failed(format!("总结任务异常：{error}")))??;
 
     check(control)?;
     Ok(content)
@@ -1364,12 +1487,84 @@ async fn summarize(
 async fn write_transcript(
     folder: &Path,
     record: &mut DownloadRecord,
-    text: &str,
+    transcription: &Transcription,
 ) -> Result<(), RunError> {
     let path = folder.join("transcript.txt");
-    write_text_atomic(&path, text).await?;
+    write_text_atomic(&path, &transcription.text).await?;
     record.transcript = Some(path);
+    let timed = folder.join(TIMED_TRANSCRIPT_FILE);
+    if transcription.segments.is_empty() {
+        // 重新转写后如果拿不到分段，旧的时点文件不能再留着误导视觉校验。
+        let _ = tokio::fs::remove_file(&timed).await;
+    } else {
+        let json = transcript::timed_json(&transcription.segments).map_err(RunError::Failed)?;
+        write_text_atomic(&timed, &json).await?;
+    }
     Ok(())
+}
+
+/// 找一份可用的转写时点：优先本次落盘的 `transcript.timed.json`，老记录回退到目录里的
+/// 原始在线字幕文件。
+async fn load_timeline(folder: &Path) -> Option<Vec<Segment>> {
+    let timed = folder.join(TIMED_TRANSCRIPT_FILE);
+    if let Ok(text) = tokio::fs::read_to_string(&timed).await
+        && let Some(segments) = transcript::parse_timed_json(&text)
+    {
+        return Some(segments);
+    }
+    let mut entries = tokio::fs::read_dir(folder).await.ok()?;
+    let mut subtitles: Vec<PathBuf> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let extension = entry
+            .path()
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.starts_with("subtitle.")
+            && matches!(extension.as_str(), "srt" | "vtt" | "ass" | "ssa")
+        {
+            subtitles.push(entry.path());
+        }
+    }
+    subtitles.sort();
+    for path in subtitles {
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+            let segments = transcript::parse_subtitle(&raw, &extension);
+            if !segments.is_empty() {
+                return Some(segments);
+            }
+        }
+    }
+    None
+}
+
+/// 界面判断「重新总结」是否要拉起 Whisper：记录里已有可用的时点信息时不必再转写。
+pub(crate) fn has_timeline(record: &DownloadRecord) -> bool {
+    let folder = &record.folder;
+    if let Ok(text) = std::fs::read_to_string(folder.join(TIMED_TRANSCRIPT_FILE))
+        && transcript::parse_timed_json(&text).is_some()
+    {
+        return true;
+    }
+    std::fs::read_dir(folder)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let extension = entry
+                    .path()
+                    .extension()
+                    .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                name.starts_with("subtitle.")
+                    && matches!(extension.as_str(), "srt" | "vtt" | "ass" | "ssa")
+            })
+        })
+        .unwrap_or(false)
 }
 
 async fn write_summary(
@@ -1405,7 +1600,13 @@ async fn write_text_atomic(path: &Path, text: &str) -> Result<(), RunError> {
     Ok(())
 }
 
-/// 把一个已选中的在线字幕落到下载目录里，并返回可供总结使用的纯文本。
+/// 一份已经落盘的在线字幕：纯文本给 `transcript.txt`，分段给视觉校验。
+struct PreparedSubtitle {
+    text: String,
+    segments: Vec<Segment>,
+}
+
+/// 把一个已选中的在线字幕落到下载目录里，并返回可供总结使用的文本与分段。
 ///
 /// 返回 `None` 表示字幕内容为空或解析不出文本；调用方会按未选中字幕处理，
 /// 「下载字幕并代替转写」在这种情况下回退到 Whisper。
@@ -1414,7 +1615,7 @@ async fn prepare_subtitle(
     choice: &SubtitleChoice,
     state: &Arc<Mutex<JobState>>,
     control: &Arc<JobControl>,
-) -> Result<Option<String>, RunError> {
+) -> Result<Option<PreparedSubtitle>, RunError> {
     check(control)?;
     set_phase(
         state,
@@ -1434,12 +1635,17 @@ async fn prepare_subtitle(
         choice.label(),
         path.display()
     ));
-    let text = subtitle_to_text(&raw, &choice.extension);
+    let segments = transcript::parse_subtitle(&raw, &choice.extension);
+    let text = if segments.is_empty() {
+        subtitle_to_text(&raw, &choice.extension)
+    } else {
+        transcript::plain_text(&segments)
+    };
     if text.trim().is_empty() {
         crate::logger::warn(format!("在线字幕解析后没有文本：{}", choice.label()));
         Ok(None)
     } else {
-        Ok(Some(text))
+        Ok(Some(PreparedSubtitle { text, segments }))
     }
 }
 
@@ -1505,70 +1711,9 @@ fn subtitle_file_name(choice: &SubtitleChoice) -> String {
     format!("subtitle.{language}.{extension}")
 }
 
-/// 把 SRT / VTT 字幕转成适合交给总结模型的纯文本。
+/// 把 SRT / VTT / ASS 字幕转成适合交给总结模型的纯文本。
 fn subtitle_to_text(content: &str, extension: &str) -> String {
-    let is_vtt = extension
-        .trim_start_matches('.')
-        .eq_ignore_ascii_case("vtt");
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Vec::new();
-    let mut header = is_vtt;
-    let mut in_block = false;
-    for raw_line in normalized.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            header = false;
-            in_block = false;
-            continue;
-        }
-        if header {
-            continue;
-        }
-        if is_vtt
-            && (line.starts_with("NOTE") || line.starts_with("STYLE") || line.starts_with("REGION"))
-        {
-            in_block = true;
-            continue;
-        }
-        if in_block {
-            continue;
-        }
-        if line.contains("-->") {
-            continue;
-        }
-        if line.chars().all(|ch| ch.is_ascii_digit()) {
-            continue;
-        }
-        let text = strip_subtitle_markup(line);
-        if !text.is_empty() {
-            out.push(text);
-        }
-    }
-    out.join("\n")
-}
-
-fn strip_subtitle_markup(line: &str) -> String {
-    let mut out = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '<' {
-            for next in chars.by_ref() {
-                if next == '>' {
-                    break;
-                }
-            }
-            out.push(' ');
-        } else if ch == '{' {
-            for next in chars.by_ref() {
-                if next == '}' {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    transcript::plain_text(&transcript::parse_subtitle(content, extension))
 }
 
 /// 把下载过程中的字节进度汇总成 2% ~ 70% 之间的总进度。
@@ -5041,6 +5186,7 @@ exit /b 1
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
             ffmpeg: Some(ffmpeg),
+            ffprobe: None,
             ytdlp: Some(ytdlp),
             node: None,
             whisper_exe: dir.join("unused.exe"),
@@ -5162,6 +5308,7 @@ exit /b 1
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
             ffmpeg: Some(ffmpeg),
+            ffprobe: None,
             ytdlp: Some(ytdlp),
             node: None,
             whisper_exe: dir.join("unused.exe"),
@@ -5230,6 +5377,7 @@ exit /b 1
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
             ffmpeg: Some(ffmpeg),
+            ffprobe: None,
             ytdlp: Some(ytdlp),
             node: None,
             whisper_exe: dir.join("unused.exe"),
@@ -5282,6 +5430,7 @@ exit /b 1
             downloads_dir: dir.join("downloads"),
             bin_dir: dir.join("bin"),
             ffmpeg: None,
+            ffprobe: crate::tools::detect(crate::tools::Tool::Ffprobe),
             ytdlp: None,
             node: crate::tools::detect(crate::tools::Tool::Node),
             // 需要转写的用例才用得上；不需要时给一个占位路径。

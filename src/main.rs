@@ -24,6 +24,8 @@ mod providers;
 mod session;
 mod theme;
 mod tools;
+mod transcript;
+mod visual;
 mod whisper;
 
 use gpui_kit::*;
