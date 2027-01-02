@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_DIR_ARG: &str = "--config-dir";
 const FILE_NAME: &str = "config.json";
 /// 当前配置 schema 版本；改字段时递增，并在 [`ConfigFile::migrate`] 里逐级迁移。
-const CONFIG_VERSION: u32 = 2;
+const CONFIG_VERSION: u32 = 3;
 
 /// Whisper 的转写参数：模型、语言、设备与本地服务端口。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +72,114 @@ impl WhisperConfig {
     }
 }
 
+/// 视觉校验的三种模式。
+///
+/// 序列化用 `off` / `full_download` / `force`；反序列化同时接受旧版的布尔值：
+/// `false` 对应关闭、`true` 对应强制启用，保证 v2 配置能直接读进来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+pub enum VisualCheckMode {
+    /// 不启用视觉校验。
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    /// 只有任务下载或记录里已有视频时才启用。
+    #[serde(rename = "full_download")]
+    FullDownload,
+    /// 总是启用；必要时自动补下视频。
+    #[serde(rename = "force")]
+    Force,
+}
+
+impl<'de> Deserialize<'de> for VisualCheckMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ModeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ModeVisitor {
+            type Value = VisualCheckMode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("off / full_download / force 或旧版布尔值")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    VisualCheckMode::Force
+                } else {
+                    VisualCheckMode::Off
+                })
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "off" | "false" | "0" => Ok(VisualCheckMode::Off),
+                    "full_download" | "full-download" | "fulldownload" | "完整下载时启用" => {
+                        Ok(VisualCheckMode::FullDownload)
+                    }
+                    "force" | "true" | "1" | "强制启用" => Ok(VisualCheckMode::Force),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["off", "full_download", "force"],
+                    )),
+                }
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(if value == 0 {
+                    VisualCheckMode::Off
+                } else {
+                    VisualCheckMode::Force
+                })
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(if value == 0 {
+                    VisualCheckMode::Off
+                } else {
+                    VisualCheckMode::Force
+                })
+            }
+        }
+
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
+/// 「视觉校验」下拉菜单的选项；顺序与下标一一对应，第一项是默认值。
+pub const VISUAL_CHECK_LABELS: [&str; 3] = ["关闭", "完整下载时启用", "强制启用"];
+
+impl VisualCheckMode {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::FullDownload => 1,
+            Self::Force => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::FullDownload,
+            2 => Self::Force,
+            _ => Self::Off,
+        }
+    }
+
+    /// 已经确定当前任务是否有视频可用后，这一模式是否真的启用视觉校验。
+    pub fn enabled(self, video_available: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::FullDownload => video_available,
+            Self::Force => true,
+        }
+    }
+}
+
 /// 总结用的 OpenAI 兼容接口。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,8 +191,8 @@ pub struct AiConfig {
     pub temperature: f32,
     /// 系统提示词，界面上可改。
     pub prompt: String,
-    /// 总结时是否按转写时点抽帧做视觉校验。
-    pub visual_check: bool,
+    /// 总结时按转写时点抽帧做视觉校验的模式。
+    pub visual_check: VisualCheckMode,
 }
 
 /// 默认提示词：让模型输出便于直接渲染的 Markdown 课堂笔记。
@@ -129,7 +237,7 @@ impl Default for AiConfig {
             model: "deepseek-chat".to_string(),
             temperature: 0.3,
             prompt: DEFAULT_SUMMARY_PROMPT.to_string(),
-            visual_check: false,
+            visual_check: VisualCheckMode::Off,
         }
     }
 }
@@ -423,7 +531,7 @@ impl ConfigFile {
         if self.version == 0 {
             self.version = 1;
         }
-        // v1 → v2：新增 AI 视觉校验开关 (缺省关闭)，并把仍然是旧默认值的提示词换成新默认值。
+        // v1 → v2：把仍然是旧默认值的提示词换成新默认值；视觉校验字段在 v2 里是布尔值。
         if self.version <= CONFIG_VERSION
             && LEGACY_DEFAULT_PROMPTS
                 .iter()
@@ -433,6 +541,10 @@ impl ConfigFile {
         }
         if self.version < 2 {
             self.version = 2;
+        }
+        // v2 → v3：视觉校验改为三模式；旧布尔值已在反序列化时映射为关闭 / 强制启用。
+        if self.version < 3 {
+            self.version = 3;
         }
         self.version = self.version.max(CONFIG_VERSION);
     }
@@ -582,7 +694,9 @@ fn default_downloads_dir(config_dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{AiConfig, Config, ConfigFile, WhisperConfig, config_dir_from_args};
+    use super::{
+        AiConfig, Config, ConfigFile, VisualCheckMode, WhisperConfig, config_dir_from_args,
+    };
     use std::path::PathBuf;
 
     fn parse(args: &[&str]) -> Option<PathBuf> {
@@ -656,11 +770,15 @@ mod tests {
     #[test]
     fn missing_fields_fall_back_to_defaults() {
         let config: ConfigFile = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.version, 2, "老文件没有 version，按当前版本读");
+        assert_eq!(config.version, 3, "老文件没有 version，按当前版本读");
         assert!(config.ffprobe.is_none());
         assert_eq!(config.whisper.model, WhisperConfig::default().model);
         assert_eq!(config.whisper.port, 8000);
-        assert!(!config.ai.visual_check, "视觉校验默认关闭");
+        assert_eq!(
+            config.ai.visual_check,
+            VisualCheckMode::Off,
+            "视觉校验默认关闭"
+        );
         assert_eq!(config.ai.prompt, super::DEFAULT_SUMMARY_PROMPT);
     }
 
@@ -688,7 +806,7 @@ mod tests {
     #[test]
     fn old_config_without_version_salvages_as_current() {
         let file = ConfigFile::salvage(r#"{"ffprobe": "/tools/ffprobe"}"#);
-        assert_eq!(file.version, 2);
+        assert_eq!(file.version, 3);
         assert_eq!(file.ffprobe.as_deref(), Some("/tools/ffprobe"));
     }
 
@@ -701,9 +819,9 @@ mod tests {
         ))
         .unwrap();
         let migrated = ConfigFile::prepare(config);
-        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.version, 3);
         assert_eq!(migrated.ai.prompt, super::DEFAULT_SUMMARY_PROMPT);
-        assert!(!migrated.ai.visual_check);
+        assert_eq!(migrated.ai.visual_check, VisualCheckMode::Off);
 
         let custom: ConfigFile = serde_json::from_str(
             r#"{"version":1,"ai":{"prompt":"我自己的提示词","visual_check":true}}"#,
@@ -711,7 +829,41 @@ mod tests {
         .unwrap();
         let migrated = ConfigFile::prepare(custom);
         assert_eq!(migrated.ai.prompt, "我自己的提示词");
-        assert!(migrated.ai.visual_check);
+        assert_eq!(migrated.ai.visual_check, VisualCheckMode::Force);
+    }
+
+    #[test]
+    fn visual_check_mode_migrates_old_bools_and_round_trips_labels() {
+        let old_true: ConfigFile =
+            serde_json::from_str(r#"{"version":2,"ai":{"visual_check":true}}"#).unwrap();
+        assert_eq!(old_true.ai.visual_check, VisualCheckMode::Force);
+        let old_false: ConfigFile =
+            serde_json::from_str(r#"{"version":2,"ai":{"visual_check":false}}"#).unwrap();
+        assert_eq!(old_false.ai.visual_check, VisualCheckMode::Off);
+
+        for (text, expected) in [
+            ("off", VisualCheckMode::Off),
+            ("full_download", VisualCheckMode::FullDownload),
+            ("force", VisualCheckMode::Force),
+        ] {
+            let config: ConfigFile =
+                serde_json::from_str(&format!(r#"{{"ai":{{"visual_check":"{text}"}}}}"#)).unwrap();
+            assert_eq!(config.ai.visual_check, expected);
+            assert_eq!(VisualCheckMode::from_index(expected.index()), expected);
+        }
+        let saved = serde_json::to_string(&AiConfig {
+            visual_check: VisualCheckMode::FullDownload,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            saved.contains("\"visual_check\":\"full_download\""),
+            "{saved}"
+        );
+        assert!(!VisualCheckMode::Off.enabled(true));
+        assert!(VisualCheckMode::FullDownload.enabled(true));
+        assert!(!VisualCheckMode::FullDownload.enabled(false));
+        assert!(VisualCheckMode::Force.enabled(false));
     }
 
     #[test]
@@ -840,7 +992,7 @@ mod tests {
         config.save().expect("留档后应当可以写回");
         let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
         assert!(text.contains("after-backup"));
-        assert!(text.contains("\"version\": 2"));
+        assert!(text.contains("\"version\": 3"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -924,7 +1076,7 @@ mod tests {
 
         let text = std::fs::read_to_string(config.path()).unwrap();
         assert!(text.contains("test-model"));
-        assert!(text.contains("\"version\": 2"), "新配置要带 schema 版本");
+        assert!(text.contains("\"version\": 3"), "新配置要带 schema 版本");
         assert!(!dir.join("config.json.tmp").exists(), "临时文件不能残留");
 
         // 第二次写盘要在已有文件上原子替换，Windows 上同样不能失败。

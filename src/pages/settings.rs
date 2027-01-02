@@ -5,7 +5,10 @@
 //! 导航、右栏滚动容器与每一节的骨架都与下载页共用 `pages` 里的同一套构件。
 
 use crate::app::{AppView, ToolField, field_input, text_area, text_field};
-use crate::config::{Config, WHISPER_DEVICES, WHISPER_LANGUAGES, WHISPER_MODELS};
+use crate::config::{
+    Config, VISUAL_CHECK_LABELS, VisualCheckMode, WHISPER_DEVICES, WHISPER_LANGUAGES,
+    WHISPER_MODELS,
+};
 use crate::pages::{
     BLOCK_GAP, BLOCK_GAP_FIRST, Nav, SectionScroll, equal_column_width, field_column, page_body,
     page_nav, section,
@@ -15,9 +18,7 @@ use crate::tools::Tool;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ThemeMode, h_flex, v_flex};
 use gpui_kit::*;
-use gpui_kit_skeuomorph::{
-    ChoiceCheckbox, DoubleBorderField, DoubleBorderInput, GradientButton, GradientSelect,
-};
+use gpui_kit_skeuomorph::{DoubleBorderField, DoubleBorderInput, GradientButton, GradientSelect};
 use std::path::Path;
 
 /// 导航条目与右栏四节一一对应，文案是同一套说法。
@@ -45,7 +46,7 @@ pub(crate) struct SettingsPageState {
     pub(crate) ai_base_url: Entity<DoubleBorderInput>,
     pub(crate) ai_key: Entity<DoubleBorderInput>,
     pub(crate) ai_model: Entity<DoubleBorderInput>,
-    pub(crate) ai_visual_check: Entity<ChoiceCheckbox>,
+    pub(crate) ai_visual_select: Entity<GradientSelect>,
     pub(crate) ai_prompt: Entity<DoubleBorderInput>,
     pub(crate) convert_dir: Entity<DoubleBorderInput>,
     pub(crate) convert_dir_browse: Entity<GradientButton>,
@@ -191,14 +192,13 @@ impl SettingsPageState {
         );
         let ai_key = text_field(cx, window, &config.ai.api_key, "填写 API Key", true);
         let ai_model = text_field(cx, window, &config.ai.model, "例如 deepseek-chat", false);
-        let ai_visual_check = {
+        let ai_visual_select = {
             let view = view.clone();
-            cx.new(|cx| {
-                ChoiceCheckbox::new(cx)
-                    .label("启用视觉校验")
-                    .checked(config.ai.visual_check)
-                    .on_change(move |checked, cx| {
-                        view.update(cx, |this, cx| this.toggle_ai_visual_check(checked, cx))
+            cx.new(|_| {
+                GradientSelect::new(select_width, VISUAL_CHECK_LABELS)
+                    .selected(config.ai.visual_check.index())
+                    .on_select(move |index, _, cx| {
+                        view.update(cx, |this, cx| this.set_visual_check_index(index, cx))
                             .ok();
                     })
             })
@@ -320,7 +320,7 @@ impl SettingsPageState {
             ai_base_url,
             ai_key,
             ai_model,
-            ai_visual_check,
+            ai_visual_select,
             ai_prompt,
             convert_dir,
             convert_dir_browse,
@@ -362,12 +362,13 @@ impl SettingsPageState {
         window: &Window,
         cx: &mut Context<AppView>,
     ) -> AnyElement {
-        // 三个下拉菜单三等分一行：两道 12px 间隙由等分算法扣掉。
+        // Whisper 的三个下拉菜单与 AI 的视觉校验下拉菜单共用三等分列宽。
         let select_width = equal_column_width(window, !collapsed, 3, 12.);
         for select in [
             &self.whisper_model_select,
             &self.whisper_language_select,
             &self.whisper_device_select,
+            &self.ai_visual_select,
         ] {
             select.update(cx, |select, cx| select.set_width(select_width, cx));
         }
@@ -459,7 +460,7 @@ impl SettingsPageState {
     fn ai_section(&self, palette: Palette) -> AnyElement {
         section(
             "AI 模型",
-            "总结会调用 OpenAI 兼容的 chat/completions 接口，地址里不要漏掉服务商要求的路径前缀 (如 /v1)；「启用视觉校验」会按转写时点抽帧查看画面，需要当前模型支持图片输入",
+            "总结会调用 OpenAI 兼容的 chat/completions 接口，地址里不要漏掉服务商要求的路径前缀 (如 /v1)；「视觉校验」按转写时点抽帧查看画面，需要当前模型支持图片输入",
             palette,
         )
         .child(
@@ -476,11 +477,7 @@ impl SettingsPageState {
                 .child(field_column(
                     "视觉校验",
                     palette,
-                    div()
-                        .h(px(34.))
-                        .flex()
-                        .items_center()
-                        .child(self.ai_visual_check.clone()),
+                    self.ai_visual_select.clone(),
                 )),
         )
         .child(
@@ -618,16 +615,17 @@ impl AppView {
         self.schedule_config_save("AI 设置已保存", cx);
     }
 
-    pub(crate) fn toggle_ai_visual_check(&mut self, checked: bool, cx: &mut Context<Self>) {
-        if self.config.ai.visual_check == checked {
+    pub(crate) fn set_visual_check_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mode = VisualCheckMode::from_index(index);
+        if self.config.ai.visual_check == mode {
             return;
         }
-        self.config.ai.visual_check = checked;
-        let message = match checked {
-            true => "已启用视觉校验",
-            false => "已关闭视觉校验",
-        };
-        self.save_config_now(message, cx);
+        self.config.ai.visual_check = mode;
+        let label = VISUAL_CHECK_LABELS
+            .get(index)
+            .copied()
+            .unwrap_or(VISUAL_CHECK_LABELS[0]);
+        self.save_config_now(format!("视觉校验已设为「{label}」"), cx);
     }
 
     pub(crate) fn on_downloads_dir_edited(&mut self, text: String, cx: &mut Context<Self>) {

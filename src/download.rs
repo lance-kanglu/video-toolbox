@@ -8,7 +8,7 @@
 //! 事件总线，转写 / 总结是阶段性的常量进度。有变化时经 `ProgressSignal` 唤醒界面读快照，不在回调里碰 GPUI。
 
 use crate::ai;
-use crate::config::{AiConfig, WhisperConfig};
+use crate::config::{AiConfig, VisualCheckMode, WhisperConfig};
 use crate::net::{host_matches, host_of, redact_text, redact_urls};
 use crate::session::{LockExt, ProgressSignal, SessionCore};
 use crate::tools;
@@ -704,9 +704,15 @@ async fn run(
                     transcription
                 }
             };
-            if request.ai.visual_check {
-                // 视觉校验必须有视频；老记录缺视频时先按记录里的链接补下。
+            let visual_enabled = request
+                .ai
+                .visual_check
+                .enabled(record.video.as_ref().is_some_and(|path| path.is_file()));
+            if request.ai.visual_check == VisualCheckMode::Force {
+                // 强制启用时缺视频就按记录里的链接补下；完整下载时启用不会主动补视频。
                 ensure_visual_video(request, state, control, record).await?;
+            }
+            if visual_enabled {
                 if transcription.segments.is_empty() {
                     // 升级前只写了 transcript.txt：借已有音频补一份带时点的转写。
                     let audio = record.audio.as_ref().filter(|path| path.is_file()).cloned();
@@ -720,7 +726,7 @@ async fn run(
                 }
                 if transcription.segments.is_empty() {
                     return Err(RunError::Failed(
-                        "没有可用的转写时点信息，无法进行视觉校验；请先重新转写，或在设置里关闭「启用视觉校验」".to_string(),
+                        "没有可用的转写时点信息，无法进行视觉校验；请先重新转写，或在设置里关闭视觉校验".to_string(),
                     ));
                 }
             }
@@ -729,7 +735,12 @@ async fn run(
                 SummaryInput {
                     transcript: &transcription.text,
                     segments: &transcription.segments,
-                    video: record.video.as_deref(),
+                    video: if visual_enabled {
+                        record.video.as_deref()
+                    } else {
+                        None
+                    },
+                    visual: visual_enabled,
                 },
                 state,
                 control,
@@ -1047,6 +1058,16 @@ fn audio_of(record: &DownloadRecord) -> Result<PathBuf, RunError> {
         .ok_or_else(|| RunError::Failed("该记录里没有可用的音频文件".to_string()))
 }
 
+/// 强制启用视觉校验时，「下载音频并总结」也要拿到视频，按「完整下载并总结」处理。
+/// 另外两种模式 (关闭 / 完整下载时启用) 不改用户选的下载内容。
+fn effective_download_action(mode: VisualCheckMode, action: DownloadAction) -> DownloadAction {
+    if mode == VisualCheckMode::Force && action == DownloadAction::AudioWithSummary {
+        DownloadAction::VideoWithSummary
+    } else {
+        action
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_download(
     request: &JobRequest,
@@ -1060,13 +1081,13 @@ async fn run_download(
     control: &Arc<JobControl>,
     record: &mut DownloadRecord,
 ) -> Result<Option<String>, RunError> {
-    // 视觉校验要抽帧：默认的「下载音频并总结」没有视频，启用后按「完整下载并总结」处理。
-    let action = if request.ai.visual_check && action == DownloadAction::AudioWithSummary {
-        crate::logger::info("视觉校验已启用：下载音频并总结时额外下载并保留视频");
-        DownloadAction::VideoWithSummary
-    } else {
-        action
-    };
+    // 强制视觉校验要抽帧：默认的「下载音频并总结」没有视频，按「完整下载并总结」处理。
+    // 「完整下载时启用」不改下载内容，音频任务没有视频就不启用视觉校验。
+    let original_action = action;
+    let action = effective_download_action(request.ai.visual_check, action);
+    if action != original_action {
+        crate::logger::info("视觉校验为强制启用：下载音频并总结时额外下载并保留视频");
+    }
     // 记下这次用的 cookies：以后补下视频 / 音频时不必再问用户。
     record.cookies = cookies.map(|path| path.display().to_string());
     set_phase(
@@ -1320,12 +1341,14 @@ async fn download_with(
     let summary = if action.wants_summary() {
         let transcription =
             transcript.ok_or_else(|| RunError::Failed("没有转写文字可供总结".to_string()))?;
-        if request.ai.visual_check && transcription.segments.is_empty() {
+        let visual_enabled = request.ai.visual_check.enabled(action.wants_video());
+        if visual_enabled && transcription.segments.is_empty() {
             return Err(RunError::Failed(
-                "转写结果没有时点信息，无法进行视觉校验；请关闭「启用视觉校验」后重试".to_string(),
+                "转写结果没有时点信息，无法进行视觉校验；请把设置里的「视觉校验」设为关闭后重试"
+                    .to_string(),
             ));
         }
-        let video_path = if request.ai.visual_check {
+        let video_path = if visual_enabled {
             Some(
                 record
                     .video
@@ -1345,6 +1368,7 @@ async fn download_with(
                 transcript: &transcription.text,
                 segments: &transcription.segments,
                 video: video_path.as_deref(),
+                visual: visual_enabled,
             },
             state,
             control,
@@ -1429,6 +1453,8 @@ struct SummaryInput<'a> {
     transcript: &'a str,
     segments: &'a [Segment],
     video: Option<&'a Path>,
+    /// 这次任务是否实际启用视觉校验 (模式 + 当前任务是否有视频共同决定)。
+    visual: bool,
 }
 
 /// 总结一步：同样不可中断，回来后检查取消，避免把已终止任务的结果落盘。
@@ -1450,11 +1476,12 @@ async fn summarize(
     let transcript = input.transcript.to_string();
     let segments = input.segments.to_vec();
     let video = input.video.map(Path::to_path_buf);
+    let visual = input.visual;
     let ffmpeg = request.ffmpeg.clone().filter(|path| path.is_file());
     let ffprobe = request.ffprobe.clone().filter(|path| path.is_file());
     let state_for_note = state.clone();
     let content = tokio::task::spawn_blocking(move || {
-        if config.visual_check {
+        if visual {
             let video =
                 video.ok_or_else(|| "视觉校验需要视频文件，但找不到该记录的视频".to_string())?;
             let ffmpeg = ffmpeg.ok_or_else(|| "未找到 ffmpeg，无法进行视觉校验".to_string())?;
@@ -4003,6 +4030,36 @@ mod tests {
         assert!(video_only.wants_video());
         assert!(!video_only.wants_audio());
         assert!(!video_only.wants_summary());
+    }
+
+    #[test]
+    fn only_force_visual_mode_upgrades_audio_summary_to_download_video() {
+        use crate::config::VisualCheckMode;
+        assert_eq!(
+            super::effective_download_action(
+                VisualCheckMode::Force,
+                DownloadAction::AudioWithSummary
+            ),
+            DownloadAction::VideoWithSummary
+        );
+        assert_eq!(
+            super::effective_download_action(
+                VisualCheckMode::FullDownload,
+                DownloadAction::AudioWithSummary
+            ),
+            DownloadAction::AudioWithSummary
+        );
+        assert_eq!(
+            super::effective_download_action(
+                VisualCheckMode::Off,
+                DownloadAction::AudioWithSummary
+            ),
+            DownloadAction::AudioWithSummary
+        );
+        assert_eq!(
+            super::effective_download_action(VisualCheckMode::Force, DownloadAction::AudioOnly),
+            DownloadAction::AudioOnly
+        );
     }
 
     #[test]

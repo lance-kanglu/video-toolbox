@@ -1252,8 +1252,12 @@ impl AppView {
             }
             JobTask::Retranscribe { .. } => true,
             JobTask::Resummarize { record } => {
-                !exists(&record.transcript)
-                    || (self.config.ai.visual_check && !download::has_timeline(record))
+                let visual_enabled = self
+                    .config
+                    .ai
+                    .visual_check
+                    .enabled(record.video.as_ref().is_some_and(|path| path.is_file()));
+                !exists(&record.transcript) || (visual_enabled && !download::has_timeline(record))
             }
             // 补下视频 / 音频只走下载与合流，不碰 Whisper。
             JobTask::RedownloadVideo { .. } | JobTask::RedownloadAudio { .. } => false,
