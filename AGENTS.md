@@ -22,6 +22,8 @@ pwsh -NoProfile -File .\utils\check.ps1   # fmt + clippy + test + 版本一致�
 | `src/session.rs` | `SessionCore` 与 `ProgressSignal`：任务编号、终止状态、UI 事件唤醒 |
 | `src/net.rs` | host 解析、域名后缀匹配与日志脱敏 (URL 查询串 / 密钥) |
 | `src/config.rs` / `src/logger.rs` | 配置 schema、原子写、日志轮转与脱敏 |
+| `src/transcript.rs` | 时点转写：SRT / VTT / ASS 解析、`transcript.timed.json` 读写与模型时间轴格式 |
+| `src/visual.rs` | 视觉校验抽帧：ffprobe 时长、ffmpeg 单帧抽取与临时帧目录 |
 | `docs/internals.md` | 下载双轨、HTTP 下载器约束、依赖与体积审计 |
 
 ## 版本 bump

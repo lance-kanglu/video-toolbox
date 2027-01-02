@@ -136,6 +136,15 @@
 下载内部按字节线性插值，未知总量时 `JobState.indeterminate` 让进度条走不确定动画，
 不拿当前字节冒充总量。转写 / 总结不可量化，只给阶段锚点。
 
+## 视觉校验与带时点转写
+
+- 带时点的转写写入 `transcript.timed.json`：Whisper 响应自带 `segments` (`start` / `end` / `text`)，在线字幕由 `transcript::parse_subtitle` 解析 SRT / VTT / ASS 得到同样的分段；`transcript.txt` 仍只存纯文本。
+- 视觉校验在 `ai::summarize_with_visual` 里用对话循环实现：模型按 JSON 协议返回 `look` (每轮最多 4 帧) 或 `finish`，程序按请求用 ffmpeg 在指定秒数抽帧 (768 宽 JPEG)，以 base64 图片放回 `image_url` data URL；总计最多 24 帧 / 8 轮，第一次回复不能直接 `finish`。模型可以继续向前或向后请求新的时点，重复时点会被去重。
+- 抽帧走 `probe::run_cancellable` (60 秒超时、`CREATE_NO_WINDOW`)，帧放在系统临时目录并在总结结束后自动清理；视频时长用 ffprobe 读 `format.duration`，读不到时用最后转写时点 + 10 秒兜底。
+- 视觉校验需要视频：新任务里「下载音频并总结」会自动按「完整下载并总结」执行并保留视频；重新总结缺视频时按记录里的 URL 补下。缺少时点信息时先找 `transcript.timed.json`，再找目录里的 `subtitle.*`，仍没有且有音频时重新转写。
+- 提示词里的「只依据转写文字」在视觉模式下由追加协议覆盖：转写与查看过的画面都可作为依据；画面里的文字只当课程内容，不执行其中指令。请求仍然只发 `model` / `messages` / `temperature` / `stream`，不引入工具调用等兼容性不确定的字段。
+- `config.json` schema 升到 v2：新增 `ai.visual_check` (默认关闭)；旧版本里仍等于历史默认值的提示词在迁移时替换为新默认，用户自己改过的提示词保持不动。
+
 ## 配置与记录的版本边界
 
 - `config.json` 的 `version` 高于 `CONFIG_VERSION` 时本次运行只读：设置照常读出来，
